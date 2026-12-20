@@ -1,0 +1,27 @@
+name: Build Owner Dashboard (Android)
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'apps/3_onyx_owner_dashboard/**'
+      - 'packages/onyx_core/**'
+  workflow_dispatch:
+
+jobs:
+  build_owner_apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/3_onyx_owner_dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter pub get
+      - run: flutter build apk --release --obfuscate --split-debug-info=./debug_info
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Onyx-Owner-Dashboard-Android
+          path: apps/3_onyx_owner_dashboard/build/app/outputs/flutter-apk/app-release.apk
