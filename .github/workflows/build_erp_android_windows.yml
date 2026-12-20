@@ -1,0 +1,45 @@
+name: Build Onyx Nebras ERP (Android + Windows)
+
+on:
+  push:
+    branches: [ "main" ]
+    paths:
+      - 'apps/1_onyx_nebras_erp/**'
+      - 'packages/onyx_core/**'
+  workflow_dispatch:
+
+jobs:
+  build_android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/1_onyx_nebras_erp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter pub get
+      - run: flutter build apk --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Onyx-Nebras-ERP-Android
+          path: apps/1_onyx_nebras_erp/build/app/outputs/flutter-apk/app-release.apk
+
+  build_windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: apps/1_onyx_nebras_erp
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+      - run: flutter config --enable-windows-desktop
+      - run: flutter pub get
+      - run: flutter build windows --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Onyx-Nebras-ERP-Windows
+          path: apps/1_onyx_nebras_erp/build/windows/x64/runner/Release/
