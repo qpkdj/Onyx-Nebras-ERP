@@ -1,8 +1,10 @@
 import 'package:flutter/material.dart';
 import '../../core/sync_engine/sync_engine.dart';
 import '../inventory/items_screen.dart';
+import '../partners/partners_screen.dart';
 import '../permissions/staff_permissions_screen.dart';
 import '../pos_sales/pos_screen.dart';
+import '../purchases/purchases_stock_screen.dart';
 import '../settings/branches_screen.dart';
 import 'shell_models.dart';
 
@@ -29,6 +31,51 @@ Widget? buildOnyxScreen({
         staffSession: session,
         syncEngine: syncEngine,
         onPrintReceipt: onPrintReceipt,
+      );
+
+    case 'purchase_invoices':
+      return PurchasesStockScreen(
+        key: const ValueKey('purchase_invoices'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        initialMode: 'purchase',
+      );
+
+    case 'stock_in':
+      return PurchasesStockScreen(
+        key: const ValueKey('stock_in'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        initialMode: 'stock_in',
+      );
+
+    case 'stock_out':
+      return PurchasesStockScreen(
+        key: const ValueKey('stock_out'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        initialMode: 'stock_out',
+      );
+
+    case 'customers':
+      return PartnersScreen(
+        key: const ValueKey('customers'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        initialType: 'customer',
+      );
+
+    case 'suppliers':
+      return PartnersScreen(
+        key: const ValueKey('suppliers'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        initialType: 'supplier',
       );
 
     case 'items_card':
