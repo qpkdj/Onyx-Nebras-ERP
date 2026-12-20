@@ -1,10 +1,10 @@
-name: Build Agent Android (APK Release)
+name: Build Agent Panel (Android Release)
 
 on:
   workflow_dispatch:
     inputs:
-      build_type:
-        description: 'نوع حزمة الأندرويد المطلوبة'
+      artifact_format:
+        description: 'صيغة حزمة تطبيق الموزعين'
         required: true
         default: 'apk'
         type: choice
@@ -15,10 +15,19 @@ on:
     branches: [main, master]
     paths:
       - '.github/workflows/build_agent_android.yml'
-      - 'apps/1_onyx_nebras_erp/android/**'
+      - 'apps/2_onyx_agent_panel/**'
+      - 'packages/onyx_core/**'
+
+concurrency:
+  group: onyx-agent-android-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    working-directory: apps/2_onyx_agent_panel
 
 jobs:
-  build-android:
+  build-agent-android:
     runs-on: ubuntu-latest
 
     steps:
@@ -36,49 +45,54 @@ jobs:
         with:
           channel: stable
           cache: true
-          cache-key: 'flutter-android-agent-onyx-nebras'
+          cache-key: 'flutter-agent-android-v1'
 
-      - name: Detect project directory
-        id: proj
-        shell: bash
+      - name: Ensure Android project files exist
         run: |
-          if [ -f "apps/1_onyx_nebras_erp/pubspec.yaml" ]; then
-            echo "dir=apps/1_onyx_nebras_erp" >> "$GITHUB_OUTPUT"
-          elif [ -f "pubspec.yaml" ]; then
-            echo "dir=." >> "$GITHUB_OUTPUT"
-          else
-            echo "pubspec.yaml not found" >&2
-            exit 1
+          test -f pubspec.yaml
+          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
+            flutter create --platforms=android .
           fi
 
       - name: Install dependencies
-        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
 
-      - name: Build Android APK
-        if: github.event.inputs.build_type != 'appbundle'
-        working-directory: ${{ steps.proj.outputs.dir }}
-        run: flutter build apk --release
+      - name: Build Obfuscated Android APK
+        if: github.event.inputs.artifact_format != 'appbundle'
+        run: |
+          flutter build apk --release \
+            --obfuscate \
+            --split-debug-info=build/symbols/agent_apk
 
-      - name: Build Android AppBundle
-        if: github.event.inputs.build_type == 'appbundle'
-        working-directory: ${{ steps.proj.outputs.dir }}
-        run: flutter build appbundle --release
+      - name: Build Obfuscated Android AppBundle
+        if: github.event.inputs.artifact_format == 'appbundle'
+        run: |
+          flutter build appbundle --release \
+            --obfuscate \
+            --split-debug-info=build/symbols/agent_aab
 
-      - name: Upload APK artifact
-        if: github.event.inputs.build_type != 'appbundle'
+      - name: Upload Agent APK artifact
+        if: github.event.inputs.artifact_format != 'appbundle'
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-agent-android-apk
-          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          name: onyx-agent-panel-android-apk
+          path: apps/2_onyx_agent_panel/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload AAB artifact
-        if: github.event.inputs.build_type == 'appbundle'
+      - name: Upload Agent AAB artifact
+        if: github.event.inputs.artifact_format == 'appbundle'
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-agent-android-aab
-          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/bundle/release/app-release.aab
+          name: onyx-agent-panel-android-aab
+          path: apps/2_onyx_agent_panel/build/app/outputs/bundle/release/app-release.aab
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-agent-panel-symbols
+          path: apps/2_onyx_agent_panel/build/symbols/**
+          if-no-files-found: ignore
+          retention-days: 30
