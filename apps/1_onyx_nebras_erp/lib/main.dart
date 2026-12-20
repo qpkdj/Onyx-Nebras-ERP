@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'core/i18n/app_localizations.dart';
 import 'core/local_db/local_database.dart';
 import 'core/sync_engine/sync_engine.dart';
 import 'features/activation/user_activation_screen.dart';
@@ -13,8 +15,9 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
 
   await LocalDatabase.instance.init();
+  await LocaleController.instance.init();
 
-  // أبقِ إعداد Supabase.initialize الخاص بك هنا أو مرر القيم عبر --dart-define
+  // أبقِ قيم Supabase.initialize الخاصة بمشروعك هنا أو مررها عبر --dart-define
   const supabaseUrl = String.fromEnvironment('SUPABASE_URL');
   const supabaseAnonKey = String.fromEnvironment('SUPABASE_ANON_KEY');
   if (supabaseUrl.isNotEmpty && supabaseAnonKey.isNotEmpty) {
@@ -32,24 +35,36 @@ class OnyxNebrasApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'أونكس نبراس ERP',
-      debugShowCheckedModeBanner: false,
-      themeMode: ThemeMode.dark,
-      darkTheme: ThemeData.dark(useMaterial3: true).copyWith(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: Colors.amber,
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: const Color(0xFF101820),
-      ),
-      builder: (context, child) {
-        return Directionality(
-          textDirection: TextDirection.rtl,
-          child: child ?? const SizedBox.shrink(),
+    return ValueListenableBuilder<Locale>(
+      valueListenable: LocaleController.instance.locale,
+      builder: (context, currentLocale, _) {
+        return MaterialApp(
+          title: LocaleController.instance.tr('app_name'),
+          debugShowCheckedModeBanner: false,
+          locale: currentLocale,
+          supportedLocales: const [Locale('ar'), Locale('en')],
+          localizationsDelegates: const [
+            GlobalMaterialLocalizations.delegate,
+            GlobalWidgetsLocalizations.delegate,
+            GlobalCupertinoLocalizations.delegate,
+          ],
+          themeMode: ThemeMode.dark,
+          darkTheme: ThemeData.dark(useMaterial3: true).copyWith(
+            colorScheme: ColorScheme.fromSeed(
+              seedColor: Colors.amber,
+              brightness: Brightness.dark,
+            ),
+            scaffoldBackgroundColor: const Color(0xFF101820),
+          ),
+          builder: (context, child) {
+            return Directionality(
+              textDirection: LocaleController.instance.direction,
+              child: child ?? const SizedBox.shrink(),
+            );
+          },
+          home: const _OnyxAppHost(),
         );
       },
-      home: const _OnyxAppHost(),
     );
   }
 }
