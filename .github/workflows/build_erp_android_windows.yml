@@ -12,6 +12,14 @@ on:
           - windows
           - android
           - both
+      android_format:
+        description: 'صيغة حزمة الأندرويد'
+        required: true
+        default: 'apk'
+        type: choice
+        options:
+          - apk
+          - appbundle
 
 concurrency:
   group: onyx-erp-multi-build-${{ github.event.inputs.target || 'both' }}
@@ -61,12 +69,40 @@ jobs:
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter build windows --release
 
+      - name: Verify and package Windows release into ZIP
+        shell: pwsh
+        run: |
+          $projDir = "${{ steps.proj.outputs.dir }}"
+          $releaseDir = Join-Path $projDir "build\windows\x64\runner\Release"
+          if (-not (Test-Path -Path $releaseDir)) {
+            throw "Release directory not found: $releaseDir"
+          }
+
+          $exeFiles = Get-ChildItem -Path $releaseDir -Filter "*.exe"
+          if ($exeFiles.Count -eq 0) {
+            throw "No .exe binary found inside $releaseDir"
+          }
+
+          $dataDir = Join-Path $releaseDir "data"
+          if (-not (Test-Path -Path $dataDir)) {
+            throw "Flutter data assets folder missing in $releaseDir"
+          }
+
+          $zipPath = Join-Path $projDir "build\Onyx-Nebras-ERP-Windows.zip"
+          if (Test-Path -Path $zipPath) {
+            Remove-Item -Path $zipPath -Force
+          }
+
+          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
+          Get-Item -Path $zipPath | Select-Object Name, Length
+
       - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
           name: onyx-nebras-erp-windows-release
-          path: ${{ steps.proj.outputs.dir }}/build/windows/x64/runner/Release/**
+          path: ${{ steps.proj.outputs.dir }}/build/Onyx-Nebras-ERP-Windows.zip
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   build-android:
@@ -103,18 +139,46 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure Android project files exist
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          ls -la android/app/ || true
+          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
+            flutter create --platforms=android .
+          fi
+          test -f "android/app/build.gradle" || test -f "android/app/build.gradle.kts"
+
       - name: Install dependencies
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
 
       - name: Build Android APK
+        if: github.event.inputs.android_format != 'appbundle'
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter build apk --release
 
+      - name: Build Android AppBundle
+        if: github.event.inputs.android_format == 'appbundle'
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build appbundle --release
+
       - name: Upload Android APK artifact
+        if: github.event.inputs.android_format != 'appbundle'
         uses: actions/upload-artifact@v4
         with:
           name: onyx-nebras-erp-android-apk
           path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Upload Android AAB artifact
+        if: github.event.inputs.android_format == 'appbundle'
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-erp-android-aab
+          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          overwrite: true
           retention-days: 14
