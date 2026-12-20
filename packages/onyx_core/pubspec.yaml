@@ -1,0 +1,19 @@
+name: onyx_core
+description: المكتبة المشتركة لنظام Onyx Nebras ERP
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: '>=3.19.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  crypto: any
+  device_info_plus: any
+
+flutter:
+  assets:
+    - lib/logo/onyx_2.jpeg
+    - lib/logo/owner_icon.jpeg
