@@ -177,7 +177,6 @@ class _DeviceIdentity {
       ...List<int>.generate(16, (_) => rand.nextInt(256)),
     ];
 
-    // خلط 64-بت متكرر لتوليد معرف ثابت فريد بـ 12 خانة Hex
     int h1 = 0x9E3779B1;
     int h2 = 0x85EBCA77;
     int h3 = 0xC2B2AE3D;
@@ -508,6 +507,9 @@ class _ErpActivationGateState extends State<ErpActivationGate> {
           updated['status'] = reason;
           await _localDb.saveActivationRecord(updated);
         }
+        try {
+          await client.auth.signOut(scope: SignOutScope.local);
+        } catch (_) {}
         if (!mounted) return;
         setState(() {
           _activation = null;
@@ -1240,7 +1242,12 @@ class _ErpMainShellState extends State<ErpMainShell> {
   @override
   void initState() {
     super.initState();
-    _syncEngine = SyncEngine(localDb: _localDb);
+    _syncEngine = SyncEngine(
+      localDb: _localDb,
+      onActivationRevoked: (reason) {
+        unawaited(_handleRemoteRevocation(reason));
+      },
+    );
     _refreshPendingCount();
     if (_syncEngine.isCloudConfigured && _tenantId.isNotEmpty) {
       _syncEngine.startAutoSync(
@@ -1255,6 +1262,18 @@ class _ErpMainShellState extends State<ErpMainShell> {
   void dispose() {
     _syncEngine.dispose();
     super.dispose();
+  }
+
+  Future<void> _handleRemoteRevocation(String reason) async {
+    try {
+      final client = _tryGetSupabase();
+      if (client != null) {
+        await client.auth.signOut(scope: SignOutScope.local);
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
+    await widget.onActivationLocked(_reasonToArabic(reason));
   }
 
   Future<void> _refreshPendingCount() async {
@@ -1334,7 +1353,7 @@ class _ErpMainShellState extends State<ErpMainShell> {
         if (e.details is Map && (e.details as Map)['reason'] != null) {
           reason = (e.details as Map)['reason'].toString();
         }
-        await widget.onActivationLocked(_reasonToArabic(reason));
+        await _handleRemoteRevocation(reason);
         return;
       }
       if (!mounted) return;
