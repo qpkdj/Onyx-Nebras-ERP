@@ -1,53 +1,29 @@
 name: onyx_nebras_erp
-description: "نظام أونكس نبراس ERP المحاسبي والإداري متعدد القطاعات والفروع (Android & Windows)"
+description: أونكس نبراس (Onyx Nebras ERP) - نظام محاسبي ونقاط بيع متعدد القطاعات.
+version: 1.0.0+1
 publish_to: 'none'
 
-version: 1.0.0+1
-
 environment:
-  sdk: '>=3.3.0 <4.0.0'
-  flutter: '>=3.19.0'
+  sdk: '>=3.4.0 <4.0.0'
+  flutter: '>=3.24.0'
 
 dependencies:
   flutter:
     sdk: flutter
-  flutter_localizations:
-    sdk: flutter
-
-  # المكتبة المشتركة (التفعيل، استخراج HWID، إعدادات القطاعات، والشعارات)
   onyx_core:
     path: ../../packages/onyx_core
-
-  # السحابة والمزامنة
-  supabase_flutter: any
-
-  # قاعدة البيانات المحلية أوفلاين (Android & Windows)
-  sqflite: any
-  sqflite_common_ffi: any
-  path: any
-  path_provider: any
-
-  # تصدير وطباعة تقارير PDF
-  pdf: any
-  printing: any
-
-  # التشفير وروابط الدعم والتواصل
-  crypto: any
-  url_launcher: any
-
-  # أيقونات إضافية
-  cupertino_icons: any
+  supabase_flutter: ^2.8.0
+  sqflite: ^2.4.1
+  sqflite_common_ffi: ^2.3.4+3
+  path: ^1.9.0
+  path_provider: ^2.1.4
+  pdf: ^3.11.1
+  printing: ^5.13.4
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: any
+  flutter_lints: ^5.0.0
 
 flutter:
   uses-material-design: true
-
-  # شعارات النظام مسجّلة داخل packages/onyx_core/pubspec.yaml.
-  # اختياري (لضمان خط عربي موحّد في PDF على كل أجهزة Android):
-  # ضع Cairo-Regular.ttf و Cairo-Bold.ttf داخل مجلد assets/fonts/ ثم أزل علامة # عن السطرين التاليين:
-  # assets:
-  #   - assets/fonts/
