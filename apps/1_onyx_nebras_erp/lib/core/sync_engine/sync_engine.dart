@@ -18,13 +18,16 @@ class SyncEngine {
 
   Timer? _autoTimer;
 
+  /// ترتيب الرفع حسب العلاقات بين الجداول (من الأب إلى الابن عند الإضافة/التعديل، وبالعكس عند الحذف)
   static const Map<String, int> _pushPriority = {
+    'branches': 0,
     'tenant_staff': 1,
     'item_groups': 2,
     'items': 3,
-    'partners': 4,
-    'invoices': 5,
-    'invoice_items': 6,
+    'branch_stock': 4,
+    'partners': 5,
+    'invoices': 6,
+    'invoice_items': 7,
   };
 
   SyncEngine({
@@ -120,24 +123,35 @@ class SyncEngine {
           final rawJson = entry['payload_json'] as String?;
           if (rawJson != null && rawJson.isNotEmpty) {
             final payload = jsonDecode(rawJson) as Map<String, dynamic>;
-            if (tableName == 'tenant_staff') {
-              // التأكد من إرسال القيم المنطقية كـ bool إلى PostgreSQL
-              payload['can_delete_invoice'] =
-                  LocalDatabase.toBool(payload['can_delete_invoice']);
-              payload['can_edit_price'] =
-                  LocalDatabase.toBool(payload['can_edit_price']);
-              payload['can_view_reports'] =
-                  LocalDatabase.toBool(payload['can_view_reports']);
+
+            if (tableName == 'branches') {
+              payload['is_main'] = LocalDatabase.toBool(payload['is_main']);
+              payload['is_active'] = LocalDatabase.toBool(payload['is_active']);
+              await _supabase.from(tableName).upsert(payload);
+            } else if (tableName == 'branch_stock') {
+              // منع تعارض قيد UNIQUE(branch_id, item_id) عند التعديل أوفلاين من أكثر من جهاز
+              await _supabase
+                  .from(tableName)
+                  .upsert(payload, onConflict: 'branch_id,item_id');
+            } else {
+              if (tableName == 'tenant_staff') {
+                payload['can_delete_invoice'] =
+                    LocalDatabase.toBool(payload['can_delete_invoice']);
+                payload['can_edit_price'] =
+                    LocalDatabase.toBool(payload['can_edit_price']);
+                payload['can_view_reports'] =
+                    LocalDatabase.toBool(payload['can_view_reports']);
+              }
+              await _supabase.from(tableName).upsert(payload);
             }
-            await _supabase.from(tableName).upsert(payload);
           }
         } else if (operation == 'delete') {
           await _supabase.from(tableName).delete().eq('id', recordId);
         }
+
         await _localDb.removeSyncItem(queueId);
       } catch (e) {
         await _localDb.markSyncError(queueId, e.toString());
-        // عند انقطاع الشبكة نوقف المحاولة حتى الدورة القادمة
         rethrow;
       }
     }
@@ -165,51 +179,86 @@ class SyncEngine {
   }
 
   Future<void> _pullRemoteChanges() async {
+    // 1. الفروع أولاً (لأن الموظفين والفواتير ومخزون الفروع ترتبط بها)
+    await _pullByTenant(
+      'branches',
+      'tenant_id',
+      LocalDatabase.branchRemoteToSqlite,
+    );
+
+    // 2. الموظفون
     await pullStaffOnly();
 
-    await _pullByTenant('item_groups', 'tenant_id', (row) => {
-          'id': row['id'],
-          'tenant_id': row['tenant_id'],
-          'name_ar': row['name_ar'],
-        });
+    // 3. مجموعات الأصناف
+    await _pullByTenant(
+      'item_groups',
+      'tenant_id',
+      (row) => {
+        'id': row['id'],
+        'tenant_id': row['tenant_id'],
+        'name_ar': row['name_ar'],
+        'name_en': row['name_en'],
+      },
+    );
 
-    await _pullByTenant('items', 'tenant_id', (row) => {
-          'id': row['id'],
-          'tenant_id': row['tenant_id'],
-          'group_id': row['group_id'],
-          'sub_department': row['sub_department'],
-          'barcode': row['barcode'],
-          'name_ar': row['name_ar'],
-          'cost_price': (row['cost_price'] as num?)?.toDouble() ?? 0.0,
-          'sale_price': (row['sale_price'] as num?)?.toDouble() ?? 0.0,
-          'current_qty': (row['current_qty'] as num?)?.toDouble() ?? 0.0,
-          'reorder_level': (row['reorder_level'] as num?)?.toDouble() ?? 5.0,
-          'expiry_date': row['expiry_date']?.toString(),
-          'updated_at':
-              row['updated_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
-        });
+    // 4. الأصناف
+    await _pullByTenant(
+      'items',
+      'tenant_id',
+      (row) => {
+        'id': row['id'],
+        'tenant_id': row['tenant_id'],
+        'group_id': row['group_id'],
+        'sub_department': row['sub_department'],
+        'barcode': row['barcode'],
+        'name_ar': row['name_ar'],
+        'name_en': row['name_en'],
+        'cost_price': (row['cost_price'] as num?)?.toDouble() ?? 0.0,
+        'sale_price': (row['sale_price'] as num?)?.toDouble() ?? 0.0,
+        'current_qty': (row['current_qty'] as num?)?.toDouble() ?? 0.0,
+        'reorder_level': (row['reorder_level'] as num?)?.toDouble() ?? 5.0,
+        'expiry_date': row['expiry_date']?.toString(),
+        'updated_at': row['updated_at']?.toString() ??
+            DateTime.now().toUtc().toIso8601String(),
+      },
+    );
 
-    await _pullByTenant('partners', 'tenant_id', (row) => {
-          'id': row['id'],
-          'tenant_id': row['tenant_id'],
-          'partner_type': row['partner_type'],
-          'name_ar': row['name_ar'],
-          'phone': row['phone'],
-          'balance': (row['balance'] as num?)?.toDouble() ?? 0.0,
-        });
+    // 5. مخزون الفروع
+    await _pullBranchStock();
 
-    await _pullByTenant('invoices', 'tenant_id', (row) => {
-          'id': row['id'],
-          'tenant_id': row['tenant_id'],
-          'partner_id': row['partner_id'],
-          'invoice_type': row['invoice_type'],
-          'payment_method': row['payment_method'] ?? 'cash',
-          'total_amount': (row['total_amount'] as num?)?.toDouble() ?? 0.0,
-          'invoice_date': row['invoice_date']?.toString() ??
-              DateTime.now().toUtc().toIso8601String(),
-        });
+    // 6. العملاء والموردون
+    await _pullByTenant(
+      'partners',
+      'tenant_id',
+      (row) => {
+        'id': row['id'],
+        'tenant_id': row['tenant_id'],
+        'partner_type': row['partner_type'],
+        'name_ar': row['name_ar'],
+        'name_en': row['name_en'],
+        'phone': row['phone'],
+        'balance': (row['balance'] as num?)?.toDouble() ?? 0.0,
+      },
+    );
 
-    // invoice_items لا يحتوي tenant_id في schema.sql لذا نسحبه عبر الربط مع invoices
+    // 7. الفواتير
+    await _pullByTenant(
+      'invoices',
+      'tenant_id',
+      (row) => {
+        'id': row['id'],
+        'tenant_id': row['tenant_id'],
+        'partner_id': row['partner_id'],
+        'branch_id': row['branch_id'],
+        'invoice_type': row['invoice_type'],
+        'payment_method': row['payment_method'] ?? 'cash',
+        'total_amount': (row['total_amount'] as num?)?.toDouble() ?? 0.0,
+        'invoice_date': row['invoice_date']?.toString() ??
+            DateTime.now().toUtc().toIso8601String(),
+      },
+    );
+
+    // 8. تفاصيل الفواتير (مربوطة عبر invoices لأنها لا تحتوي tenant_id)
     await _pullInvoiceItems();
   }
 
@@ -221,10 +270,8 @@ class SyncEngine {
     final db = await _localDb.database;
     final pendingIds = await _localDb.getPendingRecordKeys(tableName);
 
-    final data = await _supabase
-        .from(tableName)
-        .select()
-        .eq(tenantColumn, tenantId);
+    final data =
+        await _supabase.from(tableName).select().eq(tenantColumn, tenantId);
 
     final rows = List>.from(data);
     final batch = db.batch();
@@ -242,13 +289,63 @@ class SyncEngine {
     await batch.commit(noResult: true);
   }
 
+  Future<void> _pullBranchStock() async {
+    final db = await _localDb.database;
+    final pendingIds = await _localDb.getPendingRecordKeys('branch_stock');
+
+    final data =
+        await _supabase.from('branch_stock').select().eq('tenant_id', tenantId);
+
+    final rows = List>.from(data);
+    for (final raw in rows) {
+      final id = raw['id'] as String;
+      if (pendingIds.contains(id)) continue;
+
+      final branchId = raw['branch_id'] as String;
+      final itemId = raw['item_id'] as String;
+
+      // حماية السجلات المعلقة وتفادي تكرار نفس (branch_id, item_id) بمعرّف مختلف
+      final localMatch = await db.query(
+        'branch_stock',
+        columns: ['id'],
+        where: 'branch_id = ? AND item_id = ?',
+        whereArgs: [branchId, itemId],
+        limit: 1,
+      );
+      if (localMatch.isNotEmpty) {
+        final localId = localMatch.first['id'] as String;
+        if (pendingIds.contains(localId)) continue;
+        if (localId != id) {
+          await db
+              .delete('branch_stock', where: 'id = ?', whereArgs: [localId]);
+        }
+      }
+
+      await db.insert(
+        'branch_stock',
+        {
+          'id': id,
+          'tenant_id': raw['tenant_id'],
+          'branch_id': branchId,
+          'item_id': itemId,
+          'qty': (raw['qty'] as num?)?.toDouble() ?? 0.0,
+          'updated_at': raw['updated_at']?.toString() ??
+              DateTime.now().toUtc().toIso8601String(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+  }
+
   Future<void> _pullInvoiceItems() async {
     final db = await _localDb.database;
     final pendingIds = await _localDb.getPendingRecordKeys('invoice_items');
 
     final data = await _supabase
         .from('invoice_items')
-        .select('id, invoice_id, item_id, qty, unit_price, line_total, invoices!inner(tenant_id)')
+        .select(
+          'id, invoice_id, item_id, qty, unit_price, line_total, invoices!inner(tenant_id)',
+        )
         .eq('invoices.tenant_id', tenantId);
 
     final rows = List>.from(data);
