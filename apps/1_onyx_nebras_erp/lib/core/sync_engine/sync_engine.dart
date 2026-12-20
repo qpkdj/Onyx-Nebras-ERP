@@ -1,373 +1,550 @@
 import 'dart:async';
 import 'dart:convert';
+
 import 'package:flutter/foundation.dart';
-import 'package:sqflite/sqflite.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+
 import '../local_db/local_database.dart';
+
+/// ملخص نتيجة دورة المزامنة (رفع أو سحب أو مزامنة كاملة)
+class SyncResult {
+  final int pushed;
+  final int pulled;
+  final int failed;
+  final int skipped;
+  final bool alreadyRunning;
+  final List<String> errors;
+
+  const SyncResult({
+    this.pushed = 0,
+    this.pulled = 0,
+    this.failed = 0,
+    this.skipped = 0,
+    this.alreadyRunning = false,
+    this.errors = const <String>[],
+  });
+
+  bool get hasErrors => failed > 0 || errors.isNotEmpty;
+
+  SyncResult merge(SyncResult other) {
+    return SyncResult(
+      pushed: pushed + other.pushed,
+      pulled: pulled + other.pulled,
+      failed: failed + other.failed,
+      skipped: skipped + other.skipped,
+      alreadyRunning: alreadyRunning || other.alreadyRunning,
+      errors: <String>[...errors, ...other.errors],
+    );
+  }
+}
 
 class SyncEngine {
   final LocalDatabase _localDb;
-  final SupabaseClient _supabase;
-  final String tenantId;
+  final SupabaseClient? _supabase;
 
-  final ValueNotifier<bool> isOnline = ValueNotifier<bool>(true);
-  final ValueNotifier<bool> isSyncing = ValueNotifier<bool>(false);
-  final ValueNotifier<int> pendingCount = ValueNotifier<int>(0);
-  final ValueNotifier<DateTime?> lastSyncAt = ValueNotifier<DateTime?>(null);
-  final ValueNotifier<String?> lastError = ValueNotifier<String?>(null);
-
-  Timer? _autoTimer;
-
-  /// ترتيب الرفع حسب العلاقات بين الجداول (من الأب إلى الابن عند الإضافة/التعديل، وبالعكس عند الحذف)
-  static const Map<String, int> _pushPriority = {
-    'branches': 0,
-    'tenant_staff': 1,
-    'item_groups': 2,
-    'items': 3,
-    'branch_stock': 4,
-    'partners': 5,
-    'invoices': 6,
-    'invoice_items': 7,
+  /// جداول محلية فقط حتى تُنشأ في Supabase
+  static const Set<String> _localOnlyTables = <String>{
+    'vouchers',
   };
 
+  /// الجداول المعتمدة في Supabase للمزامنة
+  static const Set<String> _allowedRemoteTables = <String>{
+    'tenants',
+    'sectors',
+    'erp_activations',
+    'tenant_staff',
+    'branches',
+    'item_groups',
+    'items',
+    'branch_stock',
+    'partners',
+    'invoices',
+    'invoice_items',
+  };
+
+  static const int _invoiceChunkSize = 100;
+  static const int _defaultMaxRetries = 10;
+
+  Timer? _autoSyncTimer;
+
+  /// للاستماع من الواجهة (أيقونة المزامنة / آخر مزامنة ناجحة)
+  final ValueNotifier<bool> isSyncing = ValueNotifier<bool>(false);
+  final ValueNotifier<DateTime?> lastSyncAt = ValueNotifier<DateTime?>(null);
+
   SyncEngine({
-    required this.tenantId,
     LocalDatabase? localDb,
-    SupabaseClient? supabaseClient,
+    SupabaseClient? supabase,
   })  : _localDb = localDb ?? LocalDatabase.instance,
-        _supabase = supabaseClient ?? Supabase.instance.client;
+        _supabase = supabase ?? _trySupabaseClient();
 
-  /// تشغيل المزامنة الدورية في الخلفية
-  Future<void> startAutoSync({
-    Duration interval = const Duration(seconds: 45),
-  }) async {
-    await refreshPendingCount();
-    final savedLast = await _localDb.getMeta('last_sync_at');
-    if (savedLast != null) {
-      lastSyncAt.value = DateTime.tryParse(savedLast)?.toLocal();
+  static SupabaseClient? _trySupabaseClient() {
+    try {
+      return Supabase.instance.client;
+    } catch (_) {
+      return null;
     }
+  }
 
-    _autoTimer?.cancel();
-    _autoTimer = Timer.periodic(interval, (_) => syncNow());
-    unawaited(syncNow());
+  bool get isCloudConfigured => _supabase != null;
+
+  /// عدد العمليات المعلقة حالياً في طابور الرفع
+  Future<int> getPendingCount() async {
+    final pending = await _localDb.getPendingSyncItems();
+    return pending.length;
+  }
+
+  /// تشغيل مزامنة دورية تلقائية في الخلفية
+  void startAutoSync({
+    Duration interval = const Duration(minutes: 2),
+    String? tenantId,
+    String? tenantActivationId,
+  }) {
+    stopAutoSync();
+    _autoSyncTimer = Timer.periodic(interval, (_) {
+      unawaited(
+        syncAll(
+          tenantId: tenantId,
+          tenantActivationId: tenantActivationId,
+        ),
+      );
+    });
   }
 
   void stopAutoSync() {
-    _autoTimer?.cancel();
-    _autoTimer = null;
+    _autoSyncTimer?.cancel();
+    _autoSyncTimer = null;
   }
 
   void dispose() {
     stopAutoSync();
-    isOnline.dispose();
     isSyncing.dispose();
-    pendingCount.dispose();
     lastSyncAt.dispose();
-    lastError.dispose();
   }
 
-  Future<void> refreshPendingCount() async {
-    pendingCount.value = await _localDb.getPendingSyncCount();
-  }
+  // =========================================================================
+  // الدورة الكاملة: رفع الطابور المحلي ← سحب القطاعات والفروع والأصناف والفواتير والموظفين
+  // =========================================================================
 
-  /// تنفيذ دورة مزامنة كاملة: رفع التعديلات المحلية ثم سحب التحديثات من Supabase
-  Future<bool> syncNow() async {
-    if (isSyncing.value) return false;
+  Future<SyncResult> syncAll({
+    String? tenantId,
+    String? tenantActivationId,
+    DateTime? invoicesSince,
+    int maxRetries = _defaultMaxRetries,
+  }) async {
+    final client = _supabase;
+    if (client == null) {
+      return const SyncResult(
+        errors: <String>['Supabase client is not initialized'],
+      );
+    }
+
+    if (isSyncing.value) {
+      return const SyncResult(alreadyRunning: true);
+    }
+
     isSyncing.value = true;
-    lastError.value = null;
+    var aggregate = const SyncResult();
 
     try {
-      await _pushPendingChanges();
-      await _pullRemoteChanges();
+      final activation = await _localDb.getSavedActivationRecord();
+      final resolvedTenantId = (tenantId != null && tenantId.trim().isNotEmpty)
+          ? tenantId.trim()
+          : (activation?['tenant_id']?.toString().trim() ?? '');
+      final resolvedActivationId =
+          (tenantActivationId != null && tenantActivationId.trim().isNotEmpty)
+              ? tenantActivationId.trim()
+              : (activation?['id']?.toString().trim() ?? '');
 
-      final nowUtc = DateTime.now().toUtc();
-      await _localDb.setMeta('last_sync_at', nowUtc.toIso8601String());
-      lastSyncAt.value = nowUtc.toLocal();
-      isOnline.value = true;
-      await refreshPendingCount();
-      return true;
-    } catch (e) {
-      isOnline.value = false;
-      lastError.value = e.toString();
-      await refreshPendingCount();
-      return false;
+      // 1. دفع التعديلات المحلية المعلقة أولاً
+      final pushResult = await pushPendingChanges(maxRetries: maxRetries);
+      aggregate = aggregate.merge(pushResult);
+
+      // 2. سحب القطاعات (متاحة للقراءة العامة)
+      try {
+        final sectorsCount = await pullSectors();
+        aggregate = aggregate.merge(SyncResult(pulled: sectorsCount));
+      } catch (e) {
+        aggregate = aggregate.merge(
+          SyncResult(errors: <String>['sectors: ${_truncate(e.toString())}']),
+        );
+      }
+
+      // 3. سحب بيانات المنشأة إذا توفر tenant_id
+      if (resolvedTenantId.isNotEmpty) {
+        final catalogResult = await pullCatalog(resolvedTenantId);
+        aggregate = aggregate.merge(catalogResult);
+
+        final invoicesResult = await pullInvoicesAndLines(
+          resolvedTenantId,
+          since: invoicesSince,
+        );
+        aggregate = aggregate.merge(invoicesResult);
+      } else {
+        aggregate = aggregate.merge(
+          const SyncResult(
+            errors: <String>['Missing tenant_id in activation record'],
+          ),
+        );
+      }
+
+      // 4. سحب الموظفين والصلاحيات عبر tenant_activation_id
+      if (resolvedActivationId.isNotEmpty) {
+        try {
+          final staffCount = await syncStaff(resolvedActivationId);
+          aggregate = aggregate.merge(SyncResult(pulled: staffCount));
+        } catch (e) {
+          aggregate = aggregate.merge(
+            SyncResult(
+              errors: <String>['tenant_staff: ${_truncate(e.toString())}'],
+            ),
+          );
+        }
+      }
+
+      // 5. تحديث حالة التفعيل من السحابة بصمت (إن سمحت الجلسة)
+      await refreshActivation(
+        activationId: resolvedActivationId.isNotEmpty ? resolvedActivationId : null,
+        deviceHwid: activation?['device_hwid']?.toString(),
+      );
+
+      if (!aggregate.hasErrors) {
+        lastSyncAt.value = DateTime.now();
+      }
+      return aggregate;
     } finally {
       isSyncing.value = false;
     }
   }
 
-  Future<void> _pushPendingChanges() async {
-    final pending = await _localDb.getPendingSyncItems();
-    if (pending.isEmpty) return;
+  // =========================================================================
+  // 1. دفع التعديلات المحلية المعلقة من sync_queue إلى Supabase
+  // =========================================================================
 
-    // ترتيب الرفع: الإدخال والتعديل من الأب إلى الابن، والحذف بالعكس
+  Future<SyncResult> pushPendingChanges({
+    int maxRetries = _defaultMaxRetries,
+  }) async {
+    final client = _supabase;
+    if (client == null) {
+      return const SyncResult(
+        errors: <String>['Supabase client is not initialized'],
+      );
+    }
+
+    final pending = await _localDb.getPendingSyncItems();
+    if (pending.isEmpty) return const SyncResult();
+
+    // ترتيب صريح: الأولوية الأعلى أولاً (الأب قبل الابن) ثم الأقدم
     final sorted = List>.from(pending)
       ..sort((a, b) {
-        final opA = a['operation'] as String;
-        final opB = b['operation'] as String;
-        if (opA != opB) return opA == 'upsert' ? -1 : 1;
-
-        final pA = _pushPriority[a['table_name']] ?? 99;
-        final pB = _pushPriority[b['table_name']] ?? 99;
-        return opA == 'upsert' ? pA.compareTo(pB) : pB.compareTo(pA);
+        final pa = (a['priority'] as num?)?.toInt() ?? 0;
+        final pb = (b['priority'] as num?)?.toInt() ?? 0;
+        if (pb != pa) return pb.compareTo(pa);
+        final ta = a['created_at']?.toString() ?? '';
+        final tb = b['created_at']?.toString() ?? '';
+        return ta.compareTo(tb);
       });
 
+    int pushed = 0;
+    int failed = 0;
+    int skipped = 0;
+    final errors = <String>[];
+
+    // منع إرسال الأبناء في نفس الدورة إذا فشل سجل الأب
+    final failedBranchIds = <String>{};
+    final failedItemIds = <String>{};
+    final failedInvoiceIds = <String>{};
+
     for (final entry in sorted) {
-      final queueId = entry['queue_id'] as int;
-      final tableName = entry['table_name'] as String;
-      final recordId = entry['record_id'] as String;
-      final operation = entry['operation'] as String;
+      final queueId = entry['id']?.toString().trim() ?? '';
+      final table = entry['table_name']?.toString().trim() ?? '';
+      final recordId = entry['record_id']?.toString().trim() ?? '';
+      final operation =
+          (entry['operation']?.toString().trim() ?? 'upsert').toLowerCase();
+      final rawPayload = entry['payload_json']?.toString() ?? '{}';
+      final retryCount = (entry['retry_count'] as num?)?.toInt() ?? 0;
+
+      if (queueId.isEmpty || table.isEmpty || recordId.isEmpty) {
+        skipped++;
+        continue;
+      }
+
+      if (_localOnlyTables.contains(table) ||
+          !_allowedRemoteTables.contains(table)) {
+        skipped++;
+        continue;
+      }
+
+      if (retryCount >= maxRetries) {
+        skipped++;
+        continue;
+      }
 
       try {
-        if (operation == 'upsert') {
-          final rawJson = entry['payload_json'] as String?;
-          if (rawJson != null && rawJson.isNotEmpty) {
-            final payload = jsonDecode(rawJson) as Map<String, dynamic>;
-
-            if (tableName == 'branches') {
-              payload['is_main'] = LocalDatabase.toBool(payload['is_main']);
-              payload['is_active'] = LocalDatabase.toBool(payload['is_active']);
-              await _supabase.from(tableName).upsert(payload);
-            } else if (tableName == 'branch_stock') {
-              // منع تعارض قيد UNIQUE(branch_id, item_id) عند التعديل أوفلاين من أكثر من جهاز
-              await _supabase
-                  .from(tableName)
-                  .upsert(payload, onConflict: 'branch_id,item_id');
-            } else {
-              if (tableName == 'tenant_staff') {
-                payload['can_delete_invoice'] =
-                    LocalDatabase.toBool(payload['can_delete_invoice']);
-                payload['can_edit_price'] =
-                    LocalDatabase.toBool(payload['can_edit_price']);
-                payload['can_view_reports'] =
-                    LocalDatabase.toBool(payload['can_view_reports']);
-              }
-              await _supabase.from(tableName).upsert(payload);
-            }
-          }
-        } else if (operation == 'delete') {
-          await _supabase.from(tableName).delete().eq('id', recordId);
+        if (operation == 'delete') {
+          await client.from(table).delete().eq('id', recordId);
+          await _localDb.removeSyncItem(queueId);
+          pushed++;
+          continue;
         }
 
+        final dynamic decoded = jsonDecode(rawPayload);
+        Map<String, dynamic> rawMap;
+        if (decoded is Map<String, dynamic>) {
+          rawMap = decoded;
+        } else if (decoded is Map) {
+          rawMap = Map<String, dynamic>.from(decoded);
+        } else {
+          await _localDb.recordSyncFailure(
+            queueId,
+            'Invalid payload_json format',
+          );
+          failed++;
+          errors.add('$table/$recordId: invalid JSON object');
+          continue;
+        }
+
+        final payload = LocalDatabase.toSupabasePayload(table, rawMap);
+
+        // تخطي مؤقت للسجلات التابعة إذا فشل أصلها في نفس الدورة
+        if (table == 'branch_stock') {
+          final bId = payload['branch_id']?.toString() ?? '';
+          final iId = payload['item_id']?.toString() ?? '';
+          if (failedBranchIds.contains(bId) || failedItemIds.contains(iId)) {
+            skipped++;
+            continue;
+          }
+        } else if (table == 'invoice_items') {
+          final invId = payload['invoice_id']?.toString() ?? '';
+          if (failedInvoiceIds.contains(invId)) {
+            skipped++;
+            continue;
+          }
+        }
+
+        await client.from(table).upsert(payload);
         await _localDb.removeSyncItem(queueId);
+        pushed++;
       } catch (e) {
-        await _localDb.markSyncError(queueId, e.toString());
-        rethrow;
+        if (table == 'branches') failedBranchIds.add(recordId);
+        if (table == 'items') failedItemIds.add(recordId);
+        if (table == 'invoices') failedInvoiceIds.add(recordId);
+
+        final msg = _truncate(e.toString());
+        await _localDb.recordSyncFailure(queueId, msg);
+        failed++;
+        errors.add('$table/$recordId: $msg');
       }
     }
+
+    return SyncResult(
+      pushed: pushed,
+      failed: failed,
+      skipped: skipped,
+      errors: errors,
+    );
   }
 
-  /// سحب الموظفين فقط (مفيد عند تحديث الصلاحيات من جهاز آخر)
-  Future<void> pullStaffOnly() async {
-    final db = await _localDb.database;
-    final pendingStaff = await _localDb.getPendingRecordKeys('tenant_staff');
-    final remoteStaff = await _supabase
+  // =========================================================================
+  // 2. دوال السحب العامة والخاصة بكل وحدة
+  // =========================================================================
+
+  Future<List>> fetchRemoteTable({
+    required String table,
+    required String tenantId,
+  }) async {
+    final client = _supabase;
+    if (client == null ||
+        tenantId.trim().isEmpty ||
+        !_allowedRemoteTables.contains(table)) {
+      return >[];
+    }
+
+    final data = await client
+        .from(table)
+        .select()
+        .eq('tenant_id', tenantId.trim());
+
+    return data
+        .map((row) => Map<String, dynamic>.from(row))
+        .toList();
+  }
+
+  Future<int> pullSectors() async {
+    final client = _supabase;
+    if (client == null) return 0;
+
+    final data = await client.from('sectors').select();
+    final rows = data
+        .map((row) => Map<String, dynamic>.from(row))
+        .toList();
+
+    for (final row in rows) {
+      await _localDb.upsertRowFromRemote('sectors', row);
+    }
+    return rows.length;
+  }
+
+  /// سحب الموظفين والصلاحيات بناءً على tenant_activation_id
+  Future<int> syncStaff(String tenantActivationId) async {
+    final client = _supabase;
+    final cleanId = tenantActivationId.trim();
+    if (client == null || cleanId.isEmpty) return 0;
+
+    final data = await client
         .from('tenant_staff')
         .select()
-        .eq('tenant_activation_id', tenantId);
+        .eq('tenant_activation_id', cleanId);
 
-    for (final raw in List>.from(remoteStaff)) {
-      final id = raw['id'] as String;
-      if (pendingStaff.contains(id)) continue;
-      await db.insert(
-        'tenant_staff',
-        LocalDatabase.staffRemoteToSqlite(raw),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+    final rows = data
+        .map((row) => Map<String, dynamic>.from(row))
+        .toList();
+
+    for (final row in rows) {
+      await _localDb.upsertRowFromRemote('tenant_staff', row);
     }
-    isOnline.value = true;
+    return rows.length;
   }
 
-  Future<void> _pullRemoteChanges() async {
-    // 1. الفروع أولاً (لأن الموظفين والفواتير ومخزون الفروع ترتبط بها)
-    await _pullByTenant(
+  /// سحب الفروع، مجموعات الأصناف، الأصناف، أرصدة الفروع، والشركاء
+  Future<SyncResult> pullCatalog(String tenantId) async {
+    final cleanTenantId = tenantId.trim();
+    if (_supabase == null || cleanTenantId.isEmpty) {
+      return const SyncResult();
+    }
+
+    int pulled = 0;
+    final errors = <String>[];
+
+    // الترتيب مهم: الفروع والمجموعات قبل الأصناف وbranch_stock
+    const orderedTables = <String>[
       'branches',
-      'tenant_id',
-      LocalDatabase.branchRemoteToSqlite,
-    );
-
-    // 2. الموظفون
-    await pullStaffOnly();
-
-    // 3. مجموعات الأصناف
-    await _pullByTenant(
       'item_groups',
-      'tenant_id',
-      (row) => {
-        'id': row['id'],
-        'tenant_id': row['tenant_id'],
-        'name_ar': row['name_ar'],
-        'name_en': row['name_en'],
-      },
-    );
-
-    // 4. الأصناف
-    await _pullByTenant(
       'items',
-      'tenant_id',
-      (row) => {
-        'id': row['id'],
-        'tenant_id': row['tenant_id'],
-        'group_id': row['group_id'],
-        'sub_department': row['sub_department'],
-        'barcode': row['barcode'],
-        'name_ar': row['name_ar'],
-        'name_en': row['name_en'],
-        'cost_price': (row['cost_price'] as num?)?.toDouble() ?? 0.0,
-        'sale_price': (row['sale_price'] as num?)?.toDouble() ?? 0.0,
-        'current_qty': (row['current_qty'] as num?)?.toDouble() ?? 0.0,
-        'reorder_level': (row['reorder_level'] as num?)?.toDouble() ?? 5.0,
-        'expiry_date': row['expiry_date']?.toString(),
-        'updated_at': row['updated_at']?.toString() ??
-            DateTime.now().toUtc().toIso8601String(),
-      },
-    );
-
-    // 5. مخزون الفروع
-    await _pullBranchStock();
-
-    // 6. العملاء والموردون
-    await _pullByTenant(
+      'branch_stock',
       'partners',
-      'tenant_id',
-      (row) => {
-        'id': row['id'],
-        'tenant_id': row['tenant_id'],
-        'partner_type': row['partner_type'],
-        'name_ar': row['name_ar'],
-        'name_en': row['name_en'],
-        'phone': row['phone'],
-        'balance': (row['balance'] as num?)?.toDouble() ?? 0.0,
-      },
-    );
+    ];
 
-    // 7. الفواتير
-    await _pullByTenant(
-      'invoices',
-      'tenant_id',
-      (row) => {
-        'id': row['id'],
-        'tenant_id': row['tenant_id'],
-        'partner_id': row['partner_id'],
-        'branch_id': row['branch_id'],
-        'invoice_type': row['invoice_type'],
-        'payment_method': row['payment_method'] ?? 'cash',
-        'total_amount': (row['total_amount'] as num?)?.toDouble() ?? 0.0,
-        'invoice_date': row['invoice_date']?.toString() ??
-            DateTime.now().toUtc().toIso8601String(),
-      },
-    );
-
-    // 8. تفاصيل الفواتير (مربوطة عبر invoices لأنها لا تحتوي tenant_id)
-    await _pullInvoiceItems();
-  }
-
-  Future<void> _pullByTenant(
-    String tableName,
-    String tenantColumn,
-    Map<String, dynamic> Function(Map<String, dynamic> row) mapToSqlite,
-  ) async {
-    final db = await _localDb.database;
-    final pendingIds = await _localDb.getPendingRecordKeys(tableName);
-
-    final data =
-        await _supabase.from(tableName).select().eq(tenantColumn, tenantId);
-
-    final rows = List>.from(data);
-    final batch = db.batch();
-
-    for (final raw in rows) {
-      final id = raw['id'] as String;
-      if (pendingIds.contains(id)) continue;
-      batch.insert(
-        tableName,
-        mapToSqlite(raw),
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+    for (final table in orderedTables) {
+      try {
+        final rows = await fetchRemoteTable(
+          table: table,
+          tenantId: cleanTenantId,
+        );
+        for (final row in rows) {
+          await _localDb.upsertRowFromRemote(table, row);
+        }
+        pulled += rows.length;
+      } catch (e) {
+        errors.add('$table: ${_truncate(e.toString())}');
+      }
     }
 
-    await batch.commit(noResult: true);
+    return SyncResult(pulled: pulled, errors: errors);
   }
 
-  Future<void> _pullBranchStock() async {
-    final db = await _localDb.database;
-    final pendingIds = await _localDb.getPendingRecordKeys('branch_stock');
+  /// سحب الفواتير ثم بنودها عبر دفعات invoice_id (لأن invoice_items بدون tenant_id)
+  Future<SyncResult> pullInvoicesAndLines(
+    String tenantId, {
+    DateTime? since,
+  }) async {
+    final client = _supabase;
+    final cleanTenantId = tenantId.trim();
+    if (client == null || cleanTenantId.isEmpty) {
+      return const SyncResult();
+    }
 
-    final data =
-        await _supabase.from('branch_stock').select().eq('tenant_id', tenantId);
+    int pulled = 0;
+    final errors = <String>[];
 
-    final rows = List>.from(data);
-    for (final raw in rows) {
-      final id = raw['id'] as String;
-      if (pendingIds.contains(id)) continue;
+    try {
+      var query = client
+          .from('invoices')
+          .select()
+          .eq('tenant_id', cleanTenantId);
 
-      final branchId = raw['branch_id'] as String;
-      final itemId = raw['item_id'] as String;
-
-      // حماية السجلات المعلقة وتفادي تكرار نفس (branch_id, item_id) بمعرّف مختلف
-      final localMatch = await db.query(
-        'branch_stock',
-        columns: ['id'],
-        where: 'branch_id = ? AND item_id = ?',
-        whereArgs: [branchId, itemId],
-        limit: 1,
-      );
-      if (localMatch.isNotEmpty) {
-        final localId = localMatch.first['id'] as String;
-        if (pendingIds.contains(localId)) continue;
-        if (localId != id) {
-          await db
-              .delete('branch_stock', where: 'id = ?', whereArgs: [localId]);
-        }
+      if (since != null) {
+        query = query.gte('invoice_date', since.toUtc().toIso8601String());
       }
 
-      await db.insert(
-        'branch_stock',
-        {
-          'id': id,
-          'tenant_id': raw['tenant_id'],
-          'branch_id': branchId,
-          'item_id': itemId,
-          'qty': (raw['qty'] as num?)?.toDouble() ?? 0.0,
-          'updated_at': raw['updated_at']?.toString() ??
-              DateTime.now().toUtc().toIso8601String(),
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
+      final rawInvoices = await query;
+      final invoices = rawInvoices
+          .map((row) => Map<String, dynamic>.from(row))
+          .toList();
+
+      final invoiceIds = <String>[];
+      for (final inv in invoices) {
+        await _localDb.upsertRowFromRemote('invoices', inv);
+        final id = inv['id']?.toString().trim() ?? '';
+        if (id.isNotEmpty) invoiceIds.add(id);
+      }
+      pulled += invoices.length;
+
+      // سحب بنود الفواتير على دفعات لتجنب تجاوز طول عنوان الطلب
+      for (var i = 0; i < invoiceIds.length; i += _invoiceChunkSize) {
+        final end = (i + _invoiceChunkSize < invoiceIds.length)
+            ? i + _invoiceChunkSize
+            : invoiceIds.length;
+        final chunk = invoiceIds.sublist(i, end);
+
+        final rawLines = await client
+            .from('invoice_items')
+            .select()
+            .inFilter('invoice_id', chunk);
+
+        final lines = rawLines
+            .map((row) => Map<String, dynamic>.from(row))
+            .toList();
+
+        for (final line in lines) {
+          await _localDb.upsertRowFromRemote('invoice_items', line);
+        }
+        pulled += lines.length;
+      }
+    } catch (e) {
+      errors.add('invoices/invoice_items: ${_truncate(e.toString())}');
+    }
+
+    return SyncResult(pulled: pulled, errors: errors);
+  }
+
+  /// تحديث سجل التفعيل المحلي من Supabase عند توفر الصلاحية
+  Future?> refreshActivation({
+    String? activationId,
+    String? deviceHwid,
+  }) async {
+    final client = _supabase;
+    if (client == null) return null;
+
+    try {
+      Map<String, dynamic>? row;
+      if (activationId != null && activationId.trim().isNotEmpty) {
+        final data = await client
+            .from('erp_activations')
+            .select()
+            .eq('id', activationId.trim())
+            .maybeSingle();
+        if (data != null) row = Map<String, dynamic>.from(data);
+      } else if (deviceHwid != null && deviceHwid.trim().isNotEmpty) {
+        final data = await client
+            .from('erp_activations')
+            .select()
+            .eq('device_hwid', deviceHwid.trim())
+            .limit(1)
+            .maybeSingle();
+        if (data != null) row = Map<String, dynamic>.from(data);
+      }
+
+      if (row != null) {
+        await _localDb.saveActivationRecord(row);
+      }
+      return row;
+    } catch (_) {
+      return null;
     }
   }
 
-  Future<void> _pullInvoiceItems() async {
-    final db = await _localDb.database;
-    final pendingIds = await _localDb.getPendingRecordKeys('invoice_items');
-
-    final data = await _supabase
-        .from('invoice_items')
-        .select(
-          'id, invoice_id, item_id, qty, unit_price, line_total, invoices!inner(tenant_id)',
-        )
-        .eq('invoices.tenant_id', tenantId);
-
-    final rows = List>.from(data);
-    final batch = db.batch();
-
-    for (final raw in rows) {
-      final id = raw['id'] as String;
-      if (pendingIds.contains(id)) continue;
-      batch.insert(
-        'invoice_items',
-        {
-          'id': id,
-          'invoice_id': raw['invoice_id'],
-          'item_id': raw['item_id'],
-          'qty': (raw['qty'] as num?)?.toDouble() ?? 0.0,
-          'unit_price': (raw['unit_price'] as num?)?.toDouble() ?? 0.0,
-          'line_total': (raw['line_total'] as num?)?.toDouble() ?? 0.0,
-        },
-        conflictAlgorithm: ConflictAlgorithm.replace,
-      );
-    }
-
-    await batch.commit(noResult: true);
+  static String _truncate(String value, {int maxLength = 400}) {
+    if (value.length <= maxLength) return value;
+    return '${value.substring(0, maxLength)}...';
   }
 }
