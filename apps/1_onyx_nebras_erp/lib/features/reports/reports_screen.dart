@@ -1,18 +1,32 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import '../../core/i18n/app_localizations.dart';
 import '../../core/local_db/local_database.dart';
 import '../../core/sync_engine/sync_engine.dart';
 import '../permissions/staff_permissions_screen.dart';
-import 'report_exporter.dart';
+import '../pos_sales/pos_print_bridge.dart';
+import '../settings/printer_config_service.dart';
+import 'reports_print_service.dart';
+
+class _ReportViewData {
+  final String title;
+  final List<String> columns;
+  final List<List<String>> rows;
+  final List<String?> rowInvoiceIds;
+  final List<ReportSummaryMetric> metrics;
+
+  const _ReportViewData({
+    required this.title,
+    required this.columns,
+    required this.rows,
+    this.rowInvoiceIds = const [],
+    this.metrics = const [],
+  });
+}
 
 class ReportsScreen extends StatefulWidget {
   final Map<String, dynamic> activationRecord;
   final StaffSession staffSession;
   final SyncEngine syncEngine;
-
-  /// 'by_item' | 'by_group' | 'by_supplier' | 'by_customer' | 'by_invoices' |
-  /// 'by_stock_move' | 'by_expiry' | 'by_reorder' | 'cross_filter' | 'financial'
   final String initialMode;
 
   const ReportsScreen({
@@ -20,7 +34,7 @@ class ReportsScreen extends StatefulWidget {
     required this.activationRecord,
     required this.staffSession,
     required this.syncEngine,
-    this.initialMode = 'cross_filter',
+    this.initialMode = 'by_invoices',
   });
 
   @override
@@ -35,57 +49,27 @@ class _ReportsScreenState extends State<ReportsScreen> {
   final _searchCtrl = TextEditingController();
 
   late String _mode;
-  bool _isLoading = true;
-  bool _isExporting = false;
-  bool _showFilters = true;
-  String? _loadError;
+  bool _loading = true;
+  bool _exporting = false;
+  String _currency = '';
 
-  // خيارات الفلاتر المحملة من SQLite
-  List> _branches = [];
+  DateTime? _fromDate;
+  DateTime? _toDate;
+  String _selectedGroupId = _all;
+  String _selectedItemId = _all;
+  String _selectedPartnerId = _all;
+  String _selectedInvoiceType = _all; // all | sale | purchase | stock_in | stock_out
+  String _selectedPayment = _all; // all | cash | credit | visa | mastercard
+  String _expiryFilter = '90'; // expired | 30 | 60 | 90 | all
+  String _searchText = '';
+
   List> _groups = [];
   List> _items = [];
   List> _partners = [];
-
-  // قيم الفلاتر الحالية
-  DateTime? _dateFrom;
-  DateTime? _dateTo;
-  String _branchId = _all;
-  String _groupId = _all;
-  String _itemId = _all;
-  String _partnerId = _all;
-  String _invoiceType = _all; // all | sale | purchase | stock_in | stock_out
-  String _paymentMethod = _all; // all | cash | credit | visa | mastercard
-  String _searchText = '';
-  int _expiryDaysWindow = 60; // -1 الكل، 0 منتهي، 30، 60، 90
-
-  // نتائج التقارير
-  List> _rows = [];
-  Map<String, dynamic> _crossSummary = const {
-    'inv_count': 0,
-    'line_count': 0,
-    'total_qty': 0.0,
-    'total_amount': 0.0,
-  };
-  Map<String, dynamic> _financial = const {};
+  List> _invoices = [];
+  List> _invoiceLines = [];
 
   String get _tenantId => widget.activationRecord['id']?.toString() ?? '';
-  bool get _canView =>
-      widget.staffSession.isManager || widget.staffSession.canViewReports;
-
-  String get _companyName {
-    final candidates = [
-      widget.activationRecord['shop_name'],
-      widget.activationRecord['business_name'],
-      widget.activationRecord['company_name'],
-      widget.activationRecord['customer_name'],
-    ];
-    for (final c in candidates) {
-      final s = c?.toString().trim() ?? '';
-      if (s.isNotEmpty) return s;
-    }
-    return _t('أونكس نبراس ERP', 'Onyx Nebras ERP');
-  }
-
   String _t(String ar, String en) => _lc.isArabic ? ar : en;
 
   @override
@@ -93,14 +77,16 @@ class _ReportsScreenState extends State<ReportsScreen> {
     super.initState();
     _mode = widget.initialMode;
     final now = DateTime.now();
-    _dateFrom = DateTime(now.year, now.month, now.day).subtract(
-      const Duration(days: 30),
-    );
-    _dateTo = DateTime(now.year, now.month, now.day);
-    if (_canView) {
-      _initAndRun();
-    } else {
-      _isLoading = false;
+    _fromDate = DateTime(now.year, now.month, 1);
+    _toDate = now;
+    _loadAll();
+  }
+
+  @override
+  void didUpdateWidget(covariant ReportsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialMode != widget.initialMode) {
+      setState(() => _mode = widget.initialMode);
     }
   }
 
@@ -110,1054 +96,990 @@ class _ReportsScreenState extends State<ReportsScreen> {
     super.dispose();
   }
 
-  Future<void> _initAndRun() async {
-    await _loadFilterOptions();
-    await _runReport();
+  double _d(Object? v) => (v as num?)?.toDouble() ?? double.tryParse('$v') ?? 0;
+
+  String _fmtMoney(double v) {
+    final s = v.toStringAsFixed(2);
+    return _currency.isEmpty ? s : '$s $_currency';
   }
 
-  Future<void> _loadFilterOptions() async {
-    final db = await _localDb.database;
-    final branches = await _localDb.getBranches(_tenantId);
-    final groups = await db.query(
-      'item_groups',
-      where: 'tenant_id = ?',
-      whereArgs: [_tenantId],
-      orderBy: 'name_ar ASC',
-    );
-    final items = await db.query(
-      'items',
-      columns: ['id', 'name_ar', 'name_en', 'group_id', 'barcode'],
-      where: 'tenant_id = ?',
-      whereArgs: [_tenantId],
-      orderBy: 'name_ar ASC',
-    );
-    final partners = await db.query(
-      'partners',
-      columns: ['id', 'partner_type', 'name_ar', 'name_en', 'balance'],
-      where: 'tenant_id = ?',
-      whereArgs: [_tenantId],
-      orderBy: 'name_ar ASC',
-    );
+  String _fmtQty(double q) => q.toStringAsFixed(q % 1 == 0 ? 0 : 2);
 
-    if (!mounted) return;
-    setState(() {
-      _branches = branches;
-      _groups = List>.from(groups);
-      _items = List>.from(items);
-      _partners = List>.from(partners);
-    });
-  }
-
-  String _fmtDate(DateTime d) {
-    final y = d.year.toString().padLeft(4, '0');
-    final m = d.month.toString().padLeft(2, '0');
-    final day = d.day.toString().padLeft(2, '0');
-    return '$y-$m-$day';
-  }
-
-  String _fmtDateTime(String? raw) {
-    if (raw == null || raw.isEmpty) return '';
-    return raw.length >= 16 ? raw.substring(0, 16).replaceFirst('T', ' ') : raw;
-  }
-
-  String _fmtNum(num? v, {int decimals = 2}) {
-    final val = (v ?? 0).toDouble();
-    return val.toStringAsFixed(decimals);
-  }
-
-  String _fmtQty(num? v) {
-    final val = (v ?? 0).toDouble();
-    return val.toStringAsFixed(val % 1 == 0 ? 0 : 2);
-  }
-
-  DateTime? _parseIsoDate(String? raw) {
-    if (raw == null || raw.trim().isEmpty) return null;
-    final clean = raw.trim();
-    final datePart = clean.length >= 10 ? clean.substring(0, 10) : clean;
-    return DateTime.tryParse(datePart);
-  }
-
-  String get _currentBranchLabel {
-    if (_branchId == _all) return _t('كل الفروع', 'All Branches');
-    for (final b in _branches) {
-      if (b['id'] == _branchId) {
-        return _lc.pick(b['name_ar'] as String?, b['name_en'] as String?);
-      }
-    }
-    return _t('كل الفروع', 'All Branches');
-  }
-
-  String get _currentDateRangeLabel {
-    if (!_usesDates) return _t('الوضع الحالي', 'Current Snapshot');
-    if (_dateFrom == null && _dateTo == null) {
-      return _t('كل التواريخ', 'All Dates');
-    }
-    final fromStr = _dateFrom != null ? _fmtDate(_dateFrom!) : '...';
-    final toStr = _dateTo != null ? _fmtDate(_dateTo!) : '...';
-    return '$fromStr - $toStr';
-  }
-
-  (List<String>, List<Object?>) _invoiceConditions({
-    bool includeType = true,
-    bool includePayment = true,
-  }) {
-    final clauses = <String>['inv.tenant_id = ?'];
-    final args = <Object?>[_tenantId];
-
-    if (_dateFrom != null) {
-      clauses.add('substr(inv.invoice_date, 1, 10) >= ?');
-      args.add(_fmtDate(_dateFrom!));
-    }
-    if (_dateTo != null) {
-      clauses.add('substr(inv.invoice_date, 1, 10) <= ?');
-      args.add(_fmtDate(_dateTo!));
-    }
-    if (_branchId != _all) {
-      clauses.add('inv.branch_id = ?');
-      args.add(_branchId);
-    }
-    if (includeType && _invoiceType != _all) {
-      clauses.add('inv.invoice_type = ?');
-      args.add(_invoiceType);
-    }
-    if (includePayment && _paymentMethod != _all) {
-      clauses.add('inv.payment_method = ?');
-      args.add(_paymentMethod);
-    }
-
-    return (clauses, args);
-  }
-
-  Future<void> _runReport() async {
-    if (!_canView) return;
-    setState(() {
-      _isLoading = true;
-      _loadError = null;
-    });
-
+  Future<Set<String>> _cols(dynamic db, String table) async {
     try {
+      final rows = await db.rawQuery('PRAGMA table_info("$table")') as List;
+      return rows
+          .map((r) => (r as Map)['name']?.toString() ?? '')
+          .where((s) => s.isNotEmpty)
+          .toSet();
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> _loadAll() async {
+    if (!mounted) return;
+    setState(() => _loading = true);
+    try {
+      final settings = await PrinterConfigService.loadSettings();
       final db = await _localDb.database;
-      final q = _searchText.trim().toLowerCase();
 
-      switch (_mode) {
-        case 'by_item':
-          final (invClauses, invArgs) = _invoiceConditions();
-          if (_groupId != _all) {
-            invClauses.add('i.group_id = ?');
-            invArgs.add(_groupId);
-          }
-          if (q.isNotEmpty) {
-            invClauses.add(
-              '(LOWER(i.name_ar) LIKE ? OR LOWER(COALESCE(i.name_en, \'\')) LIKE ? OR LOWER(COALESCE(i.barcode, \'\')) LIKE ?)',
-            );
-            invArgs.addAll(['%$q%', '%$q%', '%$q%']);
-          }
-          final rows = await db.rawQuery(
-            '''
-            SELECT i.id AS item_id, i.name_ar, i.name_en, i.barcode,
-                   g.name_ar AS group_name_ar, g.name_en AS group_name_en,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'sale' THEN ii.qty ELSE 0 END), 0) AS sale_qty,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'sale' THEN ii.line_total ELSE 0 END), 0) AS sale_total,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'purchase' THEN ii.qty ELSE 0 END), 0) AS purchase_qty,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'purchase' THEN ii.line_total ELSE 0 END), 0) AS purchase_total,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'stock_in' THEN ii.qty ELSE 0 END), 0) AS in_qty,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'stock_out' THEN ii.qty ELSE 0 END), 0) AS out_qty,
-                   COUNT(DISTINCT inv.id) AS inv_count
-            FROM invoice_items ii
-            INNER JOIN invoices inv ON inv.id = ii.invoice_id
-            INNER JOIN items i ON i.id = ii.item_id
-            LEFT JOIN item_groups g ON g.id = i.group_id
-            WHERE ${invClauses.join(' AND ')}
-            GROUP BY i.id, i.name_ar, i.name_en, i.barcode, g.name_ar, g.name_en
-            ORDER BY sale_total DESC, purchase_total DESC, i.name_ar ASC
-            ''',
-            invArgs,
-          );
-          _rows = List>.from(rows);
-          break;
-
-        case 'by_group':
-          final (invClauses, invArgs) = _invoiceConditions();
-          final rows = await db.rawQuery(
-            '''
-            SELECT COALESCE(i.group_id, '') AS group_id,
-                   g.name_ar AS group_name_ar, g.name_en AS group_name_en,
-                   COUNT(DISTINCT i.id) AS items_count,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'sale' THEN ii.qty ELSE 0 END), 0) AS sale_qty,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'sale' THEN ii.line_total ELSE 0 END), 0) AS sale_total,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'sale' THEN ii.qty * i.cost_price ELSE 0 END), 0) AS est_cogs,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'purchase' THEN ii.qty ELSE 0 END), 0) AS purchase_qty,
-                   COALESCE(SUM(CASE WHEN inv.invoice_type = 'purchase' THEN ii.line_total ELSE 0 END), 0) AS purchase_total
-            FROM invoice_items ii
-            INNER JOIN invoices inv ON inv.id = ii.invoice_id
-            INNER JOIN items i ON i.id = ii.item_id
-            LEFT JOIN item_groups g ON g.id = i.group_id
-            WHERE ${invClauses.join(' AND ')}
-            GROUP BY COALESCE(i.group_id, ''), g.name_ar, g.name_en
-            ORDER BY sale_total DESC, purchase_total DESC
-            ''',
-            invArgs,
-          );
-          _rows = List>.from(rows).where((r) {
-            if (q.isEmpty) return true;
-            final nAr = (r['group_name_ar'] as String? ?? '').toLowerCase();
-            final nEn = (r['group_name_en'] as String? ?? '').toLowerCase();
-            return nAr.contains(q) || nEn.contains(q);
-          }).toList();
-          break;
-
-        case 'by_supplier':
-        case 'by_customer':
-          final isSupplier = _mode == 'by_supplier';
-          final invType = isSupplier ? 'purchase' : 'sale';
-          final pType = isSupplier ? 'supplier' : 'customer';
-
-          final joinClauses = <String>[
-            'inv.partner_id = p.id',
-            'inv.tenant_id = ?',
-            'inv.invoice_type = ?',
-          ];
-          final joinArgs = <Object?>[_tenantId, invType];
-          if (_dateFrom != null) {
-            joinClauses.add('substr(inv.invoice_date, 1, 10) >= ?');
-            joinArgs.add(_fmtDate(_dateFrom!));
-          }
-          if (_dateTo != null) {
-            joinClauses.add('substr(inv.invoice_date, 1, 10) <= ?');
-            joinArgs.add(_fmtDate(_dateTo!));
-          }
-          if (_branchId != _all) {
-            joinClauses.add('inv.branch_id = ?');
-            joinArgs.add(_branchId);
-          }
-          if (_paymentMethod != _all) {
-            joinClauses.add('inv.payment_method = ?');
-            joinArgs.add(_paymentMethod);
-          }
-
-          final whereClauses = <String>[
-            'p.tenant_id = ?',
-            'p.partner_type = ?',
-          ];
-          final whereArgs = <Object?>[_tenantId, pType];
-          if (q.isNotEmpty) {
-            whereClauses.add(
-              '(LOWER(p.name_ar) LIKE ? OR LOWER(COALESCE(p.name_en, \'\')) LIKE ? OR LOWER(COALESCE(p.phone, \'\')) LIKE ?)',
-            );
-            whereArgs.addAll(['%$q%', '%$q%', '%$q%']);
-          }
-
-          final rows = await db.rawQuery(
-            '''
-            SELECT p.id, p.name_ar, p.name_en, p.phone,
-                   p.balance AS current_balance,
-                   COUNT(inv.id) AS inv_count,
-                   COALESCE(SUM(inv.total_amount), 0) AS period_total,
-                   MAX(inv.invoice_date) AS last_date
-            FROM partners p
-            LEFT JOIN invoices inv ON ${joinClauses.join(' AND ')}
-            WHERE ${whereClauses.join(' AND ')}
-            GROUP BY p.id, p.name_ar, p.name_en, p.phone, p.balance
-            ORDER BY period_total DESC, p.balance DESC, p.name_ar ASC
-            ''',
-            [...joinArgs, ...whereArgs],
-          );
-          _rows = List>.from(rows);
-          break;
-
-        case 'by_invoices':
-          final (clauses, args) = _invoiceConditions();
-          if (_partnerId != _all) {
-            clauses.add('inv.partner_id = ?');
-            args.add(_partnerId);
-          }
-          if (q.isNotEmpty) {
-            clauses.add(
-              '(LOWER(COALESCE(p.name_ar, \'\')) LIKE ? OR LOWER(COALESCE(p.name_en, \'\')) LIKE ? OR LOWER(inv.id) LIKE ?)',
-            );
-            args.addAll(['%$q%', '%$q%', '%$q%']);
-          }
-          final rows = await db.rawQuery(
-            '''
-            SELECT inv.*,
-                   p.name_ar AS partner_name_ar,
-                   p.name_en AS partner_name_en,
-                   b.name_ar AS branch_name_ar,
-                   b.name_en AS branch_name_en
-            FROM invoices inv
-            LEFT JOIN partners p ON p.id = inv.partner_id
-            LEFT JOIN branches b ON b.id = inv.branch_id
-            WHERE ${clauses.join(' AND ')}
-            ORDER BY inv.invoice_date DESC
-            LIMIT 250
-            ''',
-            args,
-          );
-          _rows = List>.from(rows);
-          break;
-
-        case 'by_stock_move':
-        case 'cross_filter':
-          final (clauses, args) = _invoiceConditions();
-          if (_groupId != _all) {
-            clauses.add('i.group_id = ?');
-            args.add(_groupId);
-          }
-          if (_itemId != _all) {
-            clauses.add('ii.item_id = ?');
-            args.add(_itemId);
-          }
-          if (_partnerId != _all) {
-            clauses.add('inv.partner_id = ?');
-            args.add(_partnerId);
-          }
-          if (q.isNotEmpty) {
-            clauses.add(
-              '(LOWER(i.name_ar) LIKE ? OR LOWER(COALESCE(i.name_en, \'\')) LIKE ? OR LOWER(COALESCE(i.barcode, \'\')) LIKE ? OR LOWER(COALESCE(p.name_ar, \'\')) LIKE ? OR LOWER(COALESCE(p.name_en, \'\')) LIKE ?)',
-            );
-            final pat = '%$q%';
-            args.addAll([pat, pat, pat, pat, pat]);
-          }
-
-          final whereSql = clauses.join(' AND ');
-
-          final summaryRows = await db.rawQuery(
-            '''
-            SELECT COUNT(DISTINCT inv.id) AS inv_count,
-                   COUNT(ii.id) AS line_count,
-                   COALESCE(SUM(ii.qty), 0) AS total_qty,
-                   COALESCE(SUM(ii.line_total), 0) AS total_amount
-            FROM invoice_items ii
-            INNER JOIN invoices inv ON inv.id = ii.invoice_id
-            INNER JOIN items i ON i.id = ii.item_id
-            LEFT JOIN partners p ON p.id = inv.partner_id
-            WHERE $whereSql
-            ''',
-            args,
-          );
-          _crossSummary = summaryRows.isNotEmpty
-              ? Map<String, dynamic>.from(summaryRows.first)
-              : const {
-                  'inv_count': 0,
-                  'line_count': 0,
-                  'total_qty': 0.0,
-                  'total_amount': 0.0,
-                };
-
-          final rows = await db.rawQuery(
-            '''
-            SELECT ii.id AS line_id, ii.qty, ii.unit_price, ii.line_total,
-                   inv.id AS invoice_id, inv.invoice_type,
-                   inv.payment_method, inv.invoice_date,
-                   i.name_ar AS item_name_ar, i.name_en AS item_name_en,
-                   i.barcode,
-                   g.name_ar AS group_name_ar, g.name_en AS group_name_en,
-                   p.name_ar AS partner_name_ar, p.name_en AS partner_name_en,
-                   p.partner_type,
-                   b.name_ar AS branch_name_ar, b.name_en AS branch_name_en
-            FROM invoice_items ii
-            INNER JOIN invoices inv ON inv.id = ii.invoice_id
-            INNER JOIN items i ON i.id = ii.item_id
-            LEFT JOIN item_groups g ON g.id = i.group_id
-            LEFT JOIN partners p ON p.id = inv.partner_id
-            LEFT JOIN branches b ON b.id = inv.branch_id
-            WHERE $whereSql
-            ORDER BY inv.invoice_date DESC
-            LIMIT 300
-            ''',
-            args,
-          );
-          _rows = List>.from(rows);
-          break;
-
-        case 'by_expiry':
-          final hasBranch = _branchId != _all;
-          final args = <Object?>[];
-          if (hasBranch) args.add(_branchId);
-          final clauses = <String>[
-            'i.tenant_id = ?',
-            'i.expiry_date IS NOT NULL',
-            'trim(i.expiry_date) != \'\'',
-          ];
-          args.add(_tenantId);
-          if (_groupId != _all) {
-            clauses.add('i.group_id = ?');
-            args.add(_groupId);
-          }
-          if (q.isNotEmpty) {
-            clauses.add(
-              '(LOWER(i.name_ar) LIKE ? OR LOWER(COALESCE(i.name_en, \'\')) LIKE ? OR LOWER(COALESCE(i.barcode, \'\')) LIKE ?)',
-            );
-            args.addAll(['%$q%', '%$q%', '%$q%']);
-          }
-
-          final rows = await db.rawQuery(
-            '''
-            SELECT i.id, i.name_ar, i.name_en, i.barcode, i.expiry_date,
-                   i.cost_price, i.sale_price,
-                   g.name_ar AS group_name_ar, g.name_en AS group_name_en,
-                   ${hasBranch ? 'COALESCE(bs.qty, 0)' : 'i.current_qty'} AS stock_qty
-            FROM items i
-            ${hasBranch ? 'LEFT JOIN branch_stock bs ON bs.item_id = i.id AND bs.branch_id = ?' : ''}
-            LEFT JOIN item_groups g ON g.id = i.group_id
-            WHERE ${clauses.join(' AND ')}
-            ORDER BY substr(i.expiry_date, 1, 10) ASC
-            ''',
-            args,
-          );
-
-          final now = DateTime.now();
-          final today = DateTime(now.year, now.month, now.day);
-          final filtered = >[];
-          for (final raw in rows) {
-            final expDate = _parseIsoDate(raw['expiry_date'] as String?);
-            if (expDate == null) continue;
-            final daysLeft = expDate.difference(today).inDays;
-            if (_expiryDaysWindow == 0 && daysLeft > 0) continue;
-            if (_expiryDaysWindow > 0 && daysLeft > _expiryDaysWindow) continue;
-            filtered.add({...raw, 'days_left': daysLeft});
-          }
-          _rows = filtered;
-          break;
-
-        case 'by_reorder':
-          final hasBranch = _branchId != _all;
-          final args = <Object?>[];
-          if (hasBranch) args.add(_branchId);
-          final qtyExpr = hasBranch ? 'COALESCE(bs.qty, 0)' : 'i.current_qty';
-          final clauses = <String>[
-            'i.tenant_id = ?',
-            '$qtyExpr <= i.reorder_level',
-          ];
-          args.add(_tenantId);
-          if (_groupId != _all) {
-            clauses.add('i.group_id = ?');
-            args.add(_groupId);
-          }
-          if (q.isNotEmpty) {
-            clauses.add(
-              '(LOWER(i.name_ar) LIKE ? OR LOWER(COALESCE(i.name_en, \'\')) LIKE ? OR LOWER(COALESCE(i.barcode, \'\')) LIKE ?)',
-            );
-            args.addAll(['%$q%', '%$q%', '%$q%']);
-          }
-
-          final rows = await db.rawQuery(
-            '''
-            SELECT i.id, i.name_ar, i.name_en, i.barcode, i.reorder_level,
-                   i.cost_price, i.sale_price,
-                   g.name_ar AS group_name_ar, g.name_en AS group_name_en,
-                   $qtyExpr AS stock_qty,
-                   (i.reorder_level - $qtyExpr) AS deficit_qty
-            FROM items i
-            ${hasBranch ? 'LEFT JOIN branch_stock bs ON bs.item_id = i.id AND bs.branch_id = ?' : ''}
-            LEFT JOIN item_groups g ON g.id = i.group_id
-            WHERE ${clauses.join(' AND ')}
-            ORDER BY deficit_qty DESC, i.name_ar ASC
-            ''',
-            args,
-          );
-          _rows = List>.from(rows);
-          break;
-
-        case 'financial':
-          final (clauses, args) = _invoiceConditions(
-            includeType: false,
-            includePayment: false,
-          );
-          final whereSql = clauses.join(' AND ');
-
-          final breakdown = await db.rawQuery(
-            '''
-            SELECT inv.invoice_type, inv.payment_method,
-                   COUNT(*) AS cnt,
-                   COALESCE(SUM(inv.total_amount), 0) AS total
-            FROM invoices inv
-            WHERE $whereSql
-            GROUP BY inv.invoice_type, inv.payment_method
-            ''',
-            args,
-          );
-
-          final saleByPay = <String, double>{
-            'cash': 0,
-            'credit': 0,
-            'visa': 0,
-            'mastercard': 0,
-          };
-          final purchaseByPay = <String, double>{
-            'cash': 0,
-            'credit': 0,
-            'visa': 0,
-            'mastercard': 0,
-          };
-          double salesTotal = 0;
-          double purchasesTotal = 0;
-          double stockInTotal = 0;
-          double stockOutTotal = 0;
-          int salesCount = 0;
-          int purchasesCount = 0;
-
-          for (final r in breakdown) {
-            final type = r['invoice_type'] as String? ?? '';
-            final pay = r['payment_method'] as String? ?? 'cash';
-            final amt = (r['total'] as num?)?.toDouble() ?? 0.0;
-            final cnt = (r['cnt'] as num?)?.toInt() ?? 0;
-
-            if (type == 'sale') {
-              salesTotal += amt;
-              salesCount += cnt;
-              saleByPay[pay] = (saleByPay[pay] ?? 0) + amt;
-            } else if (type == 'purchase') {
-              purchasesTotal += amt;
-              purchasesCount += cnt;
-              purchaseByPay[pay] = (purchaseByPay[pay] ?? 0) + amt;
-            } else if (type == 'stock_in') {
-              stockInTotal += amt;
-            } else if (type == 'stock_out') {
-              stockOutTotal += amt;
-            }
-          }
-
-          final cogsRows = await db.rawQuery(
-            '''
-            SELECT COALESCE(SUM(ii.qty * i.cost_price), 0) AS est_cogs
-            FROM invoice_items ii
-            INNER JOIN invoices inv ON inv.id = ii.invoice_id
-            INNER JOIN items i ON i.id = ii.item_id
-            WHERE $whereSql AND inv.invoice_type = 'sale'
-            ''',
-            args,
-          );
-          final estCogs =
-              (cogsRows.first['est_cogs'] as num?)?.toDouble() ?? 0.0;
-
-          final partnerBalRows = await db.rawQuery(
-            '''
-            SELECT partner_type, COALESCE(SUM(balance), 0) AS total_bal
-            FROM partners
-            WHERE tenant_id = ?
-            GROUP BY partner_type
-            ''',
-            [_tenantId],
-          );
-          double receivables = 0;
-          double payables = 0;
-          for (final r in partnerBalRows) {
-            final pt = r['partner_type'] as String? ?? '';
-            final b = (r['total_bal'] as num?)?.toDouble() ?? 0.0;
-            if (pt == 'customer') receivables = b;
-            if (pt == 'supplier') payables = b;
-          }
-
-          final hasBranch = _branchId != _all;
-          final valRows = await db.rawQuery(
-            hasBranch
-                ? '''
-                  SELECT COALESCE(SUM(COALESCE(bs.qty, 0) * i.cost_price), 0) AS cost_val,
-                         COALESCE(SUM(COALESCE(bs.qty, 0) * i.sale_price), 0) AS sale_val
-                  FROM items i
-                  LEFT JOIN branch_stock bs ON bs.item_id = i.id AND bs.branch_id = ?
-                  WHERE i.tenant_id = ?
-                  '''
-                : '''
-                  SELECT COALESCE(SUM(i.current_qty * i.cost_price), 0) AS cost_val,
-                         COALESCE(SUM(i.current_qty * i.sale_price), 0) AS sale_val
-                  FROM items i
-                  WHERE i.tenant_id = ?
-                  ''',
-            hasBranch ? [_branchId, _tenantId] : [_tenantId],
-          );
-
-          _financial = {
-            'sales_total': salesTotal,
-            'sales_count': salesCount,
-            'sale_by_pay': saleByPay,
-            'purchases_total': purchasesTotal,
-            'purchases_count': purchasesCount,
-            'purchase_by_pay': purchaseByPay,
-            'stock_in_total': stockInTotal,
-            'stock_out_total': stockOutTotal,
-            'est_cogs': estCogs,
-            'est_gross_profit': salesTotal - estCogs,
-            'receivables': receivables,
-            'payables': payables,
-            'inv_cost_val':
-                (valRows.first['cost_val'] as num?)?.toDouble() ?? 0.0,
-            'inv_sale_val':
-                (valRows.first['sale_val'] as num?)?.toDouble() ?? 0.0,
-          };
-          _rows = const [];
-          break;
+      Future<List>> fetchTable(
+        String table, {
+        String? orderCol,
+      }) async {
+        final c = await _cols(db, table);
+        if (c.isEmpty) return [];
+        final hasTenant = c.contains('tenant_id');
+        final orderBy =
+            (orderCol != null && c.contains(orderCol)) ? '$orderCol ASC' : null;
+        return List>.from(
+          await db.query(
+            table,
+            where: hasTenant ? 'tenant_id = ?' : null,
+            whereArgs: hasTenant ? [_tenantId] : null,
+            orderBy: orderBy,
+          ),
+        );
       }
 
-      if (!mounted) return;
-      setState(() => _isLoading = false);
-    } catch (e) {
+      final groups = await fetchTable('item_groups', orderCol: 'name_ar');
+      final items = await fetchTable('items', orderCol: 'name_ar');
+      final partners = await fetchTable('partners', orderCol: 'name_ar');
+      final invoices = await fetchTable('invoices');
+      final lines = await fetchTable('invoice_items');
+
+      invoices.sort((a, b) => (b['invoice_date']?.toString() ?? '')
+          .compareTo(a['invoice_date']?.toString() ?? ''));
+
       if (!mounted) return;
       setState(() {
-        _isLoading = false;
-        _loadError = e.toString();
+        _currency = settings.receiptCurrency.trim();
+        _groups = groups;
+        _items = items;
+        _partners = partners;
+        _invoices = invoices;
+        _invoiceLines = lines;
+        _loading = false;
       });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _showMsg(_t('خطأ في قراءة التقارير: $e', 'Report load error: $e'),
+          isError: true);
     }
   }
 
-  /// تجهيز أعمدة وصفوف التقرير الحالي بصيغة عربية/إنجليزية مرتبة لكل من CSV وPDF
-  ReportExportPayload _buildExportPayload() {
-    List<String> headers = [];
-    List<List<String>> dataRows = [];
-    List<double>? flex;
-    List<MapEntry<String, String>> summary = [];
-    bool landscape = true;
+  String _typeLabel(String t) {
+    switch (t) {
+      case 'sale':
+        return _t('مبيعات', 'Sale');
+      case 'purchase':
+        return _t('مشتريات', 'Purchase');
+      case 'stock_in':
+        return _t('توريد', 'Stock In');
+      case 'stock_out':
+        return _t('صرف', 'Stock Out');
+      default:
+        return t;
+    }
+  }
+
+  String _payLabel(String p) {
+    switch (p.toLowerCase()) {
+      case 'cash':
+        return _t('كاش', 'Cash');
+      case 'credit':
+        return _t('آجل', 'Credit');
+      case 'visa':
+        return _t('فيزا', 'Visa');
+      case 'mastercard':
+        return _t('ماستركارد', 'Mastercard');
+      default:
+        return p;
+    }
+  }
+
+  String _partnerName(String? id) {
+    if (id == null || id.isEmpty) return '';
+    for (final p in _partners) {
+      if (p['id']?.toString() == id) {
+        return _lc.pick(p['name_ar'] as String?, p['name_en'] as String?);
+      }
+    }
+    return '';
+  }
+
+  String _groupName(String? id) {
+    if (id == null || id.isEmpty) return _t('بدون مجموعة', 'Unassigned');
+    for (final g in _groups) {
+      if (g['id']?.toString() == id) {
+        return _lc.pick(g['name_ar'] as String?, g['name_en'] as String?);
+      }
+    }
+    return _t('بدون مجموعة', 'Unassigned');
+  }
+
+  String _itemName(Map<String, dynamic> it) =>
+      _lc.pick(it['name_ar'] as String?, it['name_en'] as String?);
+
+  bool _inDateRange(String? iso) {
+    if (_fromDate == null && _toDate == null) return true;
+    if (iso == null || iso.length < 10) return false;
+    final dt = DateTime.tryParse(iso.substring(0, 10));
+    if (dt == null) return false;
+    if (_fromDate != null) {
+      final f = DateTime(_fromDate!.year, _fromDate!.month, _fromDate!.day);
+      if (dt.isBefore(f)) return false;
+    }
+    if (_toDate != null) {
+      final t = DateTime(_toDate!.year, _toDate!.month, _toDate!.day);
+      if (dt.isAfter(t)) return false;
+    }
+    return true;
+  }
+
+  String get _filterSummary {
+    final parts = <String>[];
+    if (_fromDate != null || _toDate != null) {
+      final f = _fromDate?.toString().substring(0, 10) ?? '…';
+      final t = _toDate?.toString().substring(0, 10) ?? '…';
+      parts.add('${_t("الفترة", "Period")}: $f → $t');
+    }
+    if (_selectedInvoiceType != _all) {
+      parts.add('${_t("النوع", "Type")}: ${_typeLabel(_selectedInvoiceType)}');
+    }
+    if (_selectedPayment != _all) {
+      parts.add('${_t("الدفع", "Pay")}: ${_payLabel(_selectedPayment)}');
+    }
+    if (_selectedGroupId != _all) {
+      parts.add('${_t("المجموعة", "Group")}: ${_groupName(_selectedGroupId)}');
+    }
+    if (_selectedItemId != _all) {
+      final it =
+          _items.where((x) => x['id']?.toString() == _selectedItemId).firstOrNull;
+      if (it != null) {
+        parts.add('${_t("الصنف", "Item")}: ${_itemName(it)}');
+      }
+    }
+    if (_selectedPartnerId != _all) {
+      parts.add('${_t("الطرف", "Partner")}: ${_partnerName(_selectedPartnerId)}');
+    }
+    return parts.join('  |  ');
+  }
+
+  /// بناء التقرير النشط ديناميكياً من البيانات المحملة مع الفلاتر المتقاطعة
+  _ReportViewData _buildReportData() {
+    final q = _searchText.trim().toLowerCase();
+    final itemById = <String, Map<String, dynamic>>{
+      for (final it in _items) it['id'].toString(): it,
+    };
+    final invById = <String, Map<String, dynamic>>{
+      for (final inv in _invoices) inv['id'].toString(): inv,
+    };
+
+    // فواتير مفلترة حسب التاريخ والنوع والدفع والطرف والبحث والصنف والمجموعة
+    List> filteredInvoices({
+      String? forceType,
+      String? forcePartnerType,
+    }) {
+      // مجموعة معرفات الفواتير التي تحتوي الصنف/المجموعة المحددة
+      Set<String>? allowedInvoiceIds;
+      if (_selectedItemId != _all || _selectedGroupId != _all) {
+        allowedInvoiceIds = {};
+        for (final ln in _invoiceLines) {
+          final itemId = ln['item_id']?.toString() ?? '';
+          final invId = ln['invoice_id']?.toString() ?? '';
+          if (_selectedItemId != _all && itemId != _selectedItemId) continue;
+          if (_selectedGroupId != _all) {
+            final it = itemById[itemId];
+            if (it?['group_id']?.toString() != _selectedGroupId) continue;
+          }
+          allowedInvoiceIds.add(invId);
+        }
+      }
+
+      return _invoices.where((inv) {
+        final id = inv['id']?.toString() ?? '';
+        if (!_inDateRange(inv['invoice_date']?.toString())) return false;
+        final type = inv['invoice_type']?.toString() ?? '';
+        if (forceType != null && type != forceType) return false;
+        if (_selectedInvoiceType != _all && type != _selectedInvoiceType) {
+          return false;
+        }
+        final pay = (inv['payment_method']?.toString() ?? '').toLowerCase();
+        if (_selectedPayment != _all && pay != _selectedPayment) return false;
+        final pid = inv['partner_id']?.toString() ?? '';
+        if (_selectedPartnerId != _all && pid != _selectedPartnerId) {
+          return false;
+        }
+        if (forcePartnerType != null && pid.isNotEmpty) {
+          final pRow = _partners
+              .where((x) => x['id']?.toString() == pid)
+              .firstOrNull;
+          final pt = (pRow?['partner_type'] ?? pRow?['type'] ?? '')
+              .toString()
+              .toLowerCase();
+          if (pt.isNotEmpty && pt != forcePartnerType && pt != 'both') {
+            return false;
+          }
+        }
+        if (allowedInvoiceIds != null && !allowedInvoiceIds.contains(id)) {
+          return false;
+        }
+        if (q.isNotEmpty) {
+          final pName = _partnerName(pid).toLowerCase();
+          final note = (inv['notes'] ?? inv['note'] ?? '').toString().toLowerCase();
+          if (!id.toLowerCase().contains(q) &&
+              !pName.contains(q) &&
+              !note.contains(q)) {
+            return false;
+          }
+        }
+        return true;
+      }).toList();
+    }
 
     switch (_mode) {
       case 'by_item':
-        headers = [
-          _t('الصنف', 'Item'),
-          _t('المجموعة', 'Group'),
-          _t('كمية البيع', 'Sale Qty'),
-          _t('قيمة البيع', 'Sale Total'),
-          _t('كمية الشراء', 'Purch Qty'),
-          _t('قيمة الشراء', 'Purch Total'),
-          _t('توريد', 'In'),
-          _t('صرف', 'Out'),
-          _t('الفواتير', 'Inv'),
-        ];
-        flex = [2.4, 1.5, 0.9, 1.2, 0.9, 1.2, 0.7, 0.7, 0.7];
-        dataRows = _rows
-            .map(
-              (r) => [
-                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-                _lc.pick(
-                  r['group_name_ar'] as String?,
-                  r['group_name_en'] as String?,
-                ),
-                _fmtQty(r['sale_qty'] as num?),
-                _fmtNum(r['sale_total'] as num?),
-                _fmtQty(r['purchase_qty'] as num?),
-                _fmtNum(r['purchase_total'] as num?),
-                _fmtQty(r['in_qty'] as num?),
-                _fmtQty(r['out_qty'] as num?),
-                '${r['inv_count'] ?? 0}',
-              ],
-            )
-            .toList();
-        break;
+        final qtySold = <String, double>{};
+        final valSold = <String, double>{};
+        final qtyBought = <String, double>{};
+        final valBought = <String, double>{};
+
+        for (final ln in _invoiceLines) {
+          final inv = invById[ln['invoice_id']?.toString() ?? ''];
+          if (inv == null) continue;
+          if (!_inDateRange(inv['invoice_date']?.toString())) continue;
+          if (_selectedPartnerId != _all &&
+              inv['partner_id']?.toString() != _selectedPartnerId) {
+            continue;
+          }
+          final itemId = ln['item_id']?.toString() ?? '';
+          final qty = _d(ln['qty']);
+          final total = _d(ln['line_total']);
+          final type = inv['invoice_type']?.toString() ?? '';
+          if (type == 'sale') {
+            qtySold[itemId] = (qtySold[itemId] ?? 0) + qty;
+            valSold[itemId] = (valSold[itemId] ?? 0) + total;
+          } else if (type == 'purchase' || type == 'stock_in') {
+            qtyBought[itemId] = (qtyBought[itemId] ?? 0) + qty;
+            valBought[itemId] = (valBought[itemId] ?? 0) + total;
+          }
+        }
+
+        final rows = <List<String>>[];
+        var totalSales = 0.0;
+        var totalPurch = 0.0;
+        for (final it in _items) {
+          final id = it['id']?.toString() ?? '';
+          if (_selectedItemId != _all && id != _selectedItemId) continue;
+          if (_selectedGroupId != _all &&
+              it['group_id']?.toString() != _selectedGroupId) {
+            continue;
+          }
+          final name = _itemName(it);
+          final bc = it['barcode']?.toString() ?? '';
+          if (q.isNotEmpty &&
+              !name.toLowerCase().contains(q) &&
+              !bc.toLowerCase().contains(q)) {
+            continue;
+          }
+          final sV = valSold[id] ?? 0;
+          final pV = valBought[id] ?? 0;
+          totalSales += sV;
+          totalPurch += pV;
+          rows.add([
+            name,
+            _groupName(it['group_id']?.toString()),
+            _fmtQty(_d(it['current_qty'])),
+            _fmtQty(qtySold[id] ?? 0),
+            _fmtMoney(sV),
+            _fmtQty(qtyBought[id] ?? 0),
+            _fmtMoney(pV),
+          ]);
+        }
+
+        return _ReportViewData(
+          title: _t('تقرير حركة ومبيعات الأصناف', 'Report by Item'),
+          columns: [
+            _t('الصنف', 'Item'),
+            _t('المجموعة', 'Group'),
+            _t('المتاح', 'Stock'),
+            _t('كمية مباعة', 'Sold Qty'),
+            _t('قيمة المبيعات', 'Sales Val'),
+            _t('كمية مشتراة', 'Buy Qty'),
+            _t('قيمة المشتريات', 'Buy Val'),
+          ],
+          rows: rows,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('عدد الأصناف', 'Items'),
+              value: '${rows.length}',
+            ),
+            ReportSummaryMetric(
+              label: _t('إجمالي المبيعات', 'Total Sales'),
+              value: _fmtMoney(totalSales),
+            ),
+            ReportSummaryMetric(
+              label: _t('إجمالي المشتريات', 'Total Purchases'),
+              value: _fmtMoney(totalPurch),
+            ),
+          ],
+        );
 
       case 'by_group':
-        headers = [
-          _t('المجموعة', 'Group'),
-          _t('الأصناف', 'Items'),
-          _t('كمية البيع', 'Sale Qty'),
-          _t('قيمة البيع', 'Sale Total'),
-          _t('قيمة الشراء', 'Purch Total'),
-          _t('الربح التقديري', 'Est. Profit'),
-        ];
-        flex = [2.3, 0.8, 1.0, 1.3, 1.3, 1.3];
-        dataRows = _rows.map((r) {
-          final gName = _lc.pick(
-            r['group_name_ar'] as String?,
-            r['group_name_en'] as String?,
-          );
-          final saleTot = (r['sale_total'] as num?)?.toDouble() ?? 0;
-          final cogs = (r['est_cogs'] as num?)?.toDouble() ?? 0;
-          return [
-            gName.isNotEmpty ? gName : _t('بدون مجموعة', 'Ungrouped'),
-            '${r['items_count'] ?? 0}',
-            _fmtQty(r['sale_qty'] as num?),
-            _fmtNum(saleTot),
-            _fmtNum(r['purchase_total'] as num?),
-            _fmtNum(saleTot - cogs),
-          ];
-        }).toList();
-        break;
+        final grpItemsCnt = <String, int>{};
+        final grpStockVal = <String, double>{};
+        final grpSales = <String, double>{};
+        final grpPurch = <String, double>{};
+
+        for (final it in _items) {
+          final gid = it['group_id']?.toString() ?? '';
+          grpItemsCnt[gid] = (grpItemsCnt[gid] ?? 0) + 1;
+          final cost = _d(it['cost_price']) > 0
+              ? _d(it['cost_price'])
+              : _d(it['sale_price']);
+          grpStockVal[gid] =
+              (grpStockVal[gid] ?? 0) + (_d(it['current_qty']) * cost);
+        }
+
+        for (final ln in _invoiceLines) {
+          final inv = invById[ln['invoice_id']?.toString() ?? ''];
+          if (inv == null || !_inDateRange(inv['invoice_date']?.toString())) {
+            continue;
+          }
+          final it = itemById[ln['item_id']?.toString() ?? ''];
+          final gid = it?['group_id']?.toString() ?? '';
+          final tot = _d(ln['line_total']);
+          if (inv['invoice_type'] == 'sale') {
+            grpSales[gid] = (grpSales[gid] ?? 0) + tot;
+          } else if (inv['invoice_type'] == 'purchase') {
+            grpPurch[gid] = (grpPurch[gid] ?? 0) + tot;
+          }
+        }
+
+        final gids = {...grpItemsCnt.keys, ...grpSales.keys, ...grpPurch.keys};
+        final rows = <List<String>>[];
+        var sumS = 0.0;
+        var sumStock = 0.0;
+        for (final gid in gids) {
+          if (_selectedGroupId != _all && gid != _selectedGroupId) continue;
+          final gName = _groupName(gid);
+          if (q.isNotEmpty && !gName.toLowerCase().contains(q)) continue;
+          final s = grpSales[gid] ?? 0;
+          final sv = grpStockVal[gid] ?? 0;
+          sumS += s;
+          sumStock += sv;
+          rows.add([
+            gName,
+            '${grpItemsCnt[gid] ?? 0}',
+            _fmtMoney(sv),
+            _fmtMoney(s),
+            _fmtMoney(grpPurch[gid] ?? 0),
+          ]);
+        }
+
+        return _ReportViewData(
+          title: _t('تقرير حسب المجموعات', 'Report by Group'),
+          columns: [
+            _t('المجموعة', 'Group'),
+            _t('الأصناف', 'Items'),
+            _t('قيمة المخزون', 'Stock Value'),
+            _t('المبيعات', 'Sales'),
+            _t('المشتريات', 'Purchases'),
+          ],
+          rows: rows,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('المجموعات', 'Groups'),
+              value: '${rows.length}',
+            ),
+            ReportSummaryMetric(
+              label: _t('قيمة المخزون', 'Stock Value'),
+              value: _fmtMoney(sumStock),
+            ),
+            ReportSummaryMetric(
+              label: _t('المبيعات', 'Sales'),
+              value: _fmtMoney(sumS),
+            ),
+          ],
+        );
 
       case 'by_supplier':
       case 'by_customer':
-        final isSup = _mode == 'by_supplier';
-        headers = [
-          isSup ? _t('المورد', 'Supplier') : _t('العميل', 'Customer'),
-          _t('الهاتف', 'Phone'),
-          _t('الفواتير', 'Invoices'),
-          _t('إجمالي الفترة', 'Period Total'),
-          _t('الرصيد الحالي', 'Balance'),
-          _t('آخر حركة', 'Last Date'),
-        ];
-        flex = [2.2, 1.2, 0.8, 1.3, 1.3, 1.4];
-        dataRows = _rows
-            .map(
-              (r) => [
-                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-                (r['phone'] as String?) ?? '',
-                '${r['inv_count'] ?? 0}',
-                _fmtNum(r['period_total'] as num?),
-                _fmtNum(r['current_balance'] as num?),
-                _fmtDateTime(r['last_date'] as String?),
-              ],
-            )
-            .toList();
-        break;
+        final isSupplier = _mode == 'by_supplier';
+        final targetType = isSupplier ? 'supplier' : 'customer';
+        final invs = filteredInvoices(
+          forceType: isSupplier ? 'purchase' : 'sale',
+        );
+        final countByP = <String, int>{};
+        final totalByP = <String, double>{};
+        final creditByP = <String, double>{};
 
-      case 'by_invoices':
-        headers = [
-          _t('التاريخ', 'Date'),
-          _t('النوع', 'Type'),
-          _t('الدفع', 'Payment'),
-          _t('الطرف', 'Partner'),
-          _t('الفرع', 'Branch'),
-          _t('الإجمالي', 'Total'),
-        ];
-        flex = [1.5, 1.0, 0.9, 2.0, 1.4, 1.1];
-        dataRows = _rows
-            .map(
-              (r) => [
-                _fmtDateTime(r['invoice_date'] as String?),
-                _typeLabel(r['invoice_type'] as String? ?? ''),
-                _payLabel(r['payment_method'] as String? ?? 'cash'),
-                _lc.pick(
-                  r['partner_name_ar'] as String?,
-                  r['partner_name_en'] as String?,
-                ),
-                _lc.pick(
-                  r['branch_name_ar'] as String?,
-                  r['branch_name_en'] as String?,
-                ),
-                _fmtNum(r['total_amount'] as num?),
-              ],
-            )
-            .toList();
-        break;
+        for (final inv in invs) {
+          final pid = inv['partner_id']?.toString() ?? '__none__';
+          countByP[pid] = (countByP[pid] ?? 0) + 1;
+          final tot = _d(inv['total_amount']);
+          totalByP[pid] = (totalByP[pid] ?? 0) + tot;
+          if (inv['payment_method'] == 'credit') {
+            creditByP[pid] = (creditByP[pid] ?? 0) + tot;
+          }
+        }
+
+        final rows = <List<String>>[];
+        var grandTotal = 0.0;
+        var grandCredit = 0.0;
+        for (final p in _partners) {
+          final pt = (p['partner_type'] ?? p['type'] ?? '')
+              .toString()
+              .toLowerCase();
+          if (pt.isNotEmpty && pt != targetType && pt != 'both') continue;
+          final pid = p['id']?.toString() ?? '';
+          if (_selectedPartnerId != _all && pid != _selectedPartnerId) continue;
+          final name = _lc.pick(p['name_ar'] as String?, p['name_en'] as String?);
+          if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
+          final tot = totalByP[pid] ?? 0;
+          final cred = creditByP[pid] ?? 0;
+          grandTotal += tot;
+          grandCredit += cred;
+          final bal = _d(p['balance'] ?? p['current_balance']);
+          rows.add([
+            name,
+            p['phone']?.toString() ?? '',
+            '${countByP[pid] ?? 0}',
+            _fmtMoney(tot),
+            _fmtMoney(cred),
+            _fmtMoney(bal),
+          ]);
+        }
+
+        return _ReportViewData(
+          title: isSupplier
+              ? _t('تقرير الموردين والمشتريات', 'Report by Supplier')
+              : _t('تقرير العملاء والمبيعات', 'Report by Customer'),
+          columns: [
+            isSupplier ? _t('المورد', 'Supplier') : _t('العميل', 'Customer'),
+            _t('الهاتف', 'Phone'),
+            _t('الفواتير', 'Invoices'),
+            _t('الإجمالي', 'Total'),
+            _t('الآجل بالفترة', 'Credit'),
+            _t('الرصيد الحالي', 'Balance'),
+          ],
+          rows: rows,
+          metrics: [
+            ReportSummaryMetric(
+              label: isSupplier ? _t('الموردون', 'Suppliers') : _t('العملاء', 'Customers'),
+              value: '${rows.length}',
+            ),
+            ReportSummaryMetric(
+              label: _t('إجمالي الفترة', 'Period Total'),
+              value: _fmtMoney(grandTotal),
+            ),
+            ReportSummaryMetric(
+              label: _t('مجموع الآجل', 'Credit Total'),
+              value: _fmtMoney(grandCredit),
+            ),
+          ],
+        );
 
       case 'by_stock_move':
-      case 'cross_filter':
-        final invCount = (_crossSummary['inv_count'] as num?)?.toInt() ?? 0;
-        final totalQty =
-            (_crossSummary['total_qty'] as num?)?.toDouble() ?? 0.0;
-        final totalAmt =
-            (_crossSummary['total_amount'] as num?)?.toDouble() ?? 0.0;
-        final avgPrice = totalQty > 0 ? totalAmt / totalQty : 0.0;
+        final rows = <List<String>>[];
+        final invIds = <String?>[];
+        var totalIn = 0.0;
+        var totalOut = 0.0;
 
-        summary = [
-          MapEntry(_t('عدد الفواتير', 'Invoices'), '$invCount'),
-          MapEntry(_t('إجمالي الكميات', 'Total Qty'), _fmtQty(totalQty)),
-          MapEntry(_t('إجمالي القيمة', 'Total Amount'), _fmtNum(totalAmt)),
-          MapEntry(_t('متوسط السعر', 'Avg Price'), _fmtNum(avgPrice)),
-        ];
+        for (final ln in _invoiceLines) {
+          final inv = invById[ln['invoice_id']?.toString() ?? ''];
+          if (inv == null || !_inDateRange(inv['invoice_date']?.toString())) {
+            continue;
+          }
+          final type = inv['invoice_type']?.toString() ?? '';
+          if (_selectedInvoiceType != _all && type != _selectedInvoiceType) {
+            continue;
+          }
+          if (_selectedPartnerId != _all &&
+              inv['partner_id']?.toString() != _selectedPartnerId) {
+            continue;
+          }
+          final itemId = ln['item_id']?.toString() ?? '';
+          if (_selectedItemId != _all && itemId != _selectedItemId) continue;
+          final it = itemById[itemId];
+          if (_selectedGroupId != _all &&
+              it?['group_id']?.toString() != _selectedGroupId) {
+            continue;
+          }
+          final name = it != null ? _itemName(it) : itemId;
+          final partner = _partnerName(inv['partner_id']?.toString());
+          if (q.isNotEmpty &&
+              !name.toLowerCase().contains(q) &&
+              !partner.toLowerCase().contains(q)) {
+            continue;
+          }
 
-        headers = [
-          _t('التاريخ', 'Date'),
-          _t('النوع', 'Type'),
-          _t('الدفع', 'Payment'),
-          _t('الصنف', 'Item'),
-          _t('المورد / العميل', 'Partner'),
-          _t('الفرع', 'Branch'),
-          _t('الكمية', 'Qty'),
-          _t('السعر', 'Unit'),
-          _t('الإجمالي', 'Total'),
-        ];
-        flex = [1.35, 0.85, 0.8, 1.9, 1.5, 1.15, 0.7, 0.85, 1.0];
-        dataRows = _rows
-            .map(
-              (r) => [
-                _fmtDateTime(r['invoice_date'] as String?),
-                _typeLabel(r['invoice_type'] as String? ?? ''),
-                _payLabel(r['payment_method'] as String? ?? 'cash'),
-                _lc.pick(
-                  r['item_name_ar'] as String?,
-                  r['item_name_en'] as String?,
-                ),
-                _lc.pick(
-                  r['partner_name_ar'] as String?,
-                  r['partner_name_en'] as String?,
-                ),
-                _lc.pick(
-                  r['branch_name_ar'] as String?,
-                  r['branch_name_en'] as String?,
-                ),
-                _fmtQty(r['qty'] as num?),
-                _fmtNum(r['unit_price'] as num?),
-                _fmtNum(r['line_total'] as num?),
-              ],
-            )
-            .toList();
-        break;
+          final qty = _d(ln['qty']);
+          if (type == 'purchase' || type == 'stock_in') {
+            totalIn += qty;
+          } else {
+            totalOut += qty;
+          }
+          final rawDate = inv['invoice_date']?.toString() ?? '';
+          final d = rawDate.length >= 16
+              ? rawDate.substring(0, 16).replaceFirst('T', ' ')
+              : rawDate;
+          final invId = inv['id']?.toString() ?? '';
+          rows.add([
+            d,
+            _typeLabel(type),
+            name,
+            partner.isEmpty ? '-' : partner,
+            (type == 'purchase' || type == 'stock_in' ? '+' : '-') + _fmtQty(qty),
+            _fmtMoney(_d(ln['line_total'])),
+          ]);
+          invIds.add(invId);
+        }
+
+        return _ReportViewData(
+          title: _t('تقرير حركة المخزون التفصيلي', 'Stock Movement Report'),
+          columns: [
+            _t('التاريخ', 'Date'),
+            _t('الحركة', 'Type'),
+            _t('الصنف', 'Item'),
+            _t('الطرف', 'Partner'),
+            _t('الكمية', 'Qty'),
+            _t('القيمة', 'Total'),
+          ],
+          rows: rows,
+          rowInvoiceIds: invIds,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('الوارد (+)', 'In (+)'),
+              value: _fmtQty(totalIn),
+            ),
+            ReportSummaryMetric(
+              label: _t('المنصرف (-)', 'Out (-)'),
+              value: _fmtQty(totalOut),
+            ),
+            ReportSummaryMetric(
+              label: _t('عدد الحركات', 'Moves'),
+              value: '${rows.length}',
+            ),
+          ],
+        );
 
       case 'by_expiry':
-        landscape = false;
-        headers = [
-          _t('الصنف', 'Item'),
-          _t('الباركود', 'Barcode'),
-          _t('تاريخ الانتهاء', 'Expiry'),
-          _t('المتبقي (يوم)', 'Days Left'),
-          _t('الكمية', 'Stock'),
-        ];
-        flex = [2.4, 1.2, 1.2, 1.0, 0.9];
-        dataRows = _rows
-            .map(
-              (r) => [
-                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-                (r['barcode'] as String?) ?? '',
-                (r['expiry_date'] as String?) ?? '',
-                '${r['days_left'] ?? 0}',
-                _fmtQty(r['stock_qty'] as num?),
-              ],
-            )
-            .toList();
-        break;
+        final today = DateTime.now();
+        final rows = <List<String>>[];
+        var expiredCnt = 0;
+
+        for (final it in _items) {
+          if (_selectedGroupId != _all &&
+              it['group_id']?.toString() != _selectedGroupId) {
+            continue;
+          }
+          final expStr = (it['expiry_date']?.toString() ?? '').trim();
+          if (expStr.length < 10) continue;
+          final expDt = DateTime.tryParse(expStr.substring(0, 10));
+          if (expDt == null) continue;
+          final daysLeft = expDt
+              .difference(DateTime(today.year, today.month, today.day))
+              .inDays;
+
+          if (_expiryFilter == 'expired' && daysLeft >= 0) continue;
+          if (_expiryFilter == '30' && daysLeft > 30) continue;
+          if (_expiryFilter == '60' && daysLeft > 60) continue;
+          if (_expiryFilter == '90' && daysLeft > 90) continue;
+
+          final name = _itemName(it);
+          if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
+          if (daysLeft < 0) expiredCnt++;
+          rows.add([
+            name,
+            _groupName(it['group_id']?.toString()),
+            expStr.substring(0, 10),
+            daysLeft < 0
+                ? _t('منتهي (${daysLeft.abs()} ي)', 'Expired (${daysLeft.abs()}d)')
+                : '$daysLeft ${_t("يوم", "days")}',
+            _fmtQty(_d(it['current_qty'])),
+          ]);
+        }
+
+        return _ReportViewData(
+          title: _t('تقرير تواريخ الصلاحية', 'Expiry Report'),
+          columns: [
+            _t('الصنف', 'Item'),
+            _t('المجموعة', 'Group'),
+            _t('تاريخ الانتهاء', 'Expiry'),
+            _t('المتبقي', 'Days Left'),
+            _t('المتاح', 'Stock'),
+          ],
+          rows: rows,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('إجمالي الأصناف', 'Matched'),
+              value: '${rows.length}',
+            ),
+            ReportSummaryMetric(
+              label: _t('منتهية الصلاحية', 'Expired'),
+              value: '$expiredCnt',
+            ),
+          ],
+        );
 
       case 'by_reorder':
-        landscape = false;
-        headers = [
-          _t('الصنف', 'Item'),
-          _t('الباركود', 'Barcode'),
-          _t('المتاح', 'Stock'),
-          _t('حد الطلب', 'Reorder'),
-          _t('النقص', 'Shortage'),
-        ];
-        flex = [2.5, 1.3, 0.9, 0.9, 0.9];
-        dataRows = _rows.map((r) {
-          final deficit = (r['deficit_qty'] as num?)?.toDouble() ?? 0;
-          return [
-            _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-            (r['barcode'] as String?) ?? '',
-            _fmtQty(r['stock_qty'] as num?),
-            _fmtQty(r['reorder_level'] as num?),
-            _fmtQty(deficit > 0 ? deficit : 0),
-          ];
-        }).toList();
-        break;
+        final rows = <List<String>>[];
+        for (final it in _items) {
+          if (_selectedGroupId != _all &&
+              it['group_id']?.toString() != _selectedGroupId) {
+            continue;
+          }
+          final qty = _d(it['current_qty']);
+          final minQty = _d(it['reorder_level'] ?? it['min_qty'] ?? 5);
+          if (qty > minQty) continue;
+          final name = _itemName(it);
+          if (q.isNotEmpty && !name.toLowerCase().contains(q)) continue;
+          final shortage = (minQty - qty).clamp(0.0, double.infinity).toDouble();
+          rows.add([
+            name,
+            _groupName(it['group_id']?.toString()),
+            _fmtQty(qty),
+            _fmtQty(minQty),
+            _fmtQty(shortage),
+          ]);
+        }
+
+        return _ReportViewData(
+          title: _t('تقرير حد الطلب والنواقص', 'Reorder Alerts'),
+          columns: [
+            _t('الصنف', 'Item'),
+            _t('المجموعة', 'Group'),
+            _t('الكمية الحالية', 'Current'),
+            _t('حد الطلب', 'Min Level'),
+            _t('العجز المقترح', 'Shortage'),
+          ],
+          rows: rows,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('أصناف تحتاج طلب', 'Low Stock Items'),
+              value: '${rows.length}',
+            ),
+          ],
+        );
 
       case 'financial':
-        landscape = false;
-        final saleByPay =
-            (_financial['sale_by_pay'] as Map<String, double>?) ?? const {};
-        final purchaseByPay =
-            (_financial['purchase_by_pay'] as Map<String, double>?) ?? const {};
+        final invs = filteredInvoices();
+        var salesTotal = 0.0;
+        var purchTotal = 0.0;
+        var cashSales = 0.0;
+        var creditSales = 0.0;
+        var visaSales = 0.0;
+        var masterSales = 0.0;
+        var discounts = 0.0;
 
-        summary = [
-          MapEntry(
-            _t('إجمالي المبيعات', 'Total Sales'),
-            _fmtNum(_financial['sales_total'] as num?),
+        for (final inv in invs) {
+          final tot = _d(inv['total_amount']);
+          final type = inv['invoice_type']?.toString() ?? '';
+          final pay = (inv['payment_method']?.toString() ?? 'cash').toLowerCase();
+          discounts += _d(inv['discount'] ?? inv['discount_amount']);
+          if (type == 'sale') {
+            salesTotal += tot;
+            if (pay == 'cash') cashSales += tot;
+            if (pay == 'credit') creditSales += tot;
+            if (pay == 'visa') visaSales += tot;
+            if (pay == 'mastercard') masterSales += tot;
+          } else if (type == 'purchase') {
+            purchTotal += tot;
+          }
+        }
+        final netCashFlow = salesTotal - purchTotal;
+
+        final metrics = [
+          ReportSummaryMetric(
+            label: _t('إجمالي المبيعات', 'Total Sales'),
+            value: _fmtMoney(salesTotal),
           ),
-          MapEntry(
-            _t('إجمالي المشتريات', 'Total Purchases'),
-            _fmtNum(_financial['purchases_total'] as num?),
+          ReportSummaryMetric(
+            label: _t('مبيعات كاش', 'Cash Sales'),
+            value: _fmtMoney(cashSales),
           ),
-          MapEntry(
-            _t('مجمل الربح التقديري', 'Est. Gross Profit'),
-            _fmtNum(_financial['est_gross_profit'] as num?),
+          ReportSummaryMetric(
+            label: _t('مبيعات آجل', 'Credit Sales'),
+            value: _fmtMoney(creditSales),
+          ),
+          ReportSummaryMetric(
+            label: _t('مبيعات فيزا', 'Visa Sales'),
+            value: _fmtMoney(visaSales),
+          ),
+          ReportSummaryMetric(
+            label: _t('مبيعات ماستركارد', 'Mastercard Sales'),
+            value: _fmtMoney(masterSales),
+          ),
+          ReportSummaryMetric(
+            label: _t('إجمالي المشتريات', 'Total Purchases'),
+            value: _fmtMoney(purchTotal),
+          ),
+          ReportSummaryMetric(
+            label: _t('الخصومات الممنوحة', 'Total Discounts'),
+            value: _fmtMoney(discounts),
+          ),
+          ReportSummaryMetric(
+            label: _t('الصافي (مبيعات - مشتريات)', 'Net Cash Flow'),
+            value: _fmtMoney(netCashFlow),
           ),
         ];
 
-        headers = [
-          _t('البند المالي', 'Metric'),
-          _t('القيمة', 'Value'),
-        ];
-        flex = [2.8, 1.4];
-        dataRows = [
-          [
-            '${_t("إجمالي المبيعات", "Total Sales")} (${_financial['sales_count'] ?? 0})',
-            _fmtNum(_financial['sales_total'] as num?),
+        return _ReportViewData(
+          title: _t('التقرير المالي الشامل (Z-Report)', 'Financial Summary'),
+          columns: [
+            _t('البند المالي', 'Metric'),
+            _t('القيمة', 'Amount'),
           ],
-          [
-            _t('  - مبيعات كاش', '  - Sales Cash'),
-            _fmtNum(saleByPay['cash'] ?? 0),
+          rows: metrics.map((m) => [m.label, m.value]).toList(),
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('المبيعات', 'Sales'),
+              value: _fmtMoney(salesTotal),
+            ),
+            ReportSummaryMetric(
+              label: _t('المشتريات', 'Purchases'),
+              value: _fmtMoney(purchTotal),
+            ),
+            ReportSummaryMetric(
+              label: _t('الصافي', 'Net'),
+              value: _fmtMoney(netCashFlow),
+            ),
           ],
-          [
-            _t('  - مبيعات آجل', '  - Sales Credit'),
-            _fmtNum(saleByPay['credit'] ?? 0),
-          ],
-          [
-            _t('  - مبيعات فيزا', '  - Sales Visa'),
-            _fmtNum(saleByPay['visa'] ?? 0),
-          ],
-          [
-            _t('  - مبيعات ماستركارد', '  - Sales Mastercard'),
-            _fmtNum(saleByPay['mastercard'] ?? 0),
-          ],
-          [
-            '${_t("إجمالي المشتريات", "Total Purchases")} (${_financial['purchases_count'] ?? 0})',
-            _fmtNum(_financial['purchases_total'] as num?),
-          ],
-          [
-            _t('  - مشتريات كاش', '  - Purchases Cash'),
-            _fmtNum(purchaseByPay['cash'] ?? 0),
-          ],
-          [
-            _t('  - مشتريات آجل', '  - Purchases Credit'),
-            _fmtNum(purchaseByPay['credit'] ?? 0),
-          ],
-          [
-            _t('  - مشتريات فيزا', '  - Purchases Visa'),
-            _fmtNum(purchaseByPay['visa'] ?? 0),
-          ],
-          [
-            _t('  - مشتريات ماستركارد', '  - Purchases Mastercard'),
-            _fmtNum(purchaseByPay['mastercard'] ?? 0),
-          ],
-          [
-            _t('تكلفة المبيعات (تقديري)', 'Est. COGS'),
-            _fmtNum(_financial['est_cogs'] as num?),
-          ],
-          [
-            _t('مجمل الربح (تقديري)', 'Est. Gross Profit'),
-            _fmtNum(_financial['est_gross_profit'] as num?),
-          ],
-          [
-            _t('مديونية العملاء (لنا)', 'Receivables'),
-            _fmtNum(_financial['receivables'] as num?),
-          ],
-          [
-            _t('مستحقات الموردين (علينا)', 'Payables'),
-            _fmtNum(_financial['payables'] as num?),
-          ],
-          [
-            _t('قيمة المخزون بالتكلفة', 'Inventory Value (Cost)'),
-            _fmtNum(_financial['inv_cost_val'] as num?),
-          ],
-          [
-            _t('قيمة المخزون بالبيع', 'Inventory Value (Sale)'),
-            _fmtNum(_financial['inv_sale_val'] as num?),
-          ],
-        ];
-        break;
-    }
-
-    return ReportExportPayload(
-      modeKey: _mode,
-      reportTitle: '${_t("تقرير", "Report")}: ${_modeTitle(_mode)}',
-      companyName: _companyName,
-      dateRangeLabel: _currentDateRangeLabel,
-      branchLabel: _currentBranchLabel,
-      isArabic: _lc.isArabic,
-      landscape: landscape,
-      summaryItems: summary,
-      headers: headers,
-      rows: dataRows,
-      columnFlex: flex,
-    );
-  }
-
-  Future<void> _handleExportAction(String action) async {
-    if (!_canView || _isExporting) return;
-    if (_mode != 'financial' && _rows.isEmpty) {
-      _showMsg(_t('لا توجد بيانات للتصدير', 'No rows to export'), isError: true);
-      return;
-    }
-
-    setState(() => _isExporting = true);
-    try {
-      final payload = _buildExportPayload();
-
-      if (action == 'csv_copy') {
-        final csvText = '\uFEFF${ReportExporter.buildCsvString(payload)}';
-        await Clipboard.setData(ClipboardData(text: csvText));
-        _showMsg(_t(
-          'تم نسخ التقرير بصيغة CSV للحافظة',
-          'Report CSV copied to clipboard',
-        ));
-      } else if (action == 'csv_save') {
-        final res = await ReportExporter.saveCsvFile(payload);
-        final path = res.filePath ?? '';
-        _showSavedDialog(
-          title: _t('تم حفظ ملف CSV بنجاح', 'CSV File Saved'),
-          path: path,
-          copyCsvText: '\uFEFF${ReportExporter.buildCsvString(payload)}',
         );
-      } else if (action == 'pdf_preview') {
-        final res = await ReportExporter.previewAndPrintPdf(payload);
-        if (!res.usedArabicFont && _lc.isArabic) {
-          _showMsg(
-            _t(
-              'لم يُعثر على خط عربي في الجهاز — أضف Cairo-Regular.ttf في assets/fonts لضمان ظهور الحروف العربية داخل PDF',
-              'No Arabic system font found; add Cairo-Regular.ttf to assets/fonts for Arabic PDF rendering',
-            ),
-            isError: true,
-          );
+
+      case 'by_invoices':
+      case 'cross_filter':
+      default:
+        final invs = filteredInvoices();
+        final rows = <List<String>>[];
+        final invIds = <String?>[];
+        var sumTotal = 0.0;
+        var sumQty = 0.0;
+
+        for (final inv in invs) {
+          final id = inv['id']?.toString() ?? '';
+          final tot = _d(inv['total_amount']);
+          sumTotal += tot;
+          final rawDate = inv['invoice_date']?.toString() ?? '';
+          final d = rawDate.length >= 16
+              ? rawDate.substring(0, 16).replaceFirst('T', ' ')
+              : rawDate;
+          final pName = _partnerName(inv['partner_id']?.toString());
+          var matchedQty = 0.0;
+          if (_selectedItemId != _all) {
+            for (final ln in _invoiceLines) {
+              if (ln['invoice_id']?.toString() == id &&
+                  ln['item_id']?.toString() == _selectedItemId) {
+                matchedQty += _d(ln['qty']);
+              }
+            }
+            sumQty += matchedQty;
+          }
+
+          rows.add([
+            id.length > 8 ? id.substring(0, 8) : id,
+            d,
+            _typeLabel(inv['invoice_type']?.toString() ?? ''),
+            pName.isEmpty ? '-' : pName,
+            _payLabel(inv['payment_method']?.toString() ?? 'cash'),
+            if (_selectedItemId != _all) _fmtQty(matchedQty),
+            _fmtMoney(tot),
+          ]);
+          invIds.add(id);
         }
-      } else if (action == 'pdf_save') {
-        final res = await ReportExporter.saveAndSharePdf(payload);
-        if (!res.usedArabicFont && _lc.isArabic) {
-          _showMsg(
-            _t(
-              'تم حفظ PDF لكن لم يُعثر على خط عربي — أضف Cairo-Regular.ttf في assets/fonts',
-              'PDF saved without Arabic font; add Cairo-Regular.ttf to assets/fonts',
+
+        return _ReportViewData(
+          title: _mode == 'cross_filter'
+              ? _t('تقرير التصفية المتقاطعة', 'Cross-Filter Report')
+              : _t('تقرير الفواتير', 'Invoices Report'),
+          columns: [
+            _t('رقم الفاتورة', 'Inv #'),
+            _t('التاريخ', 'Date'),
+            _t('النوع', 'Type'),
+            _t('العميل / المورد', 'Partner'),
+            _t('الدفع', 'Payment'),
+            if (_selectedItemId != _all) _t('كمية الصنف', 'Item Qty'),
+            _t('الإجمالي', 'Total'),
+          ],
+          rows: rows,
+          rowInvoiceIds: invIds,
+          metrics: [
+            ReportSummaryMetric(
+              label: _t('عدد الفواتير', 'Invoices'),
+              value: '${rows.length}',
             ),
-            isError: true,
-          );
-        } else if (res.filePath != null) {
-          _showSavedDialog(
-            title: _t('تم حفظ ملف PDF بنجاح', 'PDF File Saved'),
-            path: res.filePath!,
-          );
-        }
-      }
-    } catch (e) {
-      _showMsg(
-        _t('تعذر التصدير: $e', 'Export failed: $e'),
-        isError: true,
-      );
-    } finally {
-      if (mounted) setState(() => _isExporting = false);
+            if (_selectedItemId != _all)
+              ReportSummaryMetric(
+                label: _t('مجموع كمية الصنف', 'Item Qty Sum'),
+                value: _fmtQty(sumQty),
+              ),
+            ReportSummaryMetric(
+              label: _t('إجمالي الفواتير', 'Total Amount'),
+              value: _fmtMoney(sumTotal),
+            ),
+          ],
+        );
     }
   }
 
-  Future<void> _showSavedDialog({
-    required String title,
-    required String path,
-    String? copyCsvText,
-  }) async {
-    if (!mounted) return;
-    await showDialog(
+  Future<void> _showInvoiceDetailsDialog(String invoiceId) async {
+    final inv =
+        _invoices.where((i) => i['id']?.toString() == invoiceId).firstOrNull;
+    if (inv == null) return;
+    final lines = _invoiceLines
+        .where((l) => l['invoice_id']?.toString() == invoiceId)
+        .toList();
+    final company = PosPrintBridge.resolveCompanyName(
+      widget.activationRecord,
+      isArabic: _lc.isArabic,
+    );
+
+    await showDialog<void>(
       context: context,
       builder: (ctx) => Directionality(
         textDirection: _lc.direction,
         child: AlertDialog(
           backgroundColor: const Color(0xFF18222C),
           title: Text(
-            title,
-            style: const TextStyle(color: Colors.tealAccent, fontSize: 16),
+            '${_typeLabel(inv['invoice_type']?.toString() ?? '')} #'
+            '${invoiceId.length > 10 ? invoiceId.substring(0, 10) : invoiceId}',
+            style: const TextStyle(color: Colors.amberAccent, fontSize: 15),
           ),
-          content: SelectableText(
-            path,
-            textDirection: TextDirection.ltr,
-            style: const TextStyle(color: Colors.white70, fontSize: 12.5),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '${_t("الطرف", "Partner")}: ${_partnerName(inv['partner_id']?.toString()).isEmpty ? "-" : _partnerName(inv['partner_id']?.toString())}'
+                  '  •  ${_payLabel(inv['payment_method']?.toString() ?? 'cash')}',
+                  style: const TextStyle(color: Colors.white70, fontSize: 12.5),
+                ),
+                const Divider(color: Colors.white12, height: 18),
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: lines.length,
+                    separatorBuilder: (_, __) =>
+                        const Divider(color: Colors.white12, height: 8),
+                    itemBuilder: (_, idx) {
+                      final l = lines[idx];
+                      final it = _items
+                          .where((x) => x['id']?.toString() == l['item_id']?.toString())
+                          .firstOrNull;
+                      return Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Expanded(
+                            child: Text(
+                              it != null ? _itemName(it) : '${l['item_id']}',
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 12.5),
+                            ),
+                          ),
+                          Text(
+                            '${_fmtQty(_d(l['qty']))} × ${_fmtMoney(_d(l['unit_price']))} = ${_fmtMoney(_d(l['line_total']))}',
+                            style: const TextStyle(
+                                color: Colors.tealAccent, fontSize: 11.5),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
+                ),
+                const Divider(color: Colors.white12, height: 18),
+                Text(
+                  '${_t("الصافي النهائي", "Total")}: ${_fmtMoney(_d(inv['total_amount']))}',
+                  style: const TextStyle(
+                    color: Colors.amberAccent,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 14,
+                  ),
+                ),
+              ],
+            ),
           ),
           actions: [
-            if (copyCsvText != null)
-              TextButton(
-                onPressed: () async {
-                  await Clipboard.setData(ClipboardData(text: copyCsvText));
-                  if (ctx.mounted) Navigator.pop(ctx);
-                  _showMsg(_t('تم نسخ المحتوى', 'Content copied'));
-                },
-                child: Text(
-                  _t('نسخ المحتوى', 'Copy CSV'),
-                  style: const TextStyle(color: Colors.amberAccent),
-                ),
-              ),
             TextButton(
-              onPressed: () async {
-                await Clipboard.setData(ClipboardData(text: path));
-                if (ctx.mounted) Navigator.pop(ctx);
-                _showMsg(_t('تم نسخ مسار الملف', 'Path copied'));
-              },
+              onPressed: () => Navigator.pop(ctx),
               child: Text(
-                _t('نسخ المسار', 'Copy Path'),
-                style: const TextStyle(color: Colors.cyanAccent),
+                _t('إغلاق', 'Close'),
+                style: const TextStyle(color: Colors.white70),
               ),
             ),
-            ElevatedButton(
+            ElevatedButton.icon(
               style: ElevatedButton.styleFrom(
-                backgroundColor: Colors.amber.shade700,
+                backgroundColor: Colors.teal.shade500,
                 foregroundColor: Colors.black,
               ),
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(_t('حسناً', 'OK')),
+              onPressed: () async {
+                await PrinterConfigService.printInvoiceFromDb(
+                  invoiceId: invoiceId,
+                  companyName: company,
+                  isArabic: _lc.isArabic,
+                );
+              },
+              icon: const Icon(Icons.print_rounded, size: 17),
+              label: Text(_t('طباعة حرارية', 'Print Thermal')),
             ),
           ],
         ),
       ),
     );
+  }
+
+  Future<void> _export(_ReportViewData report, String action) async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final company = PosPrintBridge.resolveCompanyName(
+        widget.activationRecord,
+        isArabic: _lc.isArabic,
+      );
+      final payload = ReportExportPayload(
+        title: report.title,
+        companyName: company,
+        filterSummary: _filterSummary,
+        columns: report.columns,
+        rows: report.rows,
+        metrics: report.metrics,
+        isArabic: _lc.isArabic,
+      );
+
+      if (action == 'print_a4') {
+        await ReportsPrintService.printReportA4(payload);
+      } else if (action == 'save_pdf') {
+        final path = await ReportsPrintService.saveReportPdf(payload);
+        _showMsg(_t('تم حفظ PDF:\n$path', 'Saved PDF:\n$path'));
+      } else if (action == 'csv') {
+        final path = await ReportsPrintService.saveReportCsv(payload);
+        _showMsg(_t('تم تصدير Excel CSV:\n$path', 'Saved CSV:\n$path'));
+      } else if (action == 'thermal_z') {
+        final zMetrics = report.rows
+            .map((r) => ReportSummaryMetric(
+                  label: r.isNotEmpty ? r[0] : '',
+                  value: r.length > 1 ? r[1] : '',
+                ))
+            .toList();
+        await ReportsPrintService.printFinancialThermalSummary(
+          companyName: company,
+          title: report.title,
+          filterSummary: _filterSummary,
+          metrics: zMetrics,
+          isArabic: _lc.isArabic,
+        );
+      }
+    } catch (e) {
+      _showMsg(_t('تعذر التصدير/الطباعة: $e', 'Export failed: $e'),
+          isError: true);
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   Future<void> _pickDateRange() async {
@@ -1166,137 +1088,15 @@ class _ReportsScreenState extends State<ReportsScreen> {
       context: context,
       firstDate: DateTime(2020),
       lastDate: DateTime(now.year + 2),
-      initialDateRange: (_dateFrom != null && _dateTo != null)
-          ? DateTimeRange(start: _dateFrom!, end: _dateTo!)
+      initialDateRange: _fromDate != null && _toDate != null
+          ? DateTimeRange(start: _fromDate!, end: _toDate!)
           : null,
-      builder: (context, child) => Theme(
-        data: ThemeData.dark().copyWith(
-          colorScheme: const ColorScheme.dark(
-            primary: Colors.amber,
-            onPrimary: Colors.black,
-            surface: Color(0xFF18222C),
-            onSurface: Colors.white,
-          ),
-        ),
-        child: Directionality(
-          textDirection: _lc.direction,
-          child: child ?? const SizedBox.shrink(),
-        ),
-      ),
     );
-    if (picked != null) {
-      setState(() {
-        _dateFrom = picked.start;
-        _dateTo = picked.end;
-      });
-      await _runReport();
-    }
-  }
-
-  void _resetFilters() {
-    final now = DateTime.now();
+    if (picked == null) return;
     setState(() {
-      _dateFrom = DateTime(now.year, now.month, now.day)
-          .subtract(const Duration(days: 30));
-      _dateTo = DateTime(now.year, now.month, now.day);
-      _branchId = _all;
-      _groupId = _all;
-      _itemId = _all;
-      _partnerId = _all;
-      _invoiceType = _all;
-      _paymentMethod = _all;
-      _searchText = '';
-      _searchCtrl.clear();
-      _expiryDaysWindow = 60;
+      _fromDate = picked.start;
+      _toDate = picked.end;
     });
-    _runReport();
-  }
-
-  Future<void> _showInvoiceDetailsDialog(String invoiceId) async {
-    final db = await _localDb.database;
-    final lines = await db.rawQuery(
-      '''
-      SELECT ii.*, i.name_ar AS item_name_ar, i.name_en AS item_name_en
-      FROM invoice_items ii
-      LEFT JOIN items i ON i.id = ii.item_id
-      WHERE ii.invoice_id = ?
-      ''',
-      [invoiceId],
-    );
-    if (!mounted) return;
-    await showDialog(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: _lc.direction,
-        child: AlertDialog(
-          backgroundColor: const Color(0xFF18222C),
-          title: Text(
-            _t('بنود الفاتورة', 'Invoice Items'),
-            style: const TextStyle(color: Colors.amberAccent, fontSize: 16),
-          ),
-          content: SizedBox(
-            width: 440,
-            child: lines.isEmpty
-                ? Text(_t('لا توجد بنود', 'No items'),
-                    style: const TextStyle(color: Colors.white54))
-                : ListView.separated(
-                    shrinkWrap: true,
-                    itemCount: lines.length,
-                    separatorBuilder: (_, __) =>
-                        const Divider(color: Colors.white12),
-                    itemBuilder: (_, idx) {
-                      final l = lines[idx];
-                      final qty = (l['qty'] as num?)?.toDouble() ?? 0;
-                      final unit = (l['unit_price'] as num?)?.toDouble() ?? 0;
-                      final total = (l['line_total'] as num?)?.toDouble() ?? 0;
-                      return Row(
-                        children: [
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  _lc.pick(
-                                    l['item_name_ar'] as String?,
-                                    l['item_name_en'] as String?,
-                                  ),
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontWeight: FontWeight.w600,
-                                  ),
-                                ),
-                                Text(
-                                  '${unit.toStringAsFixed(2)} × ${_fmtQty(qty)}',
-                                  style: const TextStyle(
-                                    color: Colors.white60,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          Text(
-                            total.toStringAsFixed(2),
-                            style: const TextStyle(
-                              color: Colors.amberAccent,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                        ],
-                      );
-                    },
-                  ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(ctx),
-              child: Text(_t('إغلاق', 'Close'),
-                  style: const TextStyle(color: Colors.cyanAccent)),
-            ),
-          ],
-        ),
-      ),
-    );
   }
 
   void _showMsg(String msg, {bool isError = false}) {
@@ -1313,1095 +1113,499 @@ class _ReportsScreenState extends State<ReportsScreen> {
       );
   }
 
-  String _modeTitle(String mode) {
-    switch (mode) {
-      case 'by_item':
-        return _t('حسب الصنف', 'By Item');
-      case 'by_group':
-        return _t('حسب المجموعة', 'By Group');
-      case 'by_supplier':
-        return _t('حسب المورد', 'By Supplier');
-      case 'by_customer':
-        return _t('حسب العميل', 'By Customer');
-      case 'by_invoices':
-        return _t('الفواتير', 'Invoices');
-      case 'by_stock_move':
-        return _t('حركة المخزون', 'Stock Moves');
-      case 'by_expiry':
-        return _t('الصلاحية', 'Expiry');
-      case 'by_reorder':
-        return _t('حد الطلب', 'Low Stock');
-      case 'cross_filter':
-        return _t('تقرير متقاطع', 'Cross Filter');
-      case 'financial':
-        return _t('الملخص المالي', 'Financial');
-      default:
-        return mode;
-    }
-  }
-
-  String _typeLabel(String type) {
-    switch (type) {
-      case 'sale':
-        return _t('مبيعات', 'Sale');
-      case 'purchase':
-        return _t('مشتريات', 'Purchase');
-      case 'stock_in':
-        return _t('توريد', 'Stock In');
-      case 'stock_out':
-        return _t('صرف', 'Stock Out');
-      default:
-        return _t('الكل', 'All');
-    }
-  }
-
-  String _payLabel(String pay) {
-    switch (pay) {
-      case 'cash':
-        return _t('كاش', 'Cash');
-      case 'credit':
-        return _t('آجل', 'Credit');
-      case 'visa':
-        return _t('فيزا', 'Visa');
-      case 'mastercard':
-        return _t('ماستركارد', 'Mastercard');
-      default:
-        return _t('الكل', 'All');
-    }
-  }
-
-  bool get _usesDates => _mode != 'by_expiry' && _mode != 'by_reorder';
-  bool get _usesBranch => true;
-  bool get _usesGroup =>
-      _mode == 'by_item' ||
-      _mode == 'by_stock_move' ||
-      _mode == 'cross_filter' ||
-      _mode == 'by_expiry' ||
-      _mode == 'by_reorder';
-  bool get _usesItem => _mode == 'by_stock_move' || _mode == 'cross_filter';
-  bool get _usesPartner =>
-      _mode == 'by_invoices' ||
-      _mode == 'by_stock_move' ||
-      _mode == 'cross_filter';
-  bool get _usesInvoiceType =>
-      _mode == 'by_item' ||
-      _mode == 'by_group' ||
-      _mode == 'by_invoices' ||
-      _mode == 'by_stock_move' ||
-      _mode == 'cross_filter';
-  bool get _usesPayment =>
-      _usesInvoiceType || _mode == 'by_supplier' || _mode == 'by_customer';
-
-  Widget _buildModeSelector() {
-    const modes = [
-      'cross_filter',
-      'by_item',
-      'by_group',
-      'by_supplier',
-      'by_customer',
-      'by_invoices',
-      'by_stock_move',
-      'by_expiry',
-      'by_reorder',
-      'financial',
-    ];
-    return Container(
-      height: 46,
-      color: const Color(0xFF141D26),
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-        itemCount: modes.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 6),
-        itemBuilder: (_, idx) {
-          final m = modes[idx];
-          final selected = _mode == m;
-          return ChoiceChip(
-            selected: selected,
-            selectedColor: Colors.amber.shade700,
-            backgroundColor: const Color(0xFF1E2B37),
-            labelStyle: TextStyle(
-              color: selected ? Colors.black : Colors.white,
-              fontWeight: selected ? FontWeight.bold : FontWeight.normal,
-              fontSize: 12,
-            ),
-            label: Text(_modeTitle(m)),
-            onSelected: (_) {
-              if (_mode == m) return;
-              setState(() => _mode = m);
-              _runReport();
-            },
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _dropdownBox({
+  Widget _dropFilter({
     required String label,
     required String value,
     required List<DropdownMenuItem<String>> items,
     required ValueChanged<String> onChanged,
-    double width = 185,
   }) {
-    final safeValue =
-        items.any((e) => e.value == value) ? value : items.first.value!;
+    final valid = items.any((i) => i.value == value) ? value : _all;
     return SizedBox(
-      width: width,
+      width: 170,
       child: DropdownButtonFormField<String>(
-        value: safeValue,
+        value: valid,
         isExpanded: true,
         dropdownColor: const Color(0xFF18222C),
-        style: const TextStyle(color: Colors.white, fontSize: 12.5),
+        style: const TextStyle(color: Colors.white, fontSize: 12),
         decoration: InputDecoration(
           labelText: label,
-          labelStyle: const TextStyle(color: Colors.white60, fontSize: 12),
+          labelStyle: const TextStyle(color: Colors.white54, fontSize: 11),
           filled: true,
           fillColor: const Color(0xFF101820),
           isDense: true,
           contentPadding:
-              const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+              const EdgeInsets.symmetric(horizontal: 8, vertical: 8),
           border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(8),
             borderSide: BorderSide.none,
           ),
         ),
         items: items,
-        onChanged: (v) {
-          if (v != null) onChanged(v);
-        },
-      ),
-    );
-  }
-
-  Widget _buildFiltersBar() {
-    if (!_showFilters) return const SizedBox.shrink();
-
-    final dateLabel = (_dateFrom == null && _dateTo == null)
-        ? _t('كل التواريخ', 'All Dates')
-        : '${_dateFrom != null ? _fmtDate(_dateFrom!) : '...'}  ←  ${_dateTo != null ? _fmtDate(_dateTo!) : '...'}';
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.all(10),
-      decoration: const BoxDecoration(
-        color: Color(0xFF18222C),
-        border: Border(bottom: BorderSide(color: Colors.white12)),
-      ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 8,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: [
-          if (_usesDates) ...[
-            OutlinedButton.icon(
-              style: OutlinedButton.styleFrom(
-                foregroundColor: Colors.amberAccent,
-                side: const BorderSide(color: Colors.white24),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 11),
-              ),
-              onPressed: _pickDateRange,
-              icon: const Icon(Icons.date_range_rounded, size: 17),
-              label: Text(dateLabel, style: const TextStyle(fontSize: 12)),
-            ),
-            if (_dateFrom != null || _dateTo != null)
-              IconButton(
-                tooltip: _t('كل الفترات', 'All Time'),
-                icon: const Icon(Icons.all_inclusive_rounded,
-                    color: Colors.cyanAccent, size: 20),
-                onPressed: () {
-                  setState(() {
-                    _dateFrom = null;
-                    _dateTo = null;
-                  });
-                  _runReport();
-                },
-              ),
-          ],
-          if (_usesBranch)
-            _dropdownBox(
-              label: _t('الفرع', 'Branch'),
-              value: _branchId,
-              items: [
-                DropdownMenuItem(
-                  value: _all,
-                  child: Text(_t('كل الفروع', 'All Branches')),
-                ),
-                ..._branches.map(
-                  (b) => DropdownMenuItem(
-                    value: b['id'] as String,
-                    child: Text(
-                      _lc.pick(b['name_ar'] as String?, b['name_en'] as String?),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => _branchId = v);
-                _runReport();
-              },
-            ),
-          if (_usesInvoiceType)
-            _dropdownBox(
-              label: _t('نوع الحركة', 'Type'),
-              value: _invoiceType,
-              width: 150,
-              items: [
-                DropdownMenuItem(value: _all, child: Text(_t('الكل', 'All'))),
-                DropdownMenuItem(
-                    value: 'sale', child: Text(_typeLabel('sale'))),
-                DropdownMenuItem(
-                    value: 'purchase', child: Text(_typeLabel('purchase'))),
-                DropdownMenuItem(
-                    value: 'stock_in', child: Text(_typeLabel('stock_in'))),
-                DropdownMenuItem(
-                    value: 'stock_out', child: Text(_typeLabel('stock_out'))),
-              ],
-              onChanged: (v) {
-                setState(() => _invoiceType = v);
-                _runReport();
-              },
-            ),
-          if (_usesPayment)
-            _dropdownBox(
-              label: _t('الدفع', 'Payment'),
-              value: _paymentMethod,
-              width: 145,
-              items: [
-                DropdownMenuItem(value: _all, child: Text(_t('الكل', 'All'))),
-                DropdownMenuItem(value: 'cash', child: Text(_payLabel('cash'))),
-                DropdownMenuItem(
-                    value: 'credit', child: Text(_payLabel('credit'))),
-                DropdownMenuItem(value: 'visa', child: Text(_payLabel('visa'))),
-                DropdownMenuItem(
-                  value: 'mastercard',
-                  child: Text(_payLabel('mastercard')),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => _paymentMethod = v);
-                _runReport();
-              },
-            ),
-          if (_usesGroup)
-            _dropdownBox(
-              label: _t('المجموعة', 'Group'),
-              value: _groupId,
-              items: [
-                DropdownMenuItem(
-                    value: _all, child: Text(_t('كل المجموعات', 'All Groups'))),
-                ..._groups.map(
-                  (g) => DropdownMenuItem(
-                    value: g['id'] as String,
-                    child: Text(
-                      _lc.pick(g['name_ar'] as String?, g['name_en'] as String?),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => _groupId = v);
-                _runReport();
-              },
-            ),
-          if (_usesItem)
-            _dropdownBox(
-              label: _t('الصنف المحدد', 'Item'),
-              value: _itemId,
-              width: 210,
-              items: [
-                DropdownMenuItem(
-                    value: _all, child: Text(_t('كل الأصناف', 'All Items'))),
-                ..._items.map(
-                  (it) => DropdownMenuItem(
-                    value: it['id'] as String,
-                    child: Text(
-                      _lc.pick(
-                        it['name_ar'] as String?,
-                        it['name_en'] as String?,
-                      ),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => _itemId = v);
-                _runReport();
-              },
-            ),
-          if (_usesPartner)
-            _dropdownBox(
-              label: _t('المورد / العميل', 'Partner'),
-              value: _partnerId,
-              width: 210,
-              items: [
-                DropdownMenuItem(
-                    value: _all, child: Text(_t('الكل', 'All Partners'))),
-                ..._partners.map(
-                  (p) => DropdownMenuItem(
-                    value: p['id'] as String,
-                    child: Text(
-                      '${_lc.pick(p['name_ar'] as String?, p['name_en'] as String?)} (${p['partner_type'] == 'supplier' ? _t('مورد', 'Sup') : _t('عميل', 'Cus')})',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                ),
-              ],
-              onChanged: (v) {
-                setState(() => _partnerId = v);
-                _runReport();
-              },
-            ),
-          if (_mode == 'by_expiry')
-            _dropdownBox(
-              label: _t('نافذة الصلاحية', 'Expiry Window'),
-              value: _expiryDaysWindow.toString(),
-              width: 170,
-              items: [
-                DropdownMenuItem(
-                    value: '0', child: Text(_t('منتهية فقط', 'Expired Only'))),
-                DropdownMenuItem(
-                    value: '30', child: Text(_t('خلال 30 يوم', 'Within 30d'))),
-                DropdownMenuItem(
-                    value: '60', child: Text(_t('خلال 60 يوم', 'Within 60d'))),
-                DropdownMenuItem(
-                    value: '90', child: Text(_t('خلال 90 يوم', 'Within 90d'))),
-                DropdownMenuItem(
-                    value: '-1', child: Text(_t('الكل', 'All With Expiry'))),
-              ],
-              onChanged: (v) {
-                setState(() => _expiryDaysWindow = int.tryParse(v) ?? 60);
-                _runReport();
-              },
-            ),
-          if (_mode != 'financial')
-            SizedBox(
-              width: 210,
-              child: TextField(
-                controller: _searchCtrl,
-                style: const TextStyle(color: Colors.white, fontSize: 13),
-                onSubmitted: (_) => _runReport(),
-                onChanged: (v) => _searchText = v,
-                decoration: InputDecoration(
-                  hintText: _t('بحث نصي...', 'Search...'),
-                  hintStyle:
-                      const TextStyle(color: Colors.white54, fontSize: 12),
-                  prefixIcon:
-                      const Icon(Icons.search, color: Colors.amber, size: 18),
-                  suffixIcon: IconButton(
-                    icon: const Icon(Icons.check,
-                        color: Colors.tealAccent, size: 18),
-                    onPressed: _runReport,
-                  ),
-                  filled: true,
-                  fillColor: const Color(0xFF101820),
-                  isDense: true,
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    borderSide: BorderSide.none,
-                  ),
-                ),
-              ),
-            ),
-          TextButton.icon(
-            onPressed: _resetFilters,
-            icon: const Icon(Icons.filter_alt_off_rounded,
-                color: Colors.white60, size: 18),
-            label: Text(_t('إعادة ضبط', 'Reset'),
-                style: const TextStyle(color: Colors.white60, fontSize: 12)),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _kpiCard(String label, String value, Color color) {
-    return Container(
-      constraints: const BoxConstraints(minWidth: 145),
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: const Color(0xFF18222C),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withValues(alpha: 0.35)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text(label,
-              style: const TextStyle(color: Colors.white60, fontSize: 11.5)),
-          const SizedBox(height: 4),
-          Text(
-            value,
-            style: TextStyle(
-              color: color,
-              fontSize: 16,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildBody() {
-    if (!_canView) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
-          child: Text(
-            _t(
-              'لا تملك صلاحية عرض التقارير. تواصل مع مدير النظام.',
-              'You do not have permission to view reports.',
-            ),
-            textAlign: TextAlign.center,
-            style: const TextStyle(color: Colors.orangeAccent, fontSize: 15),
-          ),
-        ),
-      );
-    }
-    if (_isLoading) {
-      return const Center(
-        child: CircularProgressIndicator(color: Colors.amber),
-      );
-    }
-    if (_loadError != null) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(20),
-          child: Text(_loadError!,
-              style: const TextStyle(color: Colors.redAccent)),
-        ),
-      );
-    }
-
-    if (_mode == 'financial') {
-      return _buildFinancialView();
-    }
-
-    final showCrossKpi = _mode == 'cross_filter' || _mode == 'by_stock_move';
-    final invCount = (_crossSummary['inv_count'] as num?)?.toInt() ?? 0;
-    final totalQty = (_crossSummary['total_qty'] as num?)?.toDouble() ?? 0.0;
-    final totalAmt =
-        (_crossSummary['total_amount'] as num?)?.toDouble() ?? 0.0;
-    final avgPrice = totalQty > 0 ? totalAmt / totalQty : 0.0;
-
-    return Column(
-      children: [
-        if (showCrossKpi)
-          Container(
-            width: double.infinity,
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
-            child: Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                _kpiCard(_t('عدد الفواتير', 'Invoices'), '$invCount',
-                    Colors.cyanAccent),
-                _kpiCard(_t('إجمالي الكميات', 'Total Qty'), _fmtQty(totalQty),
-                    Colors.tealAccent),
-                _kpiCard(_t('إجمالي القيمة', 'Total Amount'), _fmtNum(totalAmt),
-                    Colors.amberAccent),
-                _kpiCard(_t('متوسط السعر', 'Avg Price'), _fmtNum(avgPrice),
-                    Colors.white),
-              ],
-            ),
-          ),
-        Expanded(
-          child: _rows.isEmpty
-              ? Center(
-                  child: Text(
-                    _t('لا توجد نتائج مطابقة للفلاتر الحالية',
-                        'No results match current filters'),
-                    style: const TextStyle(color: Colors.white54),
-                  ),
-                )
-              : ListView.builder(
-                  padding: const EdgeInsets.all(12),
-                  itemCount: _rows.length,
-                  itemBuilder: (_, idx) => _buildRowCard(_rows[idx]),
-                ),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildRowCard(Map<String, dynamic> r) {
-    switch (_mode) {
-      case 'by_item':
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            title: Text(
-              _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            subtitle: Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '${_t("مبيعات", "Sales")}: ${_fmtQty(r['sale_qty'] as num?)} (${_fmtNum(r['sale_total'] as num?)})  |  '
-                '${_t("مشتريات", "Purch")}: ${_fmtQty(r['purchase_qty'] as num?)} (${_fmtNum(r['purchase_total'] as num?)})  |  '
-                '${_t("توريد", "In")}: ${_fmtQty(r['in_qty'] as num?)}  |  '
-                '${_t("صرف", "Out")}: ${_fmtQty(r['out_qty'] as num?)}',
-                style: const TextStyle(color: Colors.white70, fontSize: 12),
-              ),
-            ),
-            trailing: Text(
-              '${r['inv_count']} ${_t("فاتورة", "inv")}',
-              style: const TextStyle(color: Colors.cyanAccent, fontSize: 12),
-            ),
-          ),
-        );
-
-      case 'by_group':
-        final saleTot = (r['sale_total'] as num?)?.toDouble() ?? 0;
-        final estCogs = (r['est_cogs'] as num?)?.toDouble() ?? 0;
-        final estProfit = saleTot - estCogs;
-        final groupTitle = _lc.pick(
-          r['group_name_ar'] as String?,
-          r['group_name_en'] as String?,
-        );
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            title: Text(
-              groupTitle.isNotEmpty ? groupTitle : _t('بدون مجموعة', 'Ungrouped'),
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            subtitle: Text(
-              '${_t("أصناف", "Items")}: ${r['items_count']}  |  '
-              '${_t("مبيعات", "Sales")}: ${_fmtNum(saleTot)}  |  '
-              '${_t("مشتريات", "Purch")}: ${_fmtNum(r['purchase_total'] as num?)}',
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            trailing: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(_t('ربح تقديري', 'Est. Profit'),
-                    style: const TextStyle(color: Colors.white54, fontSize: 10)),
-                Text(
-                  _fmtNum(estProfit),
-                  style: TextStyle(
-                    color: estProfit >= 0
-                        ? Colors.tealAccent
-                        : Colors.redAccent,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-
-      case 'by_supplier':
-      case 'by_customer':
-        final isSup = _mode == 'by_supplier';
-        final bal = (r['current_balance'] as num?)?.toDouble() ?? 0;
-        final total = (r['period_total'] as num?)?.toDouble() ?? 0;
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            leading: CircleAvatar(
-              backgroundColor: (isSup ? Colors.amber : Colors.teal)
-                  .withValues(alpha: 0.18),
-              child: Icon(
-                isSup ? Icons.local_shipping_rounded : Icons.person_rounded,
-                color: isSup ? Colors.amber : Colors.tealAccent,
-              ),
-            ),
-            title: Text(
-              _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            subtitle: Text(
-              '${_t("فواتير الفترة", "Invoices")}: ${r['inv_count']}  |  '
-              '${_t("إجمالي الفترة", "Period Total")}: ${_fmtNum(total)}'
-              '${r['last_date'] != null ? '  |  ${_fmtDateTime(r['last_date'] as String?)}' : ''}',
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            trailing: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: [
-                Text(_t('الرصيد الحالي', 'Balance'),
-                    style: const TextStyle(color: Colors.white54, fontSize: 10)),
-                Text(
-                  _fmtNum(bal),
-                  style: TextStyle(
-                    color: bal == 0
-                        ? Colors.white54
-                        : (isSup ? Colors.orangeAccent : Colors.tealAccent),
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        );
-
-      case 'by_invoices':
-        final invType = r['invoice_type'] as String? ?? '';
-        final partnerName = _lc.pick(
-          r['partner_name_ar'] as String?,
-          r['partner_name_en'] as String?,
-        );
-        final branchName = _lc.pick(
-          r['branch_name_ar'] as String?,
-          r['branch_name_en'] as String?,
-        );
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            onTap: () => _showInvoiceDetailsDialog(r['id'] as String),
-            leading: const Icon(Icons.receipt_long_rounded,
-                color: Colors.cyanAccent),
-            title: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    '${_typeLabel(invType)} • ${_payLabel(r['payment_method'] as String? ?? 'cash')}'
-                    '${partnerName.isNotEmpty ? ' — $partnerName' : ''}',
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13.5,
-                    ),
-                  ),
-                ),
-                Text(
-                  _fmtNum(r['total_amount'] as num?),
-                  style: const TextStyle(
-                    color: Colors.amberAccent,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-              ],
-            ),
-            subtitle: Text(
-              [
-                _fmtDateTime(r['invoice_date'] as String?),
-                if (branchName.isNotEmpty) branchName,
-              ].join(' | '),
-              style: const TextStyle(color: Colors.white54, fontSize: 12),
-            ),
-          ),
-        );
-
-      case 'by_stock_move':
-      case 'cross_filter':
-        final type = r['invoice_type'] as String? ?? '';
-        final isIn = type == 'purchase' || type == 'stock_in';
-        final qty = (r['qty'] as num?)?.toDouble() ?? 0;
-        final partnerName = _lc.pick(
-          r['partner_name_ar'] as String?,
-          r['partner_name_en'] as String?,
-        );
-        final branchName = _lc.pick(
-          r['branch_name_ar'] as String?,
-          r['branch_name_en'] as String?,
-        );
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          child: ListTile(
-            onTap: () => _showInvoiceDetailsDialog(r['invoice_id'] as String),
-            leading: CircleAvatar(
-              backgroundColor: (isIn ? Colors.teal : Colors.orange)
-                  .withValues(alpha: 0.2),
-              child: Icon(
-                isIn ? Icons.south_west_rounded : Icons.north_east_rounded,
-                color: isIn ? Colors.tealAccent : Colors.orangeAccent,
-                size: 18,
-              ),
-            ),
-            title: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _lc.pick(
-                      r['item_name_ar'] as String?,
-                      r['item_name_en'] as String?,
-                    ),
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13.5,
-                    ),
-                  ),
-                ),
-                Text(
-                  '${isIn ? '+' : '-'}${_fmtQty(qty)}',
-                  style: TextStyle(
-                    color: isIn ? Colors.tealAccent : Colors.orangeAccent,
-                    fontWeight: FontWeight.bold,
-                    fontSize: 14,
-                  ),
-                ),
-              ],
-            ),
-            subtitle: Text(
-              [
-                '${_typeLabel(type)} • ${_payLabel(r['payment_method'] as String? ?? 'cash')}',
-                if (partnerName.isNotEmpty) partnerName,
-                if (branchName.isNotEmpty) branchName,
-                _fmtDateTime(r['invoice_date'] as String?),
-                '${_t("سعر", "Unit")}: ${_fmtNum(r['unit_price'] as num?)} | ${_t("إجمالي", "Total")}: ${_fmtNum(r['line_total'] as num?)}',
-              ].join(' | '),
-              style: const TextStyle(color: Colors.white70, fontSize: 11.5),
-            ),
-          ),
-        );
-
-      case 'by_expiry':
-        final daysLeft = (r['days_left'] as num?)?.toInt() ?? 0;
-        final isExpired = daysLeft <= 0;
-        final color = isExpired
-            ? Colors.redAccent
-            : (daysLeft <= 30 ? Colors.orangeAccent : Colors.amberAccent);
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: color.withValues(alpha: 0.4)),
-          ),
-          child: ListTile(
-            leading: Icon(Icons.event_busy_rounded, color: color),
-            title: Text(
-              _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            subtitle: Text(
-              '${_t("تاريخ الانتهاء", "Expiry")}: ${r['expiry_date']}  |  '
-              '${_t("الكمية", "Stock")}: ${_fmtQty(r['stock_qty'] as num?)}',
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            trailing: Text(
-              isExpired
-                  ? _t('منتهي (${daysLeft.abs()} ي)', 'Expired (${daysLeft.abs()}d)')
-                  : _t('باقي $daysLeft يوم', '${daysLeft}d left'),
-              style: TextStyle(color: color, fontWeight: FontWeight.bold),
-            ),
-          ),
-        );
-
-      case 'by_reorder':
-        final stock = (r['stock_qty'] as num?)?.toDouble() ?? 0;
-        final reorder = (r['reorder_level'] as num?)?.toDouble() ?? 0;
-        final deficit = (r['deficit_qty'] as num?)?.toDouble() ?? 0;
-        return Card(
-          color: const Color(0xFF18222C),
-          margin: const EdgeInsets.only(bottom: 8),
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(12),
-            side: BorderSide(color: Colors.orangeAccent.withValues(alpha: 0.35)),
-          ),
-          child: ListTile(
-            leading: const Icon(Icons.warning_amber_rounded,
-                color: Colors.orangeAccent),
-            title: Text(
-              _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
-              style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-            subtitle: Text(
-              '${_t("المتاح", "Stock")}: ${_fmtQty(stock)}  |  '
-              '${_t("حد الطلب", "Reorder")}: ${_fmtQty(reorder)}',
-              style: const TextStyle(color: Colors.white70, fontSize: 12),
-            ),
-            trailing: Text(
-              '${_t("نقص", "Short")}: ${_fmtQty(deficit > 0 ? deficit : 0)}',
-              style: const TextStyle(
-                color: Colors.redAccent,
-                fontWeight: FontWeight.bold,
-              ),
-            ),
-          ),
-        );
-
-      default:
-        return const SizedBox.shrink();
-    }
-  }
-
-  Widget _buildFinancialView() {
-    final saleByPay =
-        (_financial['sale_by_pay'] as Map<String, double>?) ?? const {};
-    final purchaseByPay =
-        (_financial['purchase_by_pay'] as Map<String, double>?) ?? const {};
-    final gross = (_financial['est_gross_profit'] as num?)?.toDouble() ?? 0;
-
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: [
-              _kpiCard(
-                '${_t("المبيعات", "Sales")} (${_financial['sales_count'] ?? 0})',
-                _fmtNum(_financial['sales_total'] as num?),
-                Colors.tealAccent,
-              ),
-              _kpiCard(
-                '${_t("المشتريات", "Purchases")} (${_financial['purchases_count'] ?? 0})',
-                _fmtNum(_financial['purchases_total'] as num?),
-                Colors.amberAccent,
-              ),
-              _kpiCard(
-                _t('تكلفة المبيعات (تقديري)', 'Est. COGS'),
-                _fmtNum(_financial['est_cogs'] as num?),
-                Colors.white70,
-              ),
-              _kpiCard(
-                _t('مجمل الربح (تقديري)', 'Est. Gross Profit'),
-                _fmtNum(gross),
-                gross >= 0 ? Colors.greenAccent : Colors.redAccent,
-              ),
-              _kpiCard(
-                _t('مديونية العملاء (لنا)', 'Receivables'),
-                _fmtNum(_financial['receivables'] as num?),
-                Colors.cyanAccent,
-              ),
-              _kpiCard(
-                _t('مستحقات الموردين (علينا)', 'Payables'),
-                _fmtNum(_financial['payables'] as num?),
-                Colors.orangeAccent,
-              ),
-              _kpiCard(
-                _t('قيمة المخزون بالتكلفة', 'Inventory (Cost)'),
-                _fmtNum(_financial['inv_cost_val'] as num?),
-                Colors.amber,
-              ),
-              _kpiCard(
-                _t('قيمة المخزون بالبيع', 'Inventory (Sale)'),
-                _fmtNum(_financial['inv_sale_val'] as num?),
-                Colors.tealAccent,
-              ),
-            ],
-          ),
-          const SizedBox(height: 16),
-          Text(
-            _t('توزيع المبيعات حسب طريقة الدفع', 'Sales by Payment Method'),
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-              fontSize: 14,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            color: const Color(0xFF18222C),
-            child: Column(
-              children: ['cash', 'credit', 'visa', 'mastercard']
-                  .map(
-                    (k) => ListTile(
-                      dense: true,
-                      title: Text(_payLabel(k),
-                          style: const TextStyle(color: Colors.white70)),
-                      trailing: Text(
-                        _fmtNum(saleByPay[k] ?? 0),
-                        style: const TextStyle(
-                          color: Colors.tealAccent,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-          const SizedBox(height: 14),
-          Text(
-            _t('توزيع المشتريات حسب طريقة الدفع',
-                'Purchases by Payment Method'),
-            style: const TextStyle(
-              color: Colors.white,
-              fontWeight: FontWeight.bold,
-              fontSize: 14,
-            ),
-          ),
-          const SizedBox(height: 8),
-          Card(
-            color: const Color(0xFF18222C),
-            child: Column(
-              children: ['cash', 'credit', 'visa', 'mastercard']
-                  .map(
-                    (k) => ListTile(
-                      dense: true,
-                      title: Text(_payLabel(k),
-                          style: const TextStyle(color: Colors.white70)),
-                      trailing: Text(
-                        _fmtNum(purchaseByPay[k] ?? 0),
-                        style: const TextStyle(
-                          color: Colors.amberAccent,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-          const SizedBox(height: 10),
-          Text(
-            _t(
-              'ملاحظة محاسبية: مجمل الربح وتكلفة المبيعات تقديرية وفق آخر سعر تكلفة مسجل في بطاقة الصنف، وأرصدة العملاء والموردين تعكس الرصيد التراكمي الحالي لكل حساب.',
-              'Note: Gross profit and COGS are estimated using each item\'s latest saved cost price. Receivables and payables reflect cumulative account balances.',
-            ),
-            style: const TextStyle(color: Colors.white54, fontSize: 11.5),
-          ),
-        ],
+        onChanged: (v) => onChanged(v ?? _all),
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final modes = <(String, String)>[
+      ('by_item', _t('بالصنف', 'By Item')),
+      ('by_group', _t('بالمجموعة', 'By Group')),
+      ('by_supplier', _t('بالمورد', 'By Supplier')),
+      ('by_customer', _t('بالعميل', 'By Customer')),
+      ('by_invoices', _t('الفواتير', 'Invoices')),
+      ('by_stock_move', _t('حركة المخزن', 'Stock Move')),
+      ('by_expiry', _t('الصلاحية', 'Expiry')),
+      ('by_reorder', _t('حد الطلب', 'Reorder')),
+      ('cross_filter', _t('متقاطع', 'Cross-Filter')),
+      ('financial', _t('مالي (Z)', 'Financial')),
+    ];
+
     return ValueListenableBuilder<Locale>(
       valueListenable: _lc.locale,
       builder: (context, _, __) {
+        final report = _buildReportData();
         return Directionality(
           textDirection: _lc.direction,
           child: Scaffold(
             backgroundColor: const Color(0xFF101820),
             appBar: AppBar(
               backgroundColor: const Color(0xFF18222C),
-              title: Text(
-                '${_t("التقارير", "Reports")} — ${_modeTitle(_mode)}',
-                style: const TextStyle(fontSize: 16),
-              ),
+              title: Text(report.title, style: const TextStyle(fontSize: 15)),
               actions: [
+                if (_mode == 'financial')
+                  IconButton(
+                    tooltip: _t('طباعة Z-Report حراري', 'Print Thermal Z-Report'),
+                    onPressed:
+                        _exporting ? null : () => _export(report, 'thermal_z'),
+                    icon: const Icon(
+                      Icons.receipt_long_rounded,
+                      color: Colors.tealAccent,
+                    ),
+                  ),
                 IconButton(
-                  tooltip: _t('إظهار/إخفاء الفلاتر', 'Toggle Filters'),
-                  onPressed: () =>
-                      setState(() => _showFilters = !_showFilters),
-                  icon: Icon(
-                    _showFilters
-                        ? Icons.filter_list_off_rounded
-                        : Icons.filter_list_rounded,
-                    color: Colors.white70,
+                  tooltip: _t('طباعة A4 PDF', 'Print A4 PDF'),
+                  onPressed:
+                      _exporting ? null : () => _export(report, 'print_a4'),
+                  icon: const Icon(Icons.print_rounded, color: Colors.amberAccent),
+                ),
+                IconButton(
+                  tooltip: _t('حفظ PDF', 'Save PDF'),
+                  onPressed:
+                      _exporting ? null : () => _export(report, 'save_pdf'),
+                  icon: const Icon(
+                    Icons.picture_as_pdf_rounded,
+                    color: Colors.cyanAccent,
                   ),
                 ),
-                if (_canView)
-                  PopupMenuButton<String>(
-                    enabled: !_isExporting && !_isLoading,
-                    tooltip: _t('تصدير CSV / PDF', 'Export CSV / PDF'),
-                    color: const Color(0xFF1E2B37),
-                    icon: _isExporting
-                        ? const SizedBox(
-                            width: 18,
-                            height: 18,
-                            child: CircularProgressIndicator(
-                              strokeWidth: 2,
-                              color: Colors.amberAccent,
-                            ),
-                          )
-                        : const Icon(
-                            Icons.download_rounded,
-                            color: Colors.amberAccent,
+                IconButton(
+                  tooltip: _t('تصدير Excel CSV', 'Export CSV'),
+                  onPressed: _exporting ? null : () => _export(report, 'csv'),
+                  icon: const Icon(
+                    Icons.table_view_rounded,
+                    color: Colors.lightGreenAccent,
+                  ),
+                ),
+                IconButton(
+                  tooltip: _t('تحديث', 'Refresh'),
+                  onPressed: _loadAll,
+                  icon: const Icon(Icons.refresh, color: Colors.white70),
+                ),
+              ],
+            ),
+            body: _loading
+                ? const Center(
+                    child: CircularProgressIndicator(color: Colors.amber),
+                  )
+                : Column(
+                    children: [
+                      // مبدّل نوع التقرير
+                      Container(
+                        height: 44,
+                        color: const Color(0xFF141D26),
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 5,
                           ),
-                    onSelected: _handleExportAction,
-                    itemBuilder: (_) => [
-                      PopupMenuItem(
-                        value: 'pdf_preview',
-                        child: Row(
+                          children: modes
+                              .map(
+                                (m) => Padding(
+                                  padding:
+                                      const EdgeInsetsDirectional.only(end: 6),
+                                  child: ChoiceChip(
+                                    label: Text(
+                                      m.$2,
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                    selected: _mode == m.$1,
+                                    selectedColor: Colors.amber.shade700,
+                                    onSelected: (_) =>
+                                        setState(() => _mode = m.$1),
+                                  ),
+                                ),
+                              )
+                              .toList(),
+                        ),
+                      ),
+
+                      // شريط الفلاتر المتقاطعة
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(10),
+                        color: const Color(0xFF18222C),
+                        child: Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            const Icon(Icons.picture_as_pdf_rounded,
-                                color: Colors.redAccent, size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              _t('معاينة وطباعة / حفظ PDF',
-                                  'Preview / Print PDF'),
-                              style: const TextStyle(color: Colors.white),
+                            SizedBox(
+                              width: 190,
+                              child: TextField(
+                                controller: _searchCtrl,
+                                onChanged: (v) =>
+                                    setState(() => _searchText = v),
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 12.5),
+                                decoration: InputDecoration(
+                                  hintText: _t('بحث سريع...', 'Search...'),
+                                  hintStyle: const TextStyle(
+                                      color: Colors.white38, fontSize: 12),
+                                  prefixIcon: const Icon(Icons.search,
+                                      color: Colors.amber, size: 17),
+                                  filled: true,
+                                  fillColor: const Color(0xFF101820),
+                                  isDense: true,
+                                  border: OutlineInputBorder(
+                                    borderRadius: BorderRadius.circular(8),
+                                    borderSide: BorderSide.none,
+                                  ),
+                                ),
+                              ),
                             ),
+                            if (_mode != 'by_expiry' && _mode != 'by_reorder')
+                              OutlinedButton.icon(
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: Colors.cyanAccent,
+                                  side: const BorderSide(
+                                    color: Colors.cyanAccent,
+                                  ),
+                                ),
+                                onPressed: _pickDateRange,
+                                icon: const Icon(Icons.date_range_rounded,
+                                    size: 16),
+                                label: Text(
+                                  _fromDate == null
+                                      ? _t('كل التواريخ', 'All Dates')
+                                      : '${_fromDate!.toString().substring(0, 10)} → ${_toDate?.toString().substring(0, 10) ?? ""}',
+                                  style: const TextStyle(fontSize: 11.5),
+                                ),
+                              ),
+                            if (_mode == 'by_expiry')
+                              _dropFilter(
+                                label: _t('مدة الصلاحية', 'Window'),
+                                value: _expiryFilter,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: 'expired',
+                                      child: Text(_t('منتهية فقط', 'Expired'))),
+                                  DropdownMenuItem(
+                                      value: '30',
+                                      child: Text(_t('خلال 30 يوم', '30 Days'))),
+                                  DropdownMenuItem(
+                                      value: '60',
+                                      child: Text(_t('خلال 60 يوم', '60 Days'))),
+                                  DropdownMenuItem(
+                                      value: '90',
+                                      child: Text(_t('خلال 90 يوم', '90 Days'))),
+                                  DropdownMenuItem(
+                                      value: 'all',
+                                      child: Text(_t('الكل', 'All'))),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _expiryFilter = v),
+                              ),
+                            if (_groups.isNotEmpty)
+                              _dropFilter(
+                                label: _t('المجموعة', 'Group'),
+                                value: _selectedGroupId,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: _all,
+                                      child: Text(_t('الكل', 'All'))),
+                                  ..._groups.map((g) => DropdownMenuItem(
+                                        value: g['id'].toString(),
+                                        child: Text(
+                                          _lc.pick(g['name_ar'] as String?,
+                                              g['name_en'] as String?),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      )),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _selectedGroupId = v),
+                              ),
+                            if (_items.isNotEmpty &&
+                                _mode != 'by_group' &&
+                                _mode != 'by_expiry' &&
+                                _mode != 'by_reorder')
+                              _dropFilter(
+                                label: _t('الصنف (فلترة فواتيره)', 'Item'),
+                                value: _selectedItemId,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: _all,
+                                      child: Text(_t('كل الأصناف', 'All Items'))),
+                                  ..._items.map((it) => DropdownMenuItem(
+                                        value: it['id'].toString(),
+                                        child: Text(
+                                          _itemName(it),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      )),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _selectedItemId = v),
+                              ),
+                            if (_partners.isNotEmpty &&
+                                _mode != 'by_group' &&
+                                _mode != 'by_expiry' &&
+                                _mode != 'by_reorder')
+                              _dropFilter(
+                                label: _t('المورد / العميل', 'Partner'),
+                                value: _selectedPartnerId,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: _all,
+                                      child: Text(_t('الكل', 'All'))),
+                                  ..._partners.map((p) => DropdownMenuItem(
+                                        value: p['id'].toString(),
+                                        child: Text(
+                                          _lc.pick(p['name_ar'] as String?,
+                                              p['name_en'] as String?),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      )),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _selectedPartnerId = v),
+                              ),
+                            if (_mode == 'by_invoices' ||
+                                _mode == 'cross_filter' ||
+                                _mode == 'by_stock_move')
+                              _dropFilter(
+                                label: _t('نوع الفاتورة', 'Doc Type'),
+                                value: _selectedInvoiceType,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: _all,
+                                      child: Text(_t('الكل', 'All'))),
+                                  DropdownMenuItem(
+                                      value: 'sale',
+                                      child: Text(_t('مبيعات', 'Sale'))),
+                                  DropdownMenuItem(
+                                      value: 'purchase',
+                                      child: Text(_t('مشتريات', 'Purchase'))),
+                                  DropdownMenuItem(
+                                      value: 'stock_in',
+                                      child: Text(_t('توريد', 'Stock In'))),
+                                  DropdownMenuItem(
+                                      value: 'stock_out',
+                                      child: Text(_t('صرف', 'Stock Out'))),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _selectedInvoiceType = v),
+                              ),
+                            if (_mode == 'by_invoices' ||
+                                _mode == 'cross_filter' ||
+                                _mode == 'financial')
+                              _dropFilter(
+                                label: _t('طريقة الدفع', 'Payment'),
+                                value: _selectedPayment,
+                                items: [
+                                  DropdownMenuItem(
+                                      value: _all,
+                                      child: Text(_t('الكل', 'All'))),
+                                  DropdownMenuItem(
+                                      value: 'cash',
+                                      child: Text(_t('كاش', 'Cash'))),
+                                  DropdownMenuItem(
+                                      value: 'credit',
+                                      child: Text(_t('آجل', 'Credit'))),
+                                  DropdownMenuItem(
+                                      value: 'visa',
+                                      child: Text(_t('فيزا', 'Visa'))),
+                                  DropdownMenuItem(
+                                      value: 'mastercard',
+                                      child:
+                                          Text(_t('ماستركارد', 'Mastercard'))),
+                                ],
+                                onChanged: (v) =>
+                                    setState(() => _selectedPayment = v),
+                              ),
                           ],
                         ),
                       ),
-                      PopupMenuItem(
-                        value: 'pdf_save',
-                        child: Row(
-                          children: [
-                            const Icon(Icons.ios_share_rounded,
-                                color: Colors.orangeAccent, size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              _t('حفظ ومشاركة ملف PDF', 'Save & Share PDF'),
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ],
+
+                      // بطاقات الملخص
+                      if (report.metrics.isNotEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: report.metrics
+                                .map(
+                                  (m) => Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 12,
+                                      vertical: 7,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: const Color(0xFF18222C),
+                                      borderRadius: BorderRadius.circular(10),
+                                      border: Border.all(
+                                        color:
+                                            Colors.amber.withValues(alpha: 0.25),
+                                      ),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          m.label,
+                                          style: const TextStyle(
+                                            color: Colors.white54,
+                                            fontSize: 11,
+                                          ),
+                                        ),
+                                        Text(
+                                          m.value,
+                                          style: const TextStyle(
+                                            color: Colors.amberAccent,
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 14,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                )
+                                .toList(),
+                          ),
                         ),
-                      ),
-                      const PopupMenuDivider(),
-                      PopupMenuItem(
-                        value: 'csv_save',
-                        child: Row(
-                          children: [
-                            const Icon(Icons.table_chart_rounded,
-                                color: Colors.tealAccent, size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              _t('تصدير ملف CSV (Excel)', 'Export CSV File'),
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ],
-                        ),
-                      ),
-                      PopupMenuItem(
-                        value: 'csv_copy',
-                        child: Row(
-                          children: [
-                            const Icon(Icons.copy_all_rounded,
-                                color: Colors.cyanAccent, size: 18),
-                            const SizedBox(width: 8),
-                            Text(
-                              _t('نسخ CSV للحافظة', 'Copy CSV to Clipboard'),
-                              style: const TextStyle(color: Colors.white),
-                            ),
-                          ],
-                        ),
+
+                      // جدول النتائج مع التمرير الأفقي والعمودي
+                      Expanded(
+                        child: report.rows.isEmpty
+                            ? Center(
+                                child: Text(
+                                  _t('لا توجد بيانات مطابقة للفلاتر المختارة',
+                                      'No records match current filters'),
+                                  style: const TextStyle(color: Colors.white54),
+                                ),
+                              )
+                            : SingleChildScrollView(
+                                padding: const EdgeInsets.all(10),
+                                child: SingleChildScrollView(
+                                  scrollDirection: Axis.horizontal,
+                                  child: Card(
+                                    color: const Color(0xFF18222C),
+                                    child: DataTable(
+                                      headingRowColor: WidgetStateProperty.all(
+                                        const Color(0xFF141D26),
+                                      ),
+                                      columnSpacing: 18,
+                                      columns: [
+                                        ...report.columns.map(
+                                          (c) => DataColumn(
+                                            label: Text(
+                                              c,
+                                              style: const TextStyle(
+                                                color: Colors.amberAccent,
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 12.5,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                        if (report.rowInvoiceIds.isNotEmpty)
+                                          DataColumn(
+                                            label: Text(
+                                              _t('طباعة', 'Print'),
+                                              style: const TextStyle(
+                                                color: Colors.tealAccent,
+                                                fontWeight: FontWeight.bold,
+                                                fontSize: 12.5,
+                                              ),
+                                            ),
+                                          ),
+                                      ],
+                                      rows: List.generate(
+                                        report.rows.length,
+                                        (rIdx) {
+                                          final r = report.rows[rIdx];
+                                          final invId =
+                                              rIdx < report.rowInvoiceIds.length
+                                                  ? report.rowInvoiceIds[rIdx]
+                                                  : null;
+                                          return DataRow(
+                                            onSelectChanged: invId != null
+                                                ? (_) =>
+                                                    _showInvoiceDetailsDialog(
+                                                        invId)
+                                                : null,
+                                            cells: [
+                                              ...r.map(
+                                                (cell) => DataCell(
+                                                  Text(
+                                                    cell,
+                                                    style: const TextStyle(
+                                                      color: Colors.white,
+                                                      fontSize: 12,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                              if (report
+                                                  .rowInvoiceIds.isNotEmpty)
+                                                DataCell(
+                                                  invId == null
+                                                      ? const SizedBox.shrink()
+                                                      : IconButton(
+                                                          tooltip: _t(
+                                                            'تفاصيل وطباعة حرارية',
+                                                            'Details & Print',
+                                                          ),
+                                                          onPressed: () =>
+                                                              _showInvoiceDetailsDialog(
+                                                                  invId),
+                                                          icon: const Icon(
+                                                            Icons.print_rounded,
+                                                            color: Colors
+                                                                .tealAccent,
+                                                            size: 18,
+                                                          ),
+                                                        ),
+                                                ),
+                                            ],
+                                          );
+                                        },
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
                       ),
                     ],
                   ),
-                IconButton(
-                  tooltip: _t('تحديث', 'Refresh'),
-                  onPressed: _canView ? _initAndRun : null,
-                  icon: const Icon(Icons.refresh, color: Colors.cyanAccent),
-                ),
-              ],
-            ),
-            body: Column(
-              children: [
-                if (_canView) _buildModeSelector(),
-                if (_canView) _buildFiltersBar(),
-                Expanded(child: _buildBody()),
-              ],
-            ),
           ),
         );
       },
