@@ -1,45 +1,120 @@
-name: Build Onyx Nebras ERP (Android + Windows)
+name: Build Onyx Nebras ERP (Android & Windows)
 
 on:
-  push:
-    branches: [ "main" ]
-    paths:
-      - 'apps/1_onyx_nebras_erp/**'
-      - 'packages/onyx_core/**'
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'المنصة المستهدفة للبناء'
+        required: true
+        default: 'both'
+        type: choice
+        options:
+          - windows
+          - android
+          - both
+
+concurrency:
+  group: onyx-erp-multi-build-${{ github.event.inputs.target || 'both' }}
+  cancel-in-progress: true
 
 jobs:
-  build_android:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/1_onyx_nebras_erp
-    steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
-        with:
-          channel: 'stable'
-      - run: flutter pub get
-      - run: flutter build apk --release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Onyx-Nebras-ERP-Android
-          path: apps/1_onyx_nebras_erp/build/app/outputs/flutter-apk/app-release.apk
-
-  build_windows:
+  build-windows:
+    if: github.event.inputs.target == 'windows' || github.event.inputs.target == 'both'
     runs-on: windows-latest
-    defaults:
-      run:
-        working-directory: apps/1_onyx_nebras_erp
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
-      - run: flutter config --enable-windows-desktop
-      - run: flutter pub get
-      - run: flutter build windows --release
-      - uses: actions/upload-artifact@v4
+          channel: stable
+          cache: true
+          cache-key: 'flutter-erp-win-onyx-nebras'
+
+      - name: Detect project directory & ensure Windows platform
+        id: proj
+        shell: pwsh
+        run: |
+          $dir = if (Test-Path "apps\1_onyx_nebras_erp\pubspec.yaml") {
+            "apps\1_onyx_nebras_erp"
+          } elseif (Test-Path "pubspec.yaml") {
+            "."
+          } else {
+            throw "pubspec.yaml not found"
+          }
+          "dir=$dir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+          Push-Location $dir
+          flutter config --enable-windows-desktop
+          if (-not (Test-Path "windows")) {
+            flutter create --platforms=windows .
+          }
+          Pop-Location
+
+      - name: Install dependencies
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build Windows release
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build windows --release
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: Onyx-Nebras-ERP-Windows
-          path: apps/1_onyx_nebras_erp/build/windows/x64/runner/Release/
+          name: onyx-nebras-erp-windows-release
+          path: ${{ steps.proj.outputs.dir }}/build/windows/x64/runner/Release/**
+          if-no-files-found: error
+          retention-days: 14
+
+  build-android:
+    if: github.event.inputs.target == 'android' || github.event.inputs.target == 'both'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+          cache-key: 'flutter-erp-android-onyx-nebras'
+
+      - name: Detect project directory
+        id: proj
+        shell: bash
+        run: |
+          if [ -f "apps/1_onyx_nebras_erp/pubspec.yaml" ]; then
+            echo "dir=apps/1_onyx_nebras_erp" >> "$GITHUB_OUTPUT"
+          elif [ -f "pubspec.yaml" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "pubspec.yaml not found" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build Android APK
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-erp-android-apk
+          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
