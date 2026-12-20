@@ -1,0 +1,453 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math';
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+import '../settings/printer_config_service.dart';
+
+class ParsedImportItem {
+  final int rowNumber;
+  final String barcode;
+  final String nameAr;
+  final String nameEn;
+  final String groupName;
+  final String subDepartment;
+  final double costPrice;
+  final double salePrice;
+  final double currentQty;
+  final double reorderLevel;
+  final String expiryDate;
+
+  const ParsedImportItem({
+    required this.rowNumber,
+    required this.barcode,
+    required this.nameAr,
+    required this.nameEn,
+    required this.groupName,
+    required this.subDepartment,
+    required this.costPrice,
+    required this.salePrice,
+    required this.currentQty,
+    required this.reorderLevel,
+    required this.expiryDate,
+  });
+}
+
+class ItemsCsvImportBatch {
+  final List<ParsedImportItem> items;
+  final List<String> errors;
+  final String delimiter;
+
+  const ItemsCsvImportBatch({
+    required this.items,
+    required this.errors,
+    required this.delimiter,
+  });
+}
+
+class ItemsCsvBarcodeHelper {
+  ItemsCsvBarcodeHelper._();
+
+  static final Random _rng = Random();
+
+  /// حساب رقم التحقق القياسي (Check Digit) لباركود EAN-13
+  static int computeEan13CheckDigit(String first12) {
+    var sum = 0;
+    for (var i = 0; i < 12; i++) {
+      final d = int.parse(first12[i]);
+      sum += (i % 2 == 0) ? d : d * 3;
+    }
+    return (10 - (sum % 10)) % 10;
+  }
+
+  static bool isValidEan13(String code) {
+    final clean = code.trim();
+    if (!RegExp(r'^\d{13}$').hasMatch(clean)) return false;
+    final expected = computeEan13CheckDigit(clean.substring(0, 12));
+    return int.parse(clean[12]) == expected;
+  }
+
+  /// توليد باركود EAN-13 داخلي غير مكرر ضمن نطاق 200-299
+  static String generateEan13(Set<String> existingBarcodes) {
+    for (var attempt = 0; attempt < 200; attempt++) {
+      final tsTail =
+          (DateTime.now().millisecondsSinceEpoch % 1000000).toString().padLeft(6, '0');
+      final rndTail = _rng.nextInt(1000).toString().padLeft(3, '0');
+      final first12 = '200$tsTail$rndTail';
+      final candidate = '$first12${computeEan13CheckDigit(first12)}';
+      if (!existingBarcodes.contains(candidate)) {
+        return candidate;
+      }
+    }
+    final fallback =
+        '200${_rng.nextInt(999999999).toString().padLeft(9, '0')}';
+    return '$fallback${computeEan13CheckDigit(fallback)}';
+  }
+
+  /// توليد باركود نصي داخلي مناسب لـ Code128
+  static String generateCode128(
+    Set<String> existingBarcodes, {
+    String prefix = 'ONX',
+  }) {
+    for (var attempt = 0; attempt < 200; attempt++) {
+      final numPart = (DateTime.now().microsecondsSinceEpoch % 100000000)
+          .toString()
+          .padLeft(8, '0');
+      final candidate = '$prefix$numPart';
+      if (!existingBarcodes.contains(candidate)) {
+        return candidate;
+      }
+    }
+    return '$prefix${_rng.nextInt(99999999).toString().padLeft(8, '0')}';
+  }
+
+  /// استخراج الأقسام الفرعية ديناميكياً من سجل التفعيل
+  static List<String> extractSubDepartments(Map<String, dynamic> activation) {
+    final result = <String>{};
+
+    void addRaw(Object? raw) {
+      if (raw == null) return;
+      if (raw is List) {
+        for (final item in raw) {
+          addRaw(item);
+        }
+      } else if (raw is String) {
+        final trimmed = raw.trim();
+        if (trimmed.isEmpty) return;
+        if (trimmed.startsWith('[')) {
+          try {
+            addRaw(jsonDecode(trimmed));
+            return;
+          } catch (_) {}
+        }
+        for (final part in trimmed.split(RegExp(r'[,،;\n]+'))) {
+          final s = part.trim();
+          if (s.isNotEmpty) result.add(s);
+        }
+      } else if (raw is Map) {
+        addRaw(raw['name_ar'] ?? raw['name'] ?? raw['label'] ?? raw['title']);
+      }
+    }
+
+    for (final key in const [
+      'sub_departments',
+      'departments',
+      'sector_departments',
+      'allowed_departments',
+      'subDepartments',
+    ]) {
+      addRaw(activation[key]);
+    }
+
+    final cfg = activation['sector_config'] ?? activation['config'];
+    if (cfg is Map) {
+      addRaw(cfg['sub_departments'] ?? cfg['departments']);
+    } else if (cfg is String && cfg.trim().startsWith('{')) {
+      try {
+        final decoded = jsonDecode(cfg);
+        if (decoded is Map) {
+          addRaw(decoded['sub_departments'] ?? decoded['departments']);
+        }
+      } catch (_) {}
+    }
+
+    return result.toList();
+  }
+
+  static String _normalizeHeader(String raw) {
+    return raw
+        .replaceAll('\uFEFF', '')
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'[\u064B-\u0652]'), '') // إزالة التشكيل
+        .replaceAll(RegExp(r'[\s_\-]+'), '');
+  }
+
+  static String _detectDelimiter(String firstLine) {
+    var commas = 0;
+    var semis = 0;
+    var inQuotes = false;
+    for (var i = 0; i < firstLine.length; i++) {
+      final ch = firstLine[i];
+      if (ch == '"') {
+        inQuotes = !inQuotes;
+      } else if (!inQuotes) {
+        if (ch == ',') commas++;
+        if (ch == ';') semis++;
+      }
+    }
+    return semis > commas ? ';' : ',';
+  }
+
+  static List<List<String>> _parseCsvRows(String text, String delimiter) {
+    final cleaned = text.replaceAll('\uFEFF', '');
+    final rows = <List<String>>[];
+    var row = <String>[];
+    final cell = StringBuffer();
+    var inQuotes = false;
+
+    for (var i = 0; i < cleaned.length; i++) {
+      final ch = cleaned[i];
+      if (ch == '"') {
+        if (inQuotes && i + 1 < cleaned.length && cleaned[i + 1] == '"') {
+          cell.write('"');
+          i++;
+        } else {
+          inQuotes = !inQuotes;
+        }
+      } else if (ch == delimiter && !inQuotes) {
+        row.add(cell.toString().trim());
+        cell.clear();
+      } else if ((ch == '\n' || ch == '\r') && !inQuotes) {
+        if (ch == '\r' && i + 1 < cleaned.length && cleaned[i + 1] == '\n') {
+          i++;
+        }
+        row.add(cell.toString().trim());
+        cell.clear();
+        if (row.any((v) => v.isNotEmpty)) {
+          rows.add(row);
+        }
+        row = <String>[];
+      } else {
+        cell.write(ch);
+      }
+    }
+
+    row.add(cell.toString().trim());
+    if (row.any((v) => v.isNotEmpty)) {
+      rows.add(row);
+    }
+    return rows;
+  }
+
+  static String _cellAt(List<String> row, int? idx) {
+    if (idx == null || idx < 0 || idx >= row.length) return '';
+    return row[idx].trim();
+  }
+
+  static double _parseNum(String raw) {
+    if (raw.isEmpty) return 0;
+    // تحويل الأرقام الهندية-العربية إلى لاتينية إن وُجدت
+    const arDigits = '٠١٢٣٤٥٦٧٨٩';
+    final buf = StringBuffer();
+    for (var i = 0; i < raw.length; i++) {
+      final idx = arDigits.indexOf(raw[i]);
+      if (idx >= 0) {
+        buf.write(idx);
+      } else if (raw[i] == '٫') {
+        buf.write('.');
+      } else if (raw[i] == '،' || raw[i] == ',') {
+        continue;
+      } else {
+        buf.write(raw[i]);
+      }
+    }
+    return double.tryParse(buf.toString().trim()) ?? 0;
+  }
+
+  static int? _findCol(List<String> headers, List<String> aliases) {
+    final normalizedAliases = aliases.map(_normalizeHeader).toSet();
+    for (var i = 0; i < headers.length; i++) {
+      if (normalizedAliases.contains(headers[i])) return i;
+    }
+    return null;
+  }
+
+  /// تحويل نص CSV إلى قائمة أصناف مع تقرير أخطاء تفصيلي حسب رقم السطر
+  static ItemsCsvImportBatch parseItemsCsv(String rawText) {
+    final normalized = rawText.replaceAll('\uFEFF', '').trim();
+    if (normalized.isEmpty) {
+      return const ItemsCsvImportBatch(
+        items: [],
+        errors: ['الملف فارغ / File is empty'],
+        delimiter: ',',
+      );
+    }
+
+    final firstLineEnd = normalized.indexOf(RegExp(r'[\r\n]'));
+    final firstLine =
+        firstLineEnd >= 0 ? normalized.substring(0, firstLineEnd) : normalized;
+    final delimiter = _detectDelimiter(firstLine);
+    final rows = _parseCsvRows(normalized, delimiter);
+    if (rows.isEmpty) {
+      return ItemsCsvImportBatch(
+        items: const [],
+        errors: const ['لا توجد أسطر صالحة / No valid rows'],
+        delimiter: delimiter,
+      );
+    }
+
+    final headers = rows.first.map(_normalizeHeader).toList();
+    final idxBarcode = _findCol(
+      headers,
+      ['barcode', 'code', 'sku', 'الباركود', 'باركود', 'رقمالصنف', 'رمزالصنف'],
+    );
+    final idxNameAr = _findCol(
+      headers,
+      ['namear', 'name', 'itemname', 'product', 'اسمالصنف', 'الاسم', 'الاسمبالعربي', 'الاسمعربي', 'الصنف'],
+    );
+    final idxNameEn = _findCol(
+      headers,
+      ['nameen', 'englishname', 'الاسمبالإنجليزية', 'الاسمانجليزي', 'الاسمالانجليزي'],
+    );
+    final idxGroup = _findCol(
+      headers,
+      ['group', 'groupname', 'category', 'المجموعة', 'مجموعة', 'التصنيف', 'الفئة'],
+    );
+    final idxSubDept = _findCol(
+      headers,
+      ['subdepartment', 'department', 'section', 'القسمالفرعي', 'القسم'],
+    );
+    final idxCost = _findCol(
+      headers,
+      ['costprice', 'cost', 'purchaseprice', 'سعرالتكلفة', 'التكلفة', 'سعرالشراء', 'الشراء'],
+    );
+    final idxSale = _findCol(
+      headers,
+      ['saleprice', 'price', 'sellingprice', 'سعرالبيع', 'السعر', 'البيع'],
+    );
+    final idxQty = _findCol(
+      headers,
+      ['currentqty', 'qty', 'quantity', 'stock', 'الكمية', 'الكميةالحالية', 'الرصيد', 'المخزون'],
+    );
+    final idxReorder = _findCol(
+      headers,
+      ['reorderlevel', 'reorder', 'minqty', 'حدالطلب', 'الحدالادنى', 'الحدالأدنى'],
+    );
+    final idxExpiry = _findCol(
+      headers,
+      ['expirydate', 'expiry', 'exp', 'تاريخالانتهاء', 'الانتهاء', 'الصلاحية'],
+    );
+
+    if (idxNameAr == null && idxNameEn == null) {
+      return ItemsCsvImportBatch(
+        items: const [],
+        errors: const [
+          'لم يُعثر على عمود اسم الصنف (name_ar أو اسم الصنف) في السطر الأول.',
+        ],
+        delimiter: delimiter,
+      );
+    }
+
+    final parsed = <ParsedImportItem>[];
+    final errors = <String>[];
+
+    for (var i = 1; i < rows.length; i++) {
+      final row = rows[i];
+      final rowNo = i + 1;
+      final nameAr = _cellAt(row, idxNameAr);
+      final nameEn = _cellAt(row, idxNameEn);
+      if (nameAr.isEmpty && nameEn.isEmpty) {
+        errors.add('سطر $rowNo: اسم الصنف فارغ، تم التخطي.');
+        continue;
+      }
+
+      parsed.add(
+        ParsedImportItem(
+          rowNumber: rowNo,
+          barcode: _cellAt(row, idxBarcode),
+          nameAr: nameAr.isNotEmpty ? nameAr : nameEn,
+          nameEn: nameEn.isNotEmpty ? nameEn : nameAr,
+          groupName: _cellAt(row, idxGroup),
+          subDepartment: _cellAt(row, idxSubDept),
+          costPrice: _parseNum(_cellAt(row, idxCost)),
+          salePrice: _parseNum(_cellAt(row, idxSale)),
+          currentQty: _parseNum(_cellAt(row, idxQty)),
+          reorderLevel: _parseNum(_cellAt(row, idxReorder)),
+          expiryDate: _cellAt(row, idxExpiry),
+        ),
+      );
+    }
+
+    return ItemsCsvImportBatch(
+      items: parsed,
+      errors: errors,
+      delimiter: delimiter,
+    );
+  }
+
+  static String _escapeCsv(String value) {
+    final needsQuote =
+        value.contains(',') || value.contains('"') || value.contains('\n');
+    if (!needsQuote) return value;
+    return '"${value.replaceAll('"', '""')}"';
+  }
+
+  /// بناء قالب CSV قياسي جاهز للفتح في Excel مع أمثلة عربية وإنجليزية
+  static String buildItemsCsvTemplate({bool isArabic = true}) {
+    const header =
+        'barcode,name_ar,name_en,group_name,sub_department,cost_price,sale_price,current_qty,reorder_level,expiry_date';
+    final sample1 = isArabic
+        ? '2001234567891,شاحن سريع 65 واط,Fast Charger 65W,إكسسوارات,مبيعات,2500,3500,15,5,'
+        : '2001234567891,شاحن سريع 65 واط,Fast Charger 65W,Accessories,Sales,2500,3500,15,5,';
+    final sample2 = isArabic
+        ? '2009876543215,عطر فاخر 100مل,Luxury Perfume 100ml,عطور,,4000,6500,8,3,2027-12-31'
+        : '2009876543215,Luxury Perfume 100ml,Luxury Perfume 100ml,Perfumes,,4000,6500,8,3,2027-12-31';
+    return '\uFEFF$header\r\n$sample1\r\n$sample2\r\n';
+  }
+
+  static String buildItemsExportCsv(List> items,
+      Map<String, String> groupNamesById) {
+    final buf = StringBuffer('\uFEFF');
+    buf.writeln(
+      'barcode,name_ar,name_en,group_name,sub_department,cost_price,sale_price,current_qty,reorder_level,expiry_date',
+    );
+    for (final it in items) {
+      final gid = it['group_id']?.toString() ?? '';
+      final fields = <String>[
+        it['barcode']?.toString() ?? '',
+        it['name_ar']?.toString() ?? '',
+        it['name_en']?.toString() ?? '',
+        groupNamesById[gid] ?? '',
+        it['sub_department']?.toString() ?? '',
+        ((it['cost_price'] as num?)?.toDouble() ?? 0).toStringAsFixed(2),
+        ((it['sale_price'] as num?)?.toDouble() ?? 0).toStringAsFixed(2),
+        ((it['current_qty'] as num?)?.toDouble() ?? 0).toString(),
+        ((it['reorder_level'] as num?)?.toDouble() ?? 0).toString(),
+        it['expiry_date']?.toString() ?? '',
+      ];
+      buf.writeln(fields.map(_escapeCsv).join(','));
+    }
+    return buf.toString();
+  }
+
+  static Future<String> saveCsvToFolder(
+    String filePrefix,
+    String content,
+  ) async {
+    final dir = await PrinterConfigService.resolveExportFolder(
+      'OnyxNebrasItems',
+    );
+    final n = DateTime.now();
+    final stamp =
+        '${n.year}${n.month.toString().padLeft(2, '0')}${n.day.toString().padLeft(2, '0')}_'
+        '${n.hour.toString().padLeft(2, '0')}${n.minute.toString().padLeft(2, '0')}${n.second.toString().padLeft(2, '0')}';
+    final file = File(p.join(dir.path, '${filePrefix}_$stamp.csv'));
+    await file.writeAsBytes(utf8.encode(content), flush: true);
+    if (!kIsWeb && Platform.isWindows) {
+      await PrinterConfigService.revealOnWindows(file.path);
+    }
+    return file.path;
+  }
+
+  /// استعراض ملفات CSV المتوفرة داخل مجلد التصدير المحلي لتسهيل الاستيراد
+  static Future<List<File>> listLocalCsvFiles() async {
+    try {
+      final dir = await PrinterConfigService.resolveExportFolder(
+        'OnyxNebrasItems',
+      );
+      final files = <File>[];
+      await for (final entity in dir.list(followLinks: false)) {
+        if (entity is File && entity.path.toLowerCase().endsWith('.csv')) {
+          files.add(entity);
+        }
+      }
+      files.sort(
+        (a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()),
+      );
+      return files;
+    } catch (_) {
+      return [];
+    }
+  }
+}
