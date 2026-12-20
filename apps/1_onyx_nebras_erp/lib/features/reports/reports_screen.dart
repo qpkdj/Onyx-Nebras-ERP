@@ -4,6 +4,7 @@ import '../../core/i18n/app_localizations.dart';
 import '../../core/local_db/local_database.dart';
 import '../../core/sync_engine/sync_engine.dart';
 import '../permissions/staff_permissions_screen.dart';
+import 'report_exporter.dart';
 
 class ReportsScreen extends StatefulWidget {
   final Map<String, dynamic> activationRecord;
@@ -35,6 +36,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   late String _mode;
   bool _isLoading = true;
+  bool _isExporting = false;
   bool _showFilters = true;
   String? _loadError;
 
@@ -70,6 +72,20 @@ class _ReportsScreenState extends State<ReportsScreen> {
   bool get _canView =>
       widget.staffSession.isManager || widget.staffSession.canViewReports;
 
+  String get _companyName {
+    final candidates = [
+      widget.activationRecord['shop_name'],
+      widget.activationRecord['business_name'],
+      widget.activationRecord['company_name'],
+      widget.activationRecord['customer_name'],
+    ];
+    for (final c in candidates) {
+      final s = c?.toString().trim() ?? '';
+      if (s.isNotEmpty) return s;
+    }
+    return _t('أونكس نبراس ERP', 'Onyx Nebras ERP');
+  }
+
   String _t(String ar, String en) => _lc.isArabic ? ar : en;
 
   @override
@@ -77,7 +93,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
     super.initState();
     _mode = widget.initialMode;
     final now = DateTime.now();
-    // الافتراضي: آخر 30 يوماً للتقارير الزمنية
     _dateFrom = DateTime(now.year, now.month, now.day).subtract(
       const Duration(days: 30),
     );
@@ -147,7 +162,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   String _fmtNum(num? v, {int decimals = 2}) {
     final val = (v ?? 0).toDouble();
-    return val.toStringAsFixed(val % 1 == 0 && decimals == 2 ? 2 : decimals);
+    return val.toStringAsFixed(decimals);
   }
 
   String _fmtQty(num? v) {
@@ -162,7 +177,26 @@ class _ReportsScreenState extends State<ReportsScreen> {
     return DateTime.tryParse(datePart);
   }
 
-  /// شروط SQL المشتركة على جدول الفواتير `inv`
+  String get _currentBranchLabel {
+    if (_branchId == _all) return _t('كل الفروع', 'All Branches');
+    for (final b in _branches) {
+      if (b['id'] == _branchId) {
+        return _lc.pick(b['name_ar'] as String?, b['name_en'] as String?);
+      }
+    }
+    return _t('كل الفروع', 'All Branches');
+  }
+
+  String get _currentDateRangeLabel {
+    if (!_usesDates) return _t('الوضع الحالي', 'Current Snapshot');
+    if (_dateFrom == null && _dateTo == null) {
+      return _t('كل التواريخ', 'All Dates');
+    }
+    final fromStr = _dateFrom != null ? _fmtDate(_dateFrom!) : '...';
+    final toStr = _dateTo != null ? _fmtDate(_dateTo!) : '...';
+    return '$fromStr - $toStr';
+  }
+
   (List<String>, List<Object?>) _invoiceConditions({
     bool includeType = true,
     bool includePayment = true,
@@ -381,7 +415,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
             clauses.add(
               '(LOWER(i.name_ar) LIKE ? OR LOWER(COALESCE(i.name_en, \'\')) LIKE ? OR LOWER(COALESCE(i.barcode, \'\')) LIKE ? OR LOWER(COALESCE(p.name_ar, \'\')) LIKE ? OR LOWER(COALESCE(p.name_en, \'\')) LIKE ?)',
             );
-            invOrLineSearchPush(args, q);
+            final pat = '%$q%';
+            args.addAll([pat, pat, pat, pat, pat]);
           }
 
           final whereSql = clauses.join(' AND ');
@@ -480,10 +515,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
             final daysLeft = expDate.difference(today).inDays;
             if (_expiryDaysWindow == 0 && daysLeft > 0) continue;
             if (_expiryDaysWindow > 0 && daysLeft > _expiryDaysWindow) continue;
-            filtered.add({
-              ...raw,
-              'days_left': daysLeft,
-            });
+            filtered.add({...raw, 'days_left': daysLeft});
           }
           _rows = filtered;
           break;
@@ -669,9 +701,463 @@ class _ReportsScreenState extends State<ReportsScreen> {
     }
   }
 
-  void invOrLineSearchPush(List<Object?> args, String q) {
-    final pat = '%$q%';
-    args.addAll([pat, pat, pat, pat, pat]);
+  /// تجهيز أعمدة وصفوف التقرير الحالي بصيغة عربية/إنجليزية مرتبة لكل من CSV وPDF
+  ReportExportPayload _buildExportPayload() {
+    List<String> headers = [];
+    List<List<String>> dataRows = [];
+    List<double>? flex;
+    List<MapEntry<String, String>> summary = [];
+    bool landscape = true;
+
+    switch (_mode) {
+      case 'by_item':
+        headers = [
+          _t('الصنف', 'Item'),
+          _t('المجموعة', 'Group'),
+          _t('كمية البيع', 'Sale Qty'),
+          _t('قيمة البيع', 'Sale Total'),
+          _t('كمية الشراء', 'Purch Qty'),
+          _t('قيمة الشراء', 'Purch Total'),
+          _t('توريد', 'In'),
+          _t('صرف', 'Out'),
+          _t('الفواتير', 'Inv'),
+        ];
+        flex = [2.4, 1.5, 0.9, 1.2, 0.9, 1.2, 0.7, 0.7, 0.7];
+        dataRows = _rows
+            .map(
+              (r) => [
+                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
+                _lc.pick(
+                  r['group_name_ar'] as String?,
+                  r['group_name_en'] as String?,
+                ),
+                _fmtQty(r['sale_qty'] as num?),
+                _fmtNum(r['sale_total'] as num?),
+                _fmtQty(r['purchase_qty'] as num?),
+                _fmtNum(r['purchase_total'] as num?),
+                _fmtQty(r['in_qty'] as num?),
+                _fmtQty(r['out_qty'] as num?),
+                '${r['inv_count'] ?? 0}',
+              ],
+            )
+            .toList();
+        break;
+
+      case 'by_group':
+        headers = [
+          _t('المجموعة', 'Group'),
+          _t('الأصناف', 'Items'),
+          _t('كمية البيع', 'Sale Qty'),
+          _t('قيمة البيع', 'Sale Total'),
+          _t('قيمة الشراء', 'Purch Total'),
+          _t('الربح التقديري', 'Est. Profit'),
+        ];
+        flex = [2.3, 0.8, 1.0, 1.3, 1.3, 1.3];
+        dataRows = _rows.map((r) {
+          final gName = _lc.pick(
+            r['group_name_ar'] as String?,
+            r['group_name_en'] as String?,
+          );
+          final saleTot = (r['sale_total'] as num?)?.toDouble() ?? 0;
+          final cogs = (r['est_cogs'] as num?)?.toDouble() ?? 0;
+          return [
+            gName.isNotEmpty ? gName : _t('بدون مجموعة', 'Ungrouped'),
+            '${r['items_count'] ?? 0}',
+            _fmtQty(r['sale_qty'] as num?),
+            _fmtNum(saleTot),
+            _fmtNum(r['purchase_total'] as num?),
+            _fmtNum(saleTot - cogs),
+          ];
+        }).toList();
+        break;
+
+      case 'by_supplier':
+      case 'by_customer':
+        final isSup = _mode == 'by_supplier';
+        headers = [
+          isSup ? _t('المورد', 'Supplier') : _t('العميل', 'Customer'),
+          _t('الهاتف', 'Phone'),
+          _t('الفواتير', 'Invoices'),
+          _t('إجمالي الفترة', 'Period Total'),
+          _t('الرصيد الحالي', 'Balance'),
+          _t('آخر حركة', 'Last Date'),
+        ];
+        flex = [2.2, 1.2, 0.8, 1.3, 1.3, 1.4];
+        dataRows = _rows
+            .map(
+              (r) => [
+                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
+                (r['phone'] as String?) ?? '',
+                '${r['inv_count'] ?? 0}',
+                _fmtNum(r['period_total'] as num?),
+                _fmtNum(r['current_balance'] as num?),
+                _fmtDateTime(r['last_date'] as String?),
+              ],
+            )
+            .toList();
+        break;
+
+      case 'by_invoices':
+        headers = [
+          _t('التاريخ', 'Date'),
+          _t('النوع', 'Type'),
+          _t('الدفع', 'Payment'),
+          _t('الطرف', 'Partner'),
+          _t('الفرع', 'Branch'),
+          _t('الإجمالي', 'Total'),
+        ];
+        flex = [1.5, 1.0, 0.9, 2.0, 1.4, 1.1];
+        dataRows = _rows
+            .map(
+              (r) => [
+                _fmtDateTime(r['invoice_date'] as String?),
+                _typeLabel(r['invoice_type'] as String? ?? ''),
+                _payLabel(r['payment_method'] as String? ?? 'cash'),
+                _lc.pick(
+                  r['partner_name_ar'] as String?,
+                  r['partner_name_en'] as String?,
+                ),
+                _lc.pick(
+                  r['branch_name_ar'] as String?,
+                  r['branch_name_en'] as String?,
+                ),
+                _fmtNum(r['total_amount'] as num?),
+              ],
+            )
+            .toList();
+        break;
+
+      case 'by_stock_move':
+      case 'cross_filter':
+        final invCount = (_crossSummary['inv_count'] as num?)?.toInt() ?? 0;
+        final totalQty =
+            (_crossSummary['total_qty'] as num?)?.toDouble() ?? 0.0;
+        final totalAmt =
+            (_crossSummary['total_amount'] as num?)?.toDouble() ?? 0.0;
+        final avgPrice = totalQty > 0 ? totalAmt / totalQty : 0.0;
+
+        summary = [
+          MapEntry(_t('عدد الفواتير', 'Invoices'), '$invCount'),
+          MapEntry(_t('إجمالي الكميات', 'Total Qty'), _fmtQty(totalQty)),
+          MapEntry(_t('إجمالي القيمة', 'Total Amount'), _fmtNum(totalAmt)),
+          MapEntry(_t('متوسط السعر', 'Avg Price'), _fmtNum(avgPrice)),
+        ];
+
+        headers = [
+          _t('التاريخ', 'Date'),
+          _t('النوع', 'Type'),
+          _t('الدفع', 'Payment'),
+          _t('الصنف', 'Item'),
+          _t('المورد / العميل', 'Partner'),
+          _t('الفرع', 'Branch'),
+          _t('الكمية', 'Qty'),
+          _t('السعر', 'Unit'),
+          _t('الإجمالي', 'Total'),
+        ];
+        flex = [1.35, 0.85, 0.8, 1.9, 1.5, 1.15, 0.7, 0.85, 1.0];
+        dataRows = _rows
+            .map(
+              (r) => [
+                _fmtDateTime(r['invoice_date'] as String?),
+                _typeLabel(r['invoice_type'] as String? ?? ''),
+                _payLabel(r['payment_method'] as String? ?? 'cash'),
+                _lc.pick(
+                  r['item_name_ar'] as String?,
+                  r['item_name_en'] as String?,
+                ),
+                _lc.pick(
+                  r['partner_name_ar'] as String?,
+                  r['partner_name_en'] as String?,
+                ),
+                _lc.pick(
+                  r['branch_name_ar'] as String?,
+                  r['branch_name_en'] as String?,
+                ),
+                _fmtQty(r['qty'] as num?),
+                _fmtNum(r['unit_price'] as num?),
+                _fmtNum(r['line_total'] as num?),
+              ],
+            )
+            .toList();
+        break;
+
+      case 'by_expiry':
+        landscape = false;
+        headers = [
+          _t('الصنف', 'Item'),
+          _t('الباركود', 'Barcode'),
+          _t('تاريخ الانتهاء', 'Expiry'),
+          _t('المتبقي (يوم)', 'Days Left'),
+          _t('الكمية', 'Stock'),
+        ];
+        flex = [2.4, 1.2, 1.2, 1.0, 0.9];
+        dataRows = _rows
+            .map(
+              (r) => [
+                _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
+                (r['barcode'] as String?) ?? '',
+                (r['expiry_date'] as String?) ?? '',
+                '${r['days_left'] ?? 0}',
+                _fmtQty(r['stock_qty'] as num?),
+              ],
+            )
+            .toList();
+        break;
+
+      case 'by_reorder':
+        landscape = false;
+        headers = [
+          _t('الصنف', 'Item'),
+          _t('الباركود', 'Barcode'),
+          _t('المتاح', 'Stock'),
+          _t('حد الطلب', 'Reorder'),
+          _t('النقص', 'Shortage'),
+        ];
+        flex = [2.5, 1.3, 0.9, 0.9, 0.9];
+        dataRows = _rows.map((r) {
+          final deficit = (r['deficit_qty'] as num?)?.toDouble() ?? 0;
+          return [
+            _lc.pick(r['name_ar'] as String?, r['name_en'] as String?),
+            (r['barcode'] as String?) ?? '',
+            _fmtQty(r['stock_qty'] as num?),
+            _fmtQty(r['reorder_level'] as num?),
+            _fmtQty(deficit > 0 ? deficit : 0),
+          ];
+        }).toList();
+        break;
+
+      case 'financial':
+        landscape = false;
+        final saleByPay =
+            (_financial['sale_by_pay'] as Map<String, double>?) ?? const {};
+        final purchaseByPay =
+            (_financial['purchase_by_pay'] as Map<String, double>?) ?? const {};
+
+        summary = [
+          MapEntry(
+            _t('إجمالي المبيعات', 'Total Sales'),
+            _fmtNum(_financial['sales_total'] as num?),
+          ),
+          MapEntry(
+            _t('إجمالي المشتريات', 'Total Purchases'),
+            _fmtNum(_financial['purchases_total'] as num?),
+          ),
+          MapEntry(
+            _t('مجمل الربح التقديري', 'Est. Gross Profit'),
+            _fmtNum(_financial['est_gross_profit'] as num?),
+          ),
+        ];
+
+        headers = [
+          _t('البند المالي', 'Metric'),
+          _t('القيمة', 'Value'),
+        ];
+        flex = [2.8, 1.4];
+        dataRows = [
+          [
+            '${_t("إجمالي المبيعات", "Total Sales")} (${_financial['sales_count'] ?? 0})',
+            _fmtNum(_financial['sales_total'] as num?),
+          ],
+          [
+            _t('  - مبيعات كاش', '  - Sales Cash'),
+            _fmtNum(saleByPay['cash'] ?? 0),
+          ],
+          [
+            _t('  - مبيعات آجل', '  - Sales Credit'),
+            _fmtNum(saleByPay['credit'] ?? 0),
+          ],
+          [
+            _t('  - مبيعات فيزا', '  - Sales Visa'),
+            _fmtNum(saleByPay['visa'] ?? 0),
+          ],
+          [
+            _t('  - مبيعات ماستركارد', '  - Sales Mastercard'),
+            _fmtNum(saleByPay['mastercard'] ?? 0),
+          ],
+          [
+            '${_t("إجمالي المشتريات", "Total Purchases")} (${_financial['purchases_count'] ?? 0})',
+            _fmtNum(_financial['purchases_total'] as num?),
+          ],
+          [
+            _t('  - مشتريات كاش', '  - Purchases Cash'),
+            _fmtNum(purchaseByPay['cash'] ?? 0),
+          ],
+          [
+            _t('  - مشتريات آجل', '  - Purchases Credit'),
+            _fmtNum(purchaseByPay['credit'] ?? 0),
+          ],
+          [
+            _t('  - مشتريات فيزا', '  - Purchases Visa'),
+            _fmtNum(purchaseByPay['visa'] ?? 0),
+          ],
+          [
+            _t('  - مشتريات ماستركارد', '  - Purchases Mastercard'),
+            _fmtNum(purchaseByPay['mastercard'] ?? 0),
+          ],
+          [
+            _t('تكلفة المبيعات (تقديري)', 'Est. COGS'),
+            _fmtNum(_financial['est_cogs'] as num?),
+          ],
+          [
+            _t('مجمل الربح (تقديري)', 'Est. Gross Profit'),
+            _fmtNum(_financial['est_gross_profit'] as num?),
+          ],
+          [
+            _t('مديونية العملاء (لنا)', 'Receivables'),
+            _fmtNum(_financial['receivables'] as num?),
+          ],
+          [
+            _t('مستحقات الموردين (علينا)', 'Payables'),
+            _fmtNum(_financial['payables'] as num?),
+          ],
+          [
+            _t('قيمة المخزون بالتكلفة', 'Inventory Value (Cost)'),
+            _fmtNum(_financial['inv_cost_val'] as num?),
+          ],
+          [
+            _t('قيمة المخزون بالبيع', 'Inventory Value (Sale)'),
+            _fmtNum(_financial['inv_sale_val'] as num?),
+          ],
+        ];
+        break;
+    }
+
+    return ReportExportPayload(
+      modeKey: _mode,
+      reportTitle: '${_t("تقرير", "Report")}: ${_modeTitle(_mode)}',
+      companyName: _companyName,
+      dateRangeLabel: _currentDateRangeLabel,
+      branchLabel: _currentBranchLabel,
+      isArabic: _lc.isArabic,
+      landscape: landscape,
+      summaryItems: summary,
+      headers: headers,
+      rows: dataRows,
+      columnFlex: flex,
+    );
+  }
+
+  Future<void> _handleExportAction(String action) async {
+    if (!_canView || _isExporting) return;
+    if (_mode != 'financial' && _rows.isEmpty) {
+      _showMsg(_t('لا توجد بيانات للتصدير', 'No rows to export'), isError: true);
+      return;
+    }
+
+    setState(() => _isExporting = true);
+    try {
+      final payload = _buildExportPayload();
+
+      if (action == 'csv_copy') {
+        final csvText = '\uFEFF${ReportExporter.buildCsvString(payload)}';
+        await Clipboard.setData(ClipboardData(text: csvText));
+        _showMsg(_t(
+          'تم نسخ التقرير بصيغة CSV للحافظة',
+          'Report CSV copied to clipboard',
+        ));
+      } else if (action == 'csv_save') {
+        final res = await ReportExporter.saveCsvFile(payload);
+        final path = res.filePath ?? '';
+        _showSavedDialog(
+          title: _t('تم حفظ ملف CSV بنجاح', 'CSV File Saved'),
+          path: path,
+          copyCsvText: '\uFEFF${ReportExporter.buildCsvString(payload)}',
+        );
+      } else if (action == 'pdf_preview') {
+        final res = await ReportExporter.previewAndPrintPdf(payload);
+        if (!res.usedArabicFont && _lc.isArabic) {
+          _showMsg(
+            _t(
+              'لم يُعثر على خط عربي في الجهاز — أضف Cairo-Regular.ttf في assets/fonts لضمان ظهور الحروف العربية داخل PDF',
+              'No Arabic system font found; add Cairo-Regular.ttf to assets/fonts for Arabic PDF rendering',
+            ),
+            isError: true,
+          );
+        }
+      } else if (action == 'pdf_save') {
+        final res = await ReportExporter.saveAndSharePdf(payload);
+        if (!res.usedArabicFont && _lc.isArabic) {
+          _showMsg(
+            _t(
+              'تم حفظ PDF لكن لم يُعثر على خط عربي — أضف Cairo-Regular.ttf في assets/fonts',
+              'PDF saved without Arabic font; add Cairo-Regular.ttf to assets/fonts',
+            ),
+            isError: true,
+          );
+        } else if (res.filePath != null) {
+          _showSavedDialog(
+            title: _t('تم حفظ ملف PDF بنجاح', 'PDF File Saved'),
+            path: res.filePath!,
+          );
+        }
+      }
+    } catch (e) {
+      _showMsg(
+        _t('تعذر التصدير: $e', 'Export failed: $e'),
+        isError: true,
+      );
+    } finally {
+      if (mounted) setState(() => _isExporting = false);
+    }
+  }
+
+  Future<void> _showSavedDialog({
+    required String title,
+    required String path,
+    String? copyCsvText,
+  }) async {
+    if (!mounted) return;
+    await showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: _lc.direction,
+        child: AlertDialog(
+          backgroundColor: const Color(0xFF18222C),
+          title: Text(
+            title,
+            style: const TextStyle(color: Colors.tealAccent, fontSize: 16),
+          ),
+          content: SelectableText(
+            path,
+            textDirection: TextDirection.ltr,
+            style: const TextStyle(color: Colors.white70, fontSize: 12.5),
+          ),
+          actions: [
+            if (copyCsvText != null)
+              TextButton(
+                onPressed: () async {
+                  await Clipboard.setData(ClipboardData(text: copyCsvText));
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  _showMsg(_t('تم نسخ المحتوى', 'Content copied'));
+                },
+                child: Text(
+                  _t('نسخ المحتوى', 'Copy CSV'),
+                  style: const TextStyle(color: Colors.amberAccent),
+                ),
+              ),
+            TextButton(
+              onPressed: () async {
+                await Clipboard.setData(ClipboardData(text: path));
+                if (ctx.mounted) Navigator.pop(ctx);
+                _showMsg(_t('تم نسخ مسار الملف', 'Path copied'));
+              },
+              child: Text(
+                _t('نسخ المسار', 'Copy Path'),
+                style: const TextStyle(color: Colors.cyanAccent),
+              ),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.amber.shade700,
+                foregroundColor: Colors.black,
+              ),
+              onPressed: () => Navigator.pop(ctx),
+              child: Text(_t('حسناً', 'OK')),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Future<void> _pickDateRange() async {
@@ -724,57 +1210,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
       _expiryDaysWindow = 60;
     });
     _runReport();
-  }
-
-  String _csvCell(Object? value) {
-    final text = (value ?? '').toString().replaceAll('"', '""');
-    return '"$text"';
-  }
-
-  Future<void> _exportCsvToClipboard() async {
-    final buf = StringBuffer('\uFEFF');
-
-    if (_mode == 'financial') {
-      buf.writeln([
-        _csvCell(_t('البند', 'Metric')),
-        _csvCell(_t('القيمة', 'Value')),
-      ].join(','));
-      void addLine(String label, Object val) {
-        buf.writeln([_csvCell(label), _csvCell(val)].join(','));
-      }
-
-      addLine(_t('إجمالي المبيعات', 'Total Sales'),
-          _fmtNum(_financial['sales_total'] as num?));
-      addLine(_t('إجمالي المشتريات', 'Total Purchases'),
-          _fmtNum(_financial['purchases_total'] as num?));
-      addLine(_t('تكلفة المبيعات التقديرية', 'Estimated COGS'),
-          _fmtNum(_financial['est_cogs'] as num?));
-      addLine(_t('مجمل الربح التقديري', 'Estimated Gross Profit'),
-          _fmtNum(_financial['est_gross_profit'] as num?));
-      addLine(_t('مديونية العملاء (لنا)', 'Receivables'),
-          _fmtNum(_financial['receivables'] as num?));
-      addLine(_t('مستحقات الموردين (علينا)', 'Payables'),
-          _fmtNum(_financial['payables'] as num?));
-      addLine(_t('قيمة المخزون بالتكلفة', 'Inventory Value (Cost)'),
-          _fmtNum(_financial['inv_cost_val'] as num?));
-      addLine(_t('قيمة المخزون بسعر البيع', 'Inventory Value (Sale)'),
-          _fmtNum(_financial['inv_sale_val'] as num?));
-    } else if (_rows.isEmpty) {
-      _showMsg(_t('لا توجد بيانات لنسخها', 'No rows to copy'), isError: true);
-      return;
-    } else {
-      final headers = _rows.first.keys.toList();
-      buf.writeln(headers.map(_csvCell).join(','));
-      for (final r in _rows) {
-        buf.writeln(headers.map((h) => _csvCell(r[h])).join(','));
-      }
-    }
-
-    await Clipboard.setData(ClipboardData(text: buf.toString()));
-    _showMsg(_t(
-      'تم نسخ التقرير بصيغة CSV — يمكنك لصقه في Excel أو ملف نصي',
-      'Report copied as CSV — ready to paste into Excel',
-    ));
   }
 
   Future<void> _showInvoiceDetailsDialog(String invoiceId) async {
@@ -1348,8 +1783,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       return _buildFinancialView();
     }
 
-    final showCrossKpi =
-        _mode == 'cross_filter' || _mode == 'by_stock_move';
+    final showCrossKpi = _mode == 'cross_filter' || _mode == 'by_stock_move';
     final invCount = (_crossSummary['inv_count'] as num?)?.toInt() ?? 0;
     final totalQty = (_crossSummary['total_qty'] as num?)?.toDouble() ?? 0.0;
     final totalAmt =
@@ -1874,12 +2308,86 @@ class _ReportsScreenState extends State<ReportsScreen> {
                     color: Colors.white70,
                   ),
                 ),
-                IconButton(
-                  tooltip: _t('نسخ CSV للحافظة', 'Copy CSV'),
-                  onPressed: _canView ? _exportCsvToClipboard : null,
-                  icon: const Icon(Icons.copy_all_rounded,
-                      color: Colors.amberAccent),
-                ),
+                if (_canView)
+                  PopupMenuButton<String>(
+                    enabled: !_isExporting && !_isLoading,
+                    tooltip: _t('تصدير CSV / PDF', 'Export CSV / PDF'),
+                    color: const Color(0xFF1E2B37),
+                    icon: _isExporting
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.amberAccent,
+                            ),
+                          )
+                        : const Icon(
+                            Icons.download_rounded,
+                            color: Colors.amberAccent,
+                          ),
+                    onSelected: _handleExportAction,
+                    itemBuilder: (_) => [
+                      PopupMenuItem(
+                        value: 'pdf_preview',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.picture_as_pdf_rounded,
+                                color: Colors.redAccent, size: 18),
+                            const SizedBox(width: 8),
+                            Text(
+                              _t('معاينة وطباعة / حفظ PDF',
+                                  'Preview / Print PDF'),
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'pdf_save',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.ios_share_rounded,
+                                color: Colors.orangeAccent, size: 18),
+                            const SizedBox(width: 8),
+                            Text(
+                              _t('حفظ ومشاركة ملف PDF', 'Save & Share PDF'),
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const PopupMenuDivider(),
+                      PopupMenuItem(
+                        value: 'csv_save',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.table_chart_rounded,
+                                color: Colors.tealAccent, size: 18),
+                            const SizedBox(width: 8),
+                            Text(
+                              _t('تصدير ملف CSV (Excel)', 'Export CSV File'),
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                      PopupMenuItem(
+                        value: 'csv_copy',
+                        child: Row(
+                          children: [
+                            const Icon(Icons.copy_all_rounded,
+                                color: Colors.cyanAccent, size: 18),
+                            const SizedBox(width: 8),
+                            Text(
+                              _t('نسخ CSV للحافظة', 'Copy CSV to Clipboard'),
+                              style: const TextStyle(color: Colors.white),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ),
                 IconButton(
                   tooltip: _t('تحديث', 'Refresh'),
                   onPressed: _canView ? _initAndRun : null,
