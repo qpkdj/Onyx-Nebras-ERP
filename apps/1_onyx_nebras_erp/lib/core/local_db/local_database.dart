@@ -12,7 +12,7 @@ class LocalDatabase {
   static final LocalDatabase instance = LocalDatabase._();
 
   static const String _dbFileName = 'onyx_nebras_erp.db';
-  static const int _dbVersion = 1;
+  static const int _dbVersion = 2;
 
   Database? _db;
   String? _dbPath;
@@ -24,7 +24,7 @@ class LocalDatabase {
     return _db!;
   }
 
-  /// تهيئة SQLite للويندوز والأندرويد وإنشاء الجداول
+  /// تهيئة SQLite للويندوز والأندرويد وإنشاء/ترقية الجداول
   Future<void> init() async {
     if (_db != null && _db!.isOpen) return;
 
@@ -49,6 +49,12 @@ class LocalDatabase {
       },
       onCreate: (db, version) async {
         await _createSchema(db);
+        await _upgradeToV2(db);
+      },
+      onUpgrade: (db, oldVersion, newVersion) async {
+        if (oldVersion < 2) {
+          await _upgradeToV2(db);
+        }
       },
     );
   }
@@ -63,7 +69,7 @@ class LocalDatabase {
       );
     ''');
 
-    // 2. بيانات عامة (مثل وقت آخر مزامنة وإعدادات الوضع الداكن)
+    // 2. بيانات عامة (مثل وقت آخر مزامنة، الوضع الداكن، اللغة، والفرع النشط)
     await db.execute('''
       CREATE TABLE IF NOT EXISTS local_meta (
         meta_key TEXT PRIMARY KEY,
@@ -188,13 +194,82 @@ class LocalDatabase {
     );
   }
 
+  Future<void> _addColumnIfMissing(
+    Database db,
+    String tableName,
+    String columnName,
+    String columnDefinition,
+  ) async {
+    final info = await db.rawQuery('PRAGMA table_info($tableName);');
+    final exists = info.any((col) => col['name'] == columnName);
+    if (!exists) {
+      await db.execute(
+        'ALTER TABLE $tableName ADD COLUMN $columnName $columnDefinition;',
+      );
+    }
+  }
+
+  /// ترقية الإصدار 2: تعدد الفروع + مخزون لكل فرع + حقول الاسم الإنجليزي
+  Future<void> _upgradeToV2(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS branches (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        name_ar TEXT NOT NULL,
+        name_en TEXT,
+        code TEXT,
+        phone TEXT,
+        address TEXT,
+        is_main INTEGER NOT NULL DEFAULT 0,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS branch_stock (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        branch_id TEXT NOT NULL,
+        item_id TEXT NOT NULL,
+        qty REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL,
+        UNIQUE(branch_id, item_id),
+        FOREIGN KEY (branch_id) REFERENCES branches(id) ON DELETE CASCADE,
+        FOREIGN KEY (item_id) REFERENCES items(id) ON DELETE CASCADE
+      );
+    ''');
+
+    await _addColumnIfMissing(db, 'tenant_staff', 'branch_id', 'TEXT');
+    await _addColumnIfMissing(db, 'invoices', 'branch_id', 'TEXT');
+    await _addColumnIfMissing(db, 'item_groups', 'name_en', 'TEXT');
+    await _addColumnIfMissing(db, 'items', 'name_en', 'TEXT');
+    await _addColumnIfMissing(db, 'partners', 'name_en', 'TEXT');
+
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_branches_tenant ON branches(tenant_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_branch_stock_tenant ON branch_stock(tenant_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_branch_stock_branch ON branch_stock(branch_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_invoices_branch ON invoices(branch_id);',
+    );
+    await db.execute(
+      'CREATE INDEX IF NOT EXISTS idx_staff_branch ON tenant_staff(branch_id);',
+    );
+  }
+
   /// توليد معرّف UUID v4 متوافق مع أعمدة UUID في PostgreSQL/Supabase
   String generateUuidV4() {
     final bytes = List<int>.generate(16, (_) => _secureRandom.nextInt(256));
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex =
-        bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
     return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-'
         '${hex.substring(12, 16)}-${hex.substring(16, 20)}-'
         '${hex.substring(20, 32)}';
@@ -252,7 +327,8 @@ class LocalDatabase {
   // ==========================================================
   // تحويل السجلات المنطقية (bool <-> int 0/1)
   // ==========================================================
-  static bool toBool(dynamic value) => value == true || value == 1 || value == '1';
+  static bool toBool(dynamic value) =>
+      value == true || value == 1 || value == '1';
 
   static Map<String, dynamic> staffRowToDartMap(Map<String, dynamic> row) {
     return {
@@ -273,8 +349,34 @@ class LocalDatabase {
       'can_delete_invoice': toBool(row['can_delete_invoice']) ? 1 : 0,
       'can_edit_price': toBool(row['can_edit_price']) ? 1 : 0,
       'can_view_reports': toBool(row['can_view_reports']) ? 1 : 0,
-      'created_at':
-          row['created_at']?.toString() ?? DateTime.now().toUtc().toIso8601String(),
+      'branch_id': row['branch_id'] as String?,
+      'created_at': row['created_at']?.toString() ??
+          DateTime.now().toUtc().toIso8601String(),
+    };
+  }
+
+  static Map<String, dynamic> branchRowToDartMap(Map<String, dynamic> row) {
+    return {
+      ...row,
+      'is_main': toBool(row['is_main']),
+      'is_active': toBool(row['is_active']),
+    };
+  }
+
+  static Map<String, dynamic> branchRemoteToSqlite(Map<String, dynamic> row) {
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    return {
+      'id': row['id'] as String,
+      'tenant_id': row['tenant_id'] as String,
+      'name_ar': row['name_ar'] as String,
+      'name_en': row['name_en'] as String?,
+      'code': row['code'] as String?,
+      'phone': row['phone'] as String?,
+      'address': row['address'] as String?,
+      'is_main': toBool(row['is_main']) ? 1 : 0,
+      'is_active': toBool(row['is_active']) ? 1 : 0,
+      'created_at': row['created_at']?.toString() ?? nowIso,
+      'updated_at': row['updated_at']?.toString() ?? nowIso,
     };
   }
 
@@ -380,6 +482,7 @@ class LocalDatabase {
     required bool canDeleteInvoice,
     required bool canEditPrice,
     required bool canViewReports,
+    String? branchId,
   }) async {
     final db = await database;
     final recordId = id ?? generateUuidV4();
@@ -395,6 +498,7 @@ class LocalDatabase {
       'can_delete_invoice': (isManager || canDeleteInvoice) ? 1 : 0,
       'can_edit_price': (isManager || canEditPrice) ? 1 : 0,
       'can_view_reports': (isManager || canViewReports) ? 1 : 0,
+      'branch_id': branchId,
       'created_at': createdAt,
     };
 
@@ -432,6 +536,189 @@ class LocalDatabase {
   }
 
   // ==========================================================
+  // عمليات إدارة الفروع ومخزون كل فرع
+  // ==========================================================
+  Future<List>> getBranches(
+    String tenantId, {
+    bool onlyActive = false,
+  }) async {
+    final db = await database;
+    final rows = await db.query(
+      'branches',
+      where: onlyActive ? 'tenant_id = ? AND is_active = 1' : 'tenant_id = ?',
+      whereArgs: [tenantId],
+      orderBy: 'is_main DESC, created_at ASC',
+    );
+    return rows.map(branchRowToDartMap).toList();
+  }
+
+  Future> upsertBranchOffline({
+    String? id,
+    required String tenantId,
+    required String nameAr,
+    String? nameEn,
+    String? code,
+    String? phone,
+    String? address,
+    required bool isMain,
+    bool isActive = true,
+  }) async {
+    final db = await database;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final recordId = id ?? generateUuidV4();
+
+    String createdAt = nowIso;
+    if (id != null) {
+      final existing = await db.query(
+        'branches',
+        columns: ['created_at'],
+        where: 'id = ?',
+        whereArgs: [recordId],
+        limit: 1,
+      );
+      if (existing.isNotEmpty) {
+        createdAt = existing.first['created_at'] as String? ?? nowIso;
+      }
+    }
+
+    final sqliteRow = {
+      'id': recordId,
+      'tenant_id': tenantId,
+      'name_ar': nameAr.trim(),
+      'name_en': (nameEn?.trim().isEmpty ?? true) ? null : nameEn!.trim(),
+      'code': (code?.trim().isEmpty ?? true) ? null : code!.trim(),
+      'phone': (phone?.trim().isEmpty ?? true) ? null : phone!.trim(),
+      'address': (address?.trim().isEmpty ?? true) ? null : address!.trim(),
+      'is_main': isMain ? 1 : 0,
+      'is_active': isActive ? 1 : 0,
+      'created_at': createdAt,
+      'updated_at': nowIso,
+    };
+
+    await db.transaction((txn) async {
+      // عند تعيين فرع رئيسي، نلغي العلامة عن بقية الفروع الرئيسية ونضيفها لطابور المزامنة
+      if (isMain) {
+        final others = await txn.query(
+          'branches',
+          where: 'tenant_id = ? AND is_main = 1 AND id != ?',
+          whereArgs: [tenantId, recordId],
+        );
+        if (others.isNotEmpty) {
+          await txn.rawUpdate(
+            '''
+            UPDATE branches
+            SET is_main = 0, updated_at = ?
+            WHERE tenant_id = ? AND is_main = 1 AND id != ?
+            ''',
+            [nowIso, tenantId, recordId],
+          );
+          for (final other in others) {
+            final updatedOther = branchRowToDartMap({
+              ...other,
+              'is_main': 0,
+              'updated_at': nowIso,
+            });
+            await enqueueSync(
+              executor: txn,
+              tableName: 'branches',
+              recordId: other['id'] as String,
+              operation: 'upsert',
+              payload: updatedOther,
+            );
+          }
+        }
+      }
+
+      await txn.insert(
+        'branches',
+        sqliteRow,
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+      await enqueueSync(
+        executor: txn,
+        tableName: 'branches',
+        recordId: recordId,
+        operation: 'upsert',
+        payload: branchRowToDartMap(sqliteRow),
+      );
+    });
+
+    return branchRowToDartMap(sqliteRow);
+  }
+
+  Future<double> getItemQtyInBranch({
+    required String branchId,
+    required String itemId,
+  }) async {
+    final db = await database;
+    final rows = await db.query(
+      'branch_stock',
+      columns: ['qty'],
+      where: 'branch_id = ? AND item_id = ?',
+      whereArgs: [branchId, itemId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return 0.0;
+    return (rows.first['qty'] as num?)?.toDouble() ?? 0.0;
+  }
+
+  /// تحديث رصيد الصنف داخل فرع محدد (تُستخدم داخل معاملات الفواتير أو التحويلات)
+  Future<void> adjustBranchStockInTxn({
+    required DatabaseExecutor txn,
+    required String tenantId,
+    required String branchId,
+    required String itemId,
+    required double delta,
+    required String nowIso,
+  }) async {
+    final existing = await txn.query(
+      'branch_stock',
+      where: 'branch_id = ? AND item_id = ?',
+      whereArgs: [branchId, itemId],
+      limit: 1,
+    );
+
+    Map<String, dynamic> stockRow;
+    if (existing.isEmpty) {
+      stockRow = {
+        'id': generateUuidV4(),
+        'tenant_id': tenantId,
+        'branch_id': branchId,
+        'item_id': itemId,
+        'qty': delta,
+        'updated_at': nowIso,
+      };
+      await txn.insert('branch_stock', stockRow);
+    } else {
+      final currentQty = (existing.first['qty'] as num?)?.toDouble() ?? 0.0;
+      final newQty = currentQty + delta;
+      final stockId = existing.first['id'] as String;
+      stockRow = {
+        'id': stockId,
+        'tenant_id': tenantId,
+        'branch_id': branchId,
+        'item_id': itemId,
+        'qty': newQty,
+        'updated_at': nowIso,
+      };
+      await txn.update(
+        'branch_stock',
+        {'qty': newQty, 'updated_at': nowIso},
+        where: 'id = ?',
+        whereArgs: [stockId],
+      );
+    }
+
+    await enqueueSync(
+      executor: txn,
+      tableName: 'branch_stock',
+      recordId: stockRow['id'] as String,
+      operation: 'upsert',
+      payload: stockRow,
+    );
+  }
+
+  // ==========================================================
   // عمليات جاهزة للأصناف والمجموعات والشركاء والفواتير
   // ==========================================================
   Future<void> upsertLocalAndQueue({
@@ -456,10 +743,11 @@ class LocalDatabase {
     });
   }
 
-  /// حفظ فاتورة (بيع/شراء/توريد/صرف) مع تحديث المخزون ورصيد العميل/المورد داخل Transaction
+  /// حفظ فاتورة (بيع/شراء/توريد/صرف) مع تحديث المخزون العام ومخزون الفرع ورصيد العميل/المورد داخل Transaction
   Future<String> saveInvoiceTransaction({
     required String tenantId,
     String? partnerId,
+    String? branchId,
     required String invoiceType, // 'sale' | 'purchase' | 'stock_in' | 'stock_out'
     required String paymentMethod, // 'cash' | 'credit' | 'visa' | 'mastercard'
     required List> lines, // [{item_id, qty, unit_price}]
@@ -479,6 +767,7 @@ class LocalDatabase {
       'id': invoiceId,
       'tenant_id': tenantId,
       'partner_id': partnerId,
+      'branch_id': branchId,
       'invoice_type': invoiceType,
       'payment_method': paymentMethod,
       'total_amount': double.parse(totalAmount.toStringAsFixed(2)),
@@ -523,7 +812,7 @@ class LocalDatabase {
           payload: lineRow,
         );
 
-        // تحديث كمية الصنف وإضافته لطابور المزامنة
+        // تحديث كمية الصنف الإجمالية وإضافته لطابور المزامنة
         final delta = isIncreaseStock ? qty : -qty;
         await txn.rawUpdate(
           '''
@@ -547,6 +836,18 @@ class LocalDatabase {
             recordId: itemId,
             operation: 'upsert',
             payload: updatedItems.first,
+          );
+        }
+
+        // تحديث مخزون الفرع إن كان الفرع محدداً
+        if (branchId != null && branchId.isNotEmpty) {
+          await adjustBranchStockInTxn(
+            txn: txn,
+            tenantId: tenantId,
+            branchId: branchId,
+            itemId: itemId,
+            delta: delta,
+            nowIso: nowIso,
           );
         }
       }
@@ -604,8 +905,7 @@ class LocalDatabase {
         '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_'
         '${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
 
-    final backupFile =
-        File(p.join(backupDir.path, 'onyx_backup_$stamp.db'));
+    final backupFile = File(p.join(backupDir.path, 'onyx_backup_$stamp.db'));
     await dbFile.copy(backupFile.path);
 
     // تنظيف النسخ القديمة
