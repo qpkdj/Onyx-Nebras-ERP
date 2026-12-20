@@ -6,7 +6,10 @@ import '../permissions/staff_permissions_screen.dart';
 import '../pos_sales/pos_screen.dart';
 import '../purchases/purchases_stock_screen.dart';
 import '../reports/reports_screen.dart';
+import '../settings/backup_sync_screen.dart';
+import '../settings/barcode_print_screen.dart';
 import '../settings/branches_screen.dart';
+import '../settings/printer_settings_screen.dart';
 import 'shell_models.dart';
 
 typedef PrintReceiptCallback = Future<void> Function(
@@ -23,6 +26,7 @@ Widget? buildOnyxScreen({
   required SyncEngine syncEngine,
   required void Function(String routeId) openRouteById,
   PrintReceiptCallback? onPrintReceipt,
+  Future<void> Function()? onRunSync,
 }) {
   Widget? reportRoute(String mode) {
     if (!session.isManager && !session.canViewReports) return null;
@@ -116,6 +120,14 @@ Widget? buildOnyxScreen({
         inquiryOnly: true,
       );
 
+    case 'barcode_print':
+      return BarcodePrintScreen(
+        key: const ValueKey('barcode_print'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+      );
+
     // --- مركز التقارير ---
     case 'report_by_item':
       return reportRoute('by_item');
@@ -152,6 +164,24 @@ Widget? buildOnyxScreen({
       return StaffPermissionsScreen(
         key: const ValueKey('settings_permissions'),
         tenantActivationId: activation['id']?.toString() ?? '',
+      );
+
+    case 'settings_printers':
+      return PrinterSettingsScreen(
+        key: const ValueKey('settings_printers'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+      );
+
+    case 'settings_backup_sync':
+      if (!session.isManager) return null;
+      return BackupSyncScreen(
+        key: const ValueKey('settings_backup_sync'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
+        onRunSync: onRunSync,
       );
 
     default:
