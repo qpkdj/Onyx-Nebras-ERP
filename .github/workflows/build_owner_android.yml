@@ -1,27 +1,92 @@
-name: Build Owner Dashboard (Android)
+name: Build Owner Android (APK / AAB Release)
 
 on:
-  push:
-    branches: [ "main" ]
-    paths:
-      - 'apps/3_onyx_owner_dashboard/**'
-      - 'packages/onyx_core/**'
   workflow_dispatch:
+    inputs:
+      artifact_format:
+        description: 'صيغة حزمة الأندرويد المطلوبة'
+        required: true
+        default: 'apk'
+        type: choice
+        options:
+          - apk
+          - appbundle
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build_owner_android.yml'
+      - 'apps/owner_android/**'
+
+concurrency:
+  group: onyx-owner-android-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  build_owner_apk:
+  build-owner-android:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: apps/3_onyx_owner_dashboard
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java (JDK 17)
+        uses: actions/setup-java@v4
         with:
-          channel: 'stable'
-      - run: flutter pub get
-      - run: flutter build apk --release --obfuscate --split-debug-info=./debug_info
-      - uses: actions/upload-artifact@v4
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter SDK
+        uses: subosito/flutter-action@v2
         with:
-          name: Onyx-Owner-Dashboard-Android
-          path: apps/3_onyx_owner_dashboard/build/app/outputs/flutter-apk/app-release.apk
+          channel: stable
+          cache: true
+          cache-key: 'flutter-owner-android-onyx-nebras'
+
+      - name: Detect owner project directory
+        id: proj
+        shell: bash
+        run: |
+          if [ -f "apps/owner_android/pubspec.yaml" ]; then
+            echo "dir=apps/owner_android" >> "$GITHUB_OUTPUT"
+          elif [ -f "apps/2_owner_android/pubspec.yaml" ]; then
+            echo "dir=apps/2_owner_android" >> "$GITHUB_OUTPUT"
+          elif [ -f "apps/1_onyx_nebras_erp/pubspec.yaml" ]; then
+            echo "dir=apps/1_onyx_nebras_erp" >> "$GITHUB_OUTPUT"
+          elif [ -f "pubspec.yaml" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "pubspec.yaml not found for Owner Android" >&2
+            exit 1
+          fi
+
+      - name: Install dependencies
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build Android APK
+        if: github.event.inputs.artifact_format != 'appbundle'
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build apk --release
+
+      - name: Build Android AppBundle
+        if: github.event.inputs.artifact_format == 'appbundle'
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build appbundle --release
+
+      - name: Upload APK artifact
+        if: github.event.inputs.artifact_format != 'appbundle'
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-owner-android-apk
+          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload AAB artifact
+        if: github.event.inputs.artifact_format == 'appbundle'
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-owner-android-aab
+          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+          retention-days: 14
