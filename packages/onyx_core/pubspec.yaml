@@ -1,17 +1,17 @@
 name: onyx_core
-description: المكتبة المشتركة لنظام Onyx Nebras ERP
-version: 1.0.0
-publish_to: none
+description: Shared utilities, HWID helpers, sectors config, phone parser, and logos for Onyx Nebras ERP.
+version: 1.0.0+1
+publish_to: 'none'
 
 environment:
-  sdk: '>=3.3.0 <4.0.0'
-  flutter: '>=3.19.0'
+  sdk: '>=3.4.0 <4.0.0'
+  flutter: '>=3.24.0'
 
 dependencies:
   flutter:
     sdk: flutter
-  crypto: any
-  device_info_plus: any
+  path_provider: ^2.1.4
+  device_info_plus: ^11.1.0
 
 flutter:
   assets:
