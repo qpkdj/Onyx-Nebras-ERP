@@ -1,42 +1,49 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
+import '../../core/i18n/app_localizations.dart';
+import '../../core/sync_engine/sync_engine.dart';
+import '../dashboard/dashboard_home_screen.dart';
 import '../permissions/staff_permissions_screen.dart';
+import '../pos_sales/pos_print_bridge.dart';
+import '../settings/printer_config_service.dart';
+import 'onyx_screen_router.dart';
 import 'shell_models.dart';
 
-typedef ShellScreenBuilder = Widget? Function(
-  BuildContext context,
-  ShellMenuItem item,
-  StaffSession session,
-  Map<String, dynamic> activationRecord,
-  void Function(String routeId) openRouteById,
-);
+class _ShellNavEntry {
+  final String routeId;
+  final String titleAr;
+  final String titleEn;
+  final IconData icon;
+  final String groupAr;
+  final String groupEn;
+  final bool managerOnly;
+  final bool reportsOnly;
+
+  const _ShellNavEntry({
+    required this.routeId,
+    required this.titleAr,
+    required this.titleEn,
+    required this.icon,
+    required this.groupAr,
+    required this.groupEn,
+    this.managerOnly = false,
+    this.reportsOnly = false,
+  });
+}
 
 class AppShell extends StatefulWidget {
   final Map<String, dynamic> activationRecord;
   final StaffSession staffSession;
-  final VoidCallback onSwitchUser;
-  final bool isOnline;
-  final int pendingSyncCount;
-  final VoidCallback? onSyncNow;
-  final bool initialDarkMode;
-  final ValueChanged<bool>? onToggleTheme;
-  final void Function(String action)? onShortcutAction;
-
-  /// لربط شاشات المبيعات والمخزون والتقارير الفعلية لاحقاً دون تعديل هذا الملف
-  final ShellScreenBuilder? screenBuilder;
+  final SyncEngine syncEngine;
+  final Future<void> Function()? onRunSync;
+  final VoidCallback? onLogout;
 
   const AppShell({
     super.key,
     required this.activationRecord,
     required this.staffSession,
-    required this.onSwitchUser,
-    this.isOnline = true,
-    this.pendingSyncCount = 0,
-    this.onSyncNow,
-    this.initialDarkMode = true,
-    this.onToggleTheme,
-    this.onShortcutAction,
-    this.screenBuilder,
+    required this.syncEngine,
+    this.onRunSync,
+    this.onLogout,
   });
 
   @override
@@ -44,1182 +51,848 @@ class AppShell extends StatefulWidget {
 }
 
 class _AppShellState extends State<AppShell> {
-  static const double _wideBreakpoint = 900;
+  static const String _dashboardId = 'dashboard';
+  static const double _desktopBreakpoint = 960;
 
-  late bool _isDark;
-  late List<ShellModuleGroup> _groups;
-  late Map<String, ShellMenuItem> _itemsById;
+  final _lc = LocaleController.instance;
+  final _searchCtrl = TextEditingController();
+  final _dashboardRefresh = ValueNotifier<int>(0);
 
-  final List<ShellMenuItem> _openTabs = [];
-  int _activeTabIndex = 0;
+  String _menuSearch = '';
+  bool _sidebarCollapsed = false;
+  bool _syncing = false;
+  PrinterSettings _printerBadge = const PrinterSettings();
 
-  bool _isSidebarCollapsed = false;
-  bool _isBotOpen = false;
-  final Set<String> _expandedGroupIds = {'pos_sales', 'inventory'};
+  late final List<_ShellNavEntry> _allEntries = const [
+    _ShellNavEntry(
+      routeId: 'dashboard',
+      titleAr: 'لوحة المؤشرات',
+      titleEn: 'Dashboard',
+      icon: Icons.dashboard_rounded,
+      groupAr: 'الرئيسية',
+      groupEn: 'Home',
+    ),
+    // --- المبيعات والمشتريات والمخزن ---
+    _ShellNavEntry(
+      routeId: 'pos_fast',
+      titleAr: 'نقطة البيع (POS)',
+      titleEn: 'Fast POS',
+      icon: Icons.point_of_sale_rounded,
+      groupAr: 'العمليات',
+      groupEn: 'Operations',
+    ),
+    _ShellNavEntry(
+      routeId: 'purchase_invoices',
+      titleAr: 'فواتير المشتريات',
+      titleEn: 'Purchase Invoices',
+      icon: Icons.shopping_cart_checkout_rounded,
+      groupAr: 'العمليات',
+      groupEn: 'Operations',
+    ),
+    _ShellNavEntry(
+      routeId: 'stock_in',
+      titleAr: 'أمر توريد مخزني',
+      titleEn: 'Stock In',
+      icon: Icons.move_to_inbox_rounded,
+      groupAr: 'العمليات',
+      groupEn: 'Operations',
+    ),
+    _ShellNavEntry(
+      routeId: 'stock_out',
+      titleAr: 'أمر صرف مخزني',
+      titleEn: 'Stock Out',
+      icon: Icons.outbox_rounded,
+      groupAr: 'العمليات',
+      groupEn: 'Operations',
+    ),
+    // --- العملاء والموردون ---
+    _ShellNavEntry(
+      routeId: 'customers',
+      titleAr: 'العملاء',
+      titleEn: 'Customers',
+      icon: Icons.people_alt_rounded,
+      groupAr: 'الحسابات',
+      groupEn: 'Partners',
+    ),
+    _ShellNavEntry(
+      routeId: 'suppliers',
+      titleAr: 'الموردون',
+      titleEn: 'Suppliers',
+      icon: Icons.local_shipping_rounded,
+      groupAr: 'الحسابات',
+      groupEn: 'Partners',
+    ),
+    // --- الأصناف والباركود ---
+    _ShellNavEntry(
+      routeId: 'items_card',
+      titleAr: 'بطاقة الأصناف',
+      titleEn: 'Items Card',
+      icon: Icons.inventory_2_rounded,
+      groupAr: 'المخزون والباركود',
+      groupEn: 'Inventory',
+    ),
+    _ShellNavEntry(
+      routeId: 'item_groups',
+      titleAr: 'مجموعات الأصناف',
+      titleEn: 'Item Groups',
+      icon: Icons.workspaces_rounded,
+      groupAr: 'المخزون والباركود',
+      groupEn: 'Inventory',
+    ),
+    _ShellNavEntry(
+      routeId: 'items_inquiry',
+      titleAr: 'استعلام الأصناف',
+      titleEn: 'Items Inquiry',
+      icon: Icons.manage_search_rounded,
+      groupAr: 'المخزون والباركود',
+      groupEn: 'Inventory',
+    ),
+    _ShellNavEntry(
+      routeId: 'barcode_print',
+      titleAr: 'طباعة ملصقات الباركود',
+      titleEn: 'Barcode Labels',
+      icon: Icons.qr_code_2_rounded,
+      groupAr: 'المخزون والباركود',
+      groupEn: 'Inventory',
+    ),
+    // --- مركز التقارير ---
+    _ShellNavEntry(
+      routeId: 'report_by_item',
+      titleAr: 'تقرير حسب الصنف',
+      titleEn: 'Report by Item',
+      icon: Icons.analytics_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_group',
+      titleAr: 'تقرير حسب المجموعة',
+      titleEn: 'Report by Group',
+      icon: Icons.pie_chart_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_supplier',
+      titleAr: 'تقرير حسب المورد',
+      titleEn: 'Report by Supplier',
+      icon: Icons.storefront_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_customer',
+      titleAr: 'تقرير حسب العميل',
+      titleEn: 'Report by Customer',
+      icon: Icons.assignment_ind_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_invoices',
+      titleAr: 'تقرير الفواتير',
+      titleEn: 'Invoices Report',
+      icon: Icons.receipt_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_stock_move',
+      titleAr: 'حركة المخزون',
+      titleEn: 'Stock Movement',
+      icon: Icons.swap_horiz_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_expiry',
+      titleAr: 'تقرير الصلاحيات',
+      titleEn: 'Expiry Report',
+      icon: Icons.event_busy_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_by_reorder',
+      titleAr: 'حد الطلب والنواقص',
+      titleEn: 'Reorder Alerts',
+      icon: Icons.warning_amber_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_cross_filter',
+      titleAr: 'التصفية المتقاطعة',
+      titleEn: 'Cross-Filter Report',
+      icon: Icons.filter_alt_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'report_financial',
+      titleAr: 'التقرير المالي',
+      titleEn: 'Financial Report',
+      icon: Icons.account_balance_wallet_rounded,
+      groupAr: 'مركز التقارير',
+      groupEn: 'Reports',
+      reportsOnly: true,
+    ),
+    // --- الإعدادات والنظام ---
+    _ShellNavEntry(
+      routeId: 'settings_branches',
+      titleAr: 'الفروع والمخازن',
+      titleEn: 'Branches',
+      icon: Icons.domain_rounded,
+      groupAr: 'الإعدادات',
+      groupEn: 'Settings',
+    ),
+    _ShellNavEntry(
+      routeId: 'settings_permissions',
+      titleAr: 'صلاحيات الموظفين',
+      titleEn: 'Staff Permissions',
+      icon: Icons.admin_panel_settings_rounded,
+      groupAr: 'الإعدادات',
+      groupEn: 'Settings',
+      managerOnly: true,
+    ),
+    _ShellNavEntry(
+      routeId: 'settings_printers',
+      titleAr: 'الطابعات والباركود',
+      titleEn: 'Printers & Labels',
+      icon: Icons.print_rounded,
+      groupAr: 'الإعدادات',
+      groupEn: 'Settings',
+    ),
+    _ShellNavEntry(
+      routeId: 'settings_backup_sync',
+      titleAr: 'النسخ الاحتياطي والمزامنة',
+      titleEn: 'Backup & Sync',
+      icon: Icons.backup_rounded,
+      groupAr: 'الإعدادات',
+      groupEn: 'Settings',
+      managerOnly: true,
+    ),
+  ];
 
-  final ScrollController _tabsScrollController = ScrollController();
-  final TextEditingController _botInputController = TextEditingController();
-  final List<_BotChatMessage> _botMessages = [];
+  final List<String> _openTabIds = [_dashboardId];
+  final Map<String, Widget> _cachedTabWidgets = {};
+  int _activeIndex = 0;
+
+  String _t(String ar, String en) => _lc.isArabic ? ar : en;
 
   @override
   void initState() {
     super.initState();
-    _isDark = widget.initialDarkMode;
-    _rebuildNavigationModel();
-
-    // تثبيت تبويب الرئيسية كبداية دائمة
-    final dashboard = _itemsById['dashboard'];
-    if (dashboard != null) {
-      _openTabs.add(dashboard);
-    } else if (_groups.isNotEmpty && _groups.first.items.isNotEmpty) {
-      _openTabs.add(_groups.first.items.first);
-    }
-
-    _botMessages.add(
-      _BotChatMessage(
-        fromBot: true,
-        text:
-            'مرحباً ${widget.staffSession.username}، أنا البوت المساعد لنظام Onyx Nebras ERP. '
-            'يمكنك سؤالي أو استخدام الأوامر السريعة بالأسفل.',
-      ),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant AppShell oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.staffSession.id != widget.staffSession.id ||
-        oldWidget.staffSession.role != widget.staffSession.role ||
-        oldWidget.staffSession.canViewReports !=
-            widget.staffSession.canViewReports ||
-        oldWidget.activationRecord != widget.activationRecord) {
-      _rebuildNavigationModel();
-      _openTabs.removeWhere((t) => !_itemsById.containsKey(t.routeId));
-      if (_openTabs.isEmpty && _groups.isNotEmpty) {
-        _openTabs.add(_groups.first.items.first);
-      }
-      _activeTabIndex = _activeTabIndex.clamp(0, _openTabs.length - 1);
-    }
+    _loadPrinterBadge();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _checkDailyBackupReminder();
+    });
   }
 
   @override
   void dispose() {
-    _tabsScrollController.dispose();
-    _botInputController.dispose();
+    _searchCtrl.dispose();
+    _dashboardRefresh.dispose();
     super.dispose();
   }
 
-  void _rebuildNavigationModel() {
-    _groups = buildShellModules(widget.activationRecord, widget.staffSession);
-    _itemsById = {
-      for (final group in _groups)
-        for (final item in group.items) item.routeId: item,
-    };
+  bool _canAccess(_ShellNavEntry e) {
+    if (e.managerOnly && !widget.staffSession.isManager) return false;
+    if (e.reportsOnly &&
+        !widget.staffSession.isManager &&
+        !widget.staffSession.canViewReports) {
+      return false;
+    }
+    return true;
   }
 
-  ShellMenuItem get _activeItem =>
-      _openTabs[_activeTabIndex.clamp(0, _openTabs.length - 1)];
+  List<_ShellNavEntry> get _visibleEntries {
+    final q = _menuSearch.trim().toLowerCase();
+    return _allEntries.where((e) {
+      if (!_canAccess(e)) return false;
+      if (q.isEmpty) return true;
+      return e.titleAr.toLowerCase().contains(q) ||
+          e.titleEn.toLowerCase().contains(q) ||
+          e.groupAr.toLowerCase().contains(q) ||
+          e.groupEn.toLowerCase().contains(q);
+    }).toList();
+  }
 
-  void _openItem(ShellMenuItem item) {
-    if (!canAccessShellItem(item, widget.staffSession)) {
-      _showToast('ليس لديك صلاحية للوصول إلى "${item.title}"', isError: true);
-      return;
+  _ShellNavEntry? _findEntry(String routeId) {
+    for (final e in _allEntries) {
+      if (e.routeId == routeId) return e;
     }
+    return null;
+  }
 
-    final existingIdx = _openTabs.indexWhere((t) => t.routeId == item.routeId);
-    setState(() {
-      if (existingIdx != -1) {
-        _activeTabIndex = existingIdx;
+  /// نقطة الربط الوحيدة مع نموذج `ShellMenuItem` في `shell_models.dart`
+  /// (إذا اختلفت أسماء المعاملات المطلوبة داخل `shell_models.dart` عدّل هذه الدالة فقط)
+  ShellMenuItem _toShellMenuItem(_ShellNavEntry e) {
+    return ShellMenuItem(
+      routeId: e.routeId,
+      titleAr: e.titleAr,
+      titleEn: e.titleEn,
+      icon: e.icon,
+    );
+  }
+
+  Future<void> _loadPrinterBadge() async {
+    final loaded = await PrinterConfigService.loadSettings();
+    if (!mounted) return;
+    setState(() => _printerBadge = loaded);
+  }
+
+  Future<void> _checkDailyBackupReminder() async {
+    if (!widget.staffSession.isManager) return;
+    final flag =
+        await PrinterConfigService.readLocalSetting('auto_backup_enabled');
+    if (flag != 'true') return;
+
+    final lastRaw =
+        await PrinterConfigService.readLocalSetting('last_backup_at');
+    final lastDate = lastRaw != null ? DateTime.tryParse(lastRaw) : null;
+    final overdue = lastDate == null ||
+        DateTime.now().difference(lastDate).inHours >= 24;
+
+    if (!overdue || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          _t(
+            'تذكير: مضى أكثر من 24 ساعة على آخر نسخة احتياطية.',
+            'Reminder: over 24 hours since your last local backup.',
+          ),
+          textDirection: _lc.direction,
+        ),
+        backgroundColor: Colors.orange.shade800,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 6),
+        action: SnackBarAction(
+          label: _t('نسخ الآن', 'Backup Now'),
+          textColor: Colors.white,
+          onPressed: () => _openRouteById('settings_backup_sync'),
+        ),
+      ),
+    );
+  }
+
+  /// نقطة ربط زر المزامنة اليدوية مع `SyncEngine`
+  Future<void> _runSync() async {
+    if (_syncing) return;
+    setState(() => _syncing = true);
+    try {
+      if (widget.onRunSync != null) {
+        await widget.onRunSync!();
+        _dashboardRefresh.value++;
+        _showToast(_t('اكتملت المزامنة السحابية', 'Cloud sync finished'));
       } else {
-        _openTabs.add(item);
-        _activeTabIndex = _openTabs.length - 1;
-      }
-      _expandedGroupIds.add(item.groupId);
-    });
-
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (_tabsScrollController.hasClients) {
-        _tabsScrollController.animateTo(
-          _tabsScrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 220),
-          curve: Curves.easeOut,
+        // ملاحظة: استبدل هذا السطر بدالة المزامنة الفعلية في SyncEngine
+        // مثال: await widget.syncEngine.syncNow();
+        _showToast(
+          _t(
+            'مرّر onRunSync عند استدعاء AppShell أو اربط دالة SyncEngine داخل _runSync().',
+            'Pass onRunSync to AppShell or call your SyncEngine method inside _runSync().',
+          ),
+          isError: true,
         );
       }
-    });
+    } catch (e) {
+      _showToast(_t('تعذرت المزامنة: $e', 'Sync failed: $e'), isError: true);
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
   }
 
-  void _openRouteById(String routeId) {
-    final item = _itemsById[routeId];
-    if (item != null) {
-      _openItem(item);
+  /// تبديل اللغة بين العربية والإنجليزية
+  void _toggleLanguage() {
+    // إذا كان LocaleController يوفر دالة مثل toggle() أو setLocale() استخدمها هنا
+    final next = _lc.isArabic ? const Locale('en') : const Locale('ar');
+    _lc.locale.value = next;
+  }
+
+  Widget _buildTabWidget(String routeId) {
+    final existing = _cachedTabWidgets[routeId];
+    if (existing != null) return existing;
+
+    Widget built;
+    if (routeId == _dashboardId) {
+      built = DashboardHomeScreen(
+        key: const ValueKey('tab_dashboard'),
+        activationRecord: widget.activationRecord,
+        staffSession: widget.staffSession,
+        syncEngine: widget.syncEngine,
+        openRouteById: _openRouteById,
+        refreshSignal: _dashboardRefresh,
+        onRunSync: _runSync,
+        onPrintReceipt: (invoiceId, summary) =>
+            PosPrintBridge.handleShellPrintCallback(
+          invoiceId: invoiceId,
+          summary: summary,
+          activationRecord: widget.activationRecord,
+          isArabicOverride: _lc.isArabic,
+        ),
+      );
     } else {
-      _showToast('هذه الشاشة غير متاحة ضمن صلاحياتك الحالية', isError: true);
+      final entry = _findEntry(routeId);
+      if (entry == null || !_canAccess(entry)) {
+        return Center(
+          child: Text(
+            _t('لا تملك صلاحية الوصول إلى هذه الشاشة', 'Access denied'),
+            style: const TextStyle(color: Colors.orangeAccent),
+          ),
+        );
+      }
+
+      final screen = buildOnyxScreen(
+        context: context,
+        item: _toShellMenuItem(entry),
+        session: widget.staffSession,
+        activation: widget.activationRecord,
+        syncEngine: widget.syncEngine,
+        openRouteById: _openRouteById,
+        onRunSync: _runSync,
+        onPrintReceipt: (invoiceId, summary) =>
+            PosPrintBridge.handleShellPrintCallback(
+          invoiceId: invoiceId,
+          summary: summary,
+          activationRecord: widget.activationRecord,
+          isArabicOverride: _lc.isArabic,
+        ),
+      );
+
+      if (screen == null) {
+        return Center(
+          child: Text(
+            _t('الشاشة غير متاحة أو مقيدة بالصلاحيات',
+                'Screen unavailable or restricted'),
+            style: const TextStyle(color: Colors.orangeAccent),
+          ),
+        );
+      }
+      built = screen;
+    }
+
+    _cachedTabWidgets[routeId] = built;
+    return built;
+  }
+
+  void _openRouteById(String routeId, {bool closeDrawer = false}) {
+    if (closeDrawer && Navigator.canPop(context)) {
+      Navigator.pop(context);
+    }
+
+    if (routeId != _dashboardId) {
+      final entry = _findEntry(routeId);
+      if (entry == null) {
+        _showToast(
+          _t('المسار غير معرّف: $routeId', 'Unknown route: $routeId'),
+          isError: true,
+        );
+        return;
+      }
+      if (!_canAccess(entry)) {
+        _showToast(
+          _t('ليس لديك صلاحية فتح هذه الشاشة', 'Permission required'),
+          isError: true,
+        );
+        return;
+      }
+      // بناء مسبق للتحقق من عدم عودة null قبل فتح التبويب
+      final check = buildOnyxScreen(
+        context: context,
+        item: _toShellMenuItem(entry),
+        session: widget.staffSession,
+        activation: widget.activationRecord,
+        syncEngine: widget.syncEngine,
+        openRouteById: _openRouteById,
+        onRunSync: _runSync,
+        onPrintReceipt: (invoiceId, summary) =>
+            PosPrintBridge.handleShellPrintCallback(
+          invoiceId: invoiceId,
+          summary: summary,
+          activationRecord: widget.activationRecord,
+          isArabicOverride: _lc.isArabic,
+        ),
+      );
+      if (check == null) {
+        _showToast(
+          _t('لا يمكن فتح هذه الشاشة بالصلاحيات الحالية',
+              'Cannot open this screen with current permissions'),
+          isError: true,
+        );
+        return;
+      }
+      _cachedTabWidgets.putIfAbsent(routeId, () => check);
+    }
+
+    final existingIdx = _openTabIds.indexOf(routeId);
+    setState(() {
+      if (existingIdx >= 0) {
+        _activeIndex = existingIdx;
+      } else {
+        _openTabIds.add(routeId);
+        _activeIndex = _openTabIds.length - 1;
+      }
+    });
+
+    if (routeId == _dashboardId) {
+      _dashboardRefresh.value++;
+      _loadPrinterBadge();
+    } else if (_openTabIds[_activeIndex] != 'settings_printers') {
+      _loadPrinterBadge();
     }
   }
 
   void _closeTab(int index) {
-    if (index < 0 || index >= _openTabs.length) return;
-    if (!_openTabs[index].closable) return;
-
+    if (index == 0) return; // Dashboard يبقى مثبتاً
+    final removedId = _openTabIds[index];
     setState(() {
-      _openTabs.removeAt(index);
-      if (_activeTabIndex >= _openTabs.length) {
-        _activeTabIndex = _openTabs.length - 1;
-      } else if (index < _activeTabIndex) {
-        _activeTabIndex -= 1;
+      _openTabIds.removeAt(index);
+      _cachedTabWidgets.remove(removedId);
+      if (_activeIndex >= _openTabIds.length) {
+        _activeIndex = _openTabIds.length - 1;
+      } else if (index < _activeIndex) {
+        _activeIndex--;
       }
     });
+    if (_openTabIds[_activeIndex] == _dashboardId) {
+      _dashboardRefresh.value++;
+    }
   }
 
-  void _toggleTheme() {
-    setState(() => _isDark = !_isDark);
-    widget.onToggleTheme?.call(_isDark);
-  }
-
-  void _showToast(String message, {bool isError = false}) {
+  void _showToast(String msg, {bool isError = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: Text(message, textDirection: TextDirection.rtl),
+          content: Text(msg, textDirection: _lc.direction),
           backgroundColor:
               isError ? Colors.red.shade700 : Colors.teal.shade700,
           behavior: SnackBarBehavior.floating,
-          duration: const Duration(seconds: 2),
         ),
       );
   }
 
-  void _handleShortcut(String action) {
-    if (widget.onShortcutAction != null) {
-      widget.onShortcutAction!(action);
-      return;
-    }
-    switch (action) {
-      case 'save':
-        _showToast('اختصار الحفظ (F9) مفعّل لشاشات الفواتير');
-        break;
-      case 'save_print':
-        _showToast('اختصار الحفظ والطباعة (F10) مفعّل لشاشات الفواتير');
-        break;
-    }
-  }
+  Widget _buildSidebarContent({required bool isDrawer}) {
+    final visible = _visibleEntries;
+    final activeRoute = _openTabIds[_activeIndex];
+    final grouped = <String, List<_ShellNavEntry>>{};
 
-  void _handleBotQuery(String rawText) {
-    final text = rawText.trim();
-    if (text.isEmpty) return;
-
-    _botInputController.clear();
-    String reply;
-
-    if (text.contains('نقطة البيع') || text.contains('بيع')) {
-      _openRouteById('pos_fast');
-      reply = 'تم فتح شاشة نقطة البيع السريعة (POS).';
-    } else if (text.contains('ناقص') || text.contains('حد الطلب')) {
-      if (widget.staffSession.canViewReports) {
-        _openRouteById('report_by_reorder');
-        reply = 'تم فتح تقرير الأصناف التي وصلت إلى حد الطلب.';
-      } else {
-        reply = 'عذراً، صلاحية عرض التقارير مغلقة لحسابك الحالي.';
-      }
-    } else if (text.contains('مورد') || text.contains('متقاطع')) {
-      if (widget.staffSession.canViewReports) {
-        _openRouteById('report_cross_filter');
-        reply = 'تم فتح شاشة التقارير المتقاطعة (صنف × مورد أو عميل).';
-      } else {
-        reply = 'عذراً، ليس لديك صلاحية لفتح التقارير المالية.';
-      }
-    } else if (text.contains('صلاحيات')) {
-      final s = widget.staffSession;
-      reply = 'الدور: ${s.isManager ? "مدير" : "كاشير"}\n'
-          'حذف الفواتير: ${s.canDeleteInvoice ? "مسموح" : "مقيّد"}\n'
-          'تعديل السعر والخصم: ${s.canEditPrice ? "مسموح" : "مقيّد"}\n'
-          'عرض التقارير: ${s.canViewReports ? "مسموح" : "مقيّد"}';
-    } else if (text.contains('قطاع')) {
-      reply = 'القطاع المفعّل: ${extractSectorName(widget.activationRecord)}';
-    } else {
-      reply =
-          'وصل طلبك: "$text". سيتم ربط البوت بقاعدة SQLite المحلية في المرحلة الخامسة للإجابة مباشرة بالأرقام والتقارير.';
+    for (final e in visible) {
+      final key = _lc.isArabic ? e.groupAr : e.groupEn;
+      grouped.putIfAbsent(key, () => []).add(e);
     }
 
-    setState(() {
-      _botMessages.add(_BotChatMessage(fromBot: false, text: text));
-      _botMessages.add(_BotChatMessage(fromBot: true, text: reply));
-    });
-  }
+    final collapsed = !isDrawer && _sidebarCollapsed;
 
-  void _openMobileBotSheet(OnyxShellColors colors) {
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: Colors.transparent,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: Padding(
-          padding: EdgeInsets.only(
-            bottom: MediaQuery.of(ctx).viewInsets.bottom,
-          ),
-          child: SizedBox(
-            height: MediaQuery.of(ctx).size.height * 0.72,
-            child: StatefulBuilder(
-              builder: (_, setSheetState) => _buildBotPanel(
-                colors: colors,
-                isBottomSheet: true,
-                onClose: () => Navigator.pop(ctx),
-                onSend: (q) {
-                  _handleBotQuery(q);
-                  setSheetState(() {});
-                },
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  void _openMobileMoreSheet(OnyxShellColors colors) {
-    final quickIds = {'dashboard', 'pos_fast', 'items_inquiry', 'report_by_item'};
-    final otherItems = _groups
-        .expand((g) => g.items)
-        .where((i) => !quickIds.contains(i.routeId))
-        .toList();
-
-    showModalBottomSheet(
-      context: context,
-      isScrollControlled: true,
-      backgroundColor: colors.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: SafeArea(
-          child: SizedBox(
-            height: MediaQuery.of(ctx).size.height * 0.72,
-            child: Column(
-              children: [
-                const SizedBox(height: 10),
-                Container(
-                  width: 44,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: colors.textMuted,
-                    borderRadius: BorderRadius.circular(4),
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'جميع الوحدات المتاحة',
-                        style: TextStyle(
-                          color: colors.textPrimary,
-                          fontSize: 16,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      IconButton(
-                        onPressed: () => Navigator.pop(ctx),
-                        icon: Icon(Icons.close, color: colors.textSecondary),
-                      ),
-                    ],
-                  ),
-                ),
-                Expanded(
-                  child: GridView.builder(
-                    padding: const EdgeInsets.fromLTRB(14, 0, 14, 18),
-                    gridDelegate:
-                        const SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: 3,
-                      crossAxisSpacing: 10,
-                      mainAxisSpacing: 10,
-                      childAspectRatio: 0.95,
-                    ),
-                    itemCount: otherItems.length,
-                    itemBuilder: (_, index) {
-                      final item = otherItems[index];
-                      final isSelected = _activeItem.routeId == item.routeId;
-                      return InkWell(
-                        borderRadius: BorderRadius.circular(14),
-                        onTap: () {
-                          Navigator.pop(ctx);
-                          _openItem(item);
-                        },
-                        child: Container(
-                          padding: const EdgeInsets.all(10),
-                          decoration: BoxDecoration(
-                            color: isSelected
-                                ? colors.accent.withValues(alpha: 0.2)
-                                : colors.surfaceAlt,
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color:
-                                  isSelected ? colors.accent : colors.border,
-                            ),
-                          ),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(
-                                item.icon,
-                                color:
-                                    isSelected ? colors.accent : colors.cyan,
-                                size: 28,
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                item.title,
-                                textAlign: TextAlign.center,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  color: colors.textPrimary,
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  /// بناء محتوى كل تبويب (يُستخدم كشاشة افتراضية حتى تُربط الشاشات الحقيقية)
-  Widget _buildTabContent(ShellMenuItem item, OnyxShellColors colors) {
-    final custom = widget.screenBuilder?.call(
-      context,
-      item,
-      widget.staffSession,
-      widget.activationRecord,
-      _openRouteById,
-    );
-    if (custom != null) return custom;
-
-    // ربط مباشر بشاشة صلاحيات المدير وتقييد الكاشير الجاهزة
-    if (item.routeId == 'settings_permissions') {
-      final tenantId = widget.activationRecord['id']?.toString() ?? '';
-      return StaffPermissionsScreen(tenantActivationId: tenantId);
-    }
-
-    if (item.routeId == 'dashboard') {
-      return _buildDashboardView(colors);
-    }
-
-    return _buildModulePlaceholder(item, colors);
-  }
-
-  Widget _buildDashboardView(OnyxShellColors colors) {
-    final session = widget.staffSession;
-    final sectorName = extractSectorName(widget.activationRecord);
-    final subDepts = extractSubDepartments(widget.activationRecord);
-
-    final quickShortcuts = <ShellMenuItem>[
-      if (_itemsById['pos_fast'] != null) _itemsById['pos_fast']!,
-      if (_itemsById['purchase_invoices'] != null)
-        _itemsById['purchase_invoices']!,
-      if (_itemsById['items_card'] != null) _itemsById['items_card']!,
-      if (_itemsById['items_inquiry'] != null) _itemsById['items_inquiry']!,
-      if (_itemsById['report_cross_filter'] != null)
-        _itemsById['report_cross_filter']!,
-      if (_itemsById['settings_permissions'] != null)
-        _itemsById['settings_permissions']!,
-    ];
-
-    return SingleChildScrollView(
-      padding: const EdgeInsets.all(20),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(18),
-            decoration: BoxDecoration(
-              color: colors.surface,
-              borderRadius: BorderRadius.circular(16),
-              border: Border.all(color: colors.border),
-            ),
-            child: Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 12,
-              runSpacing: 12,
-              children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'مرحباً، ${session.username}',
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      'القطاع المفعّل: $sectorName',
-                      style: TextStyle(color: colors.accentSoft, fontSize: 13),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      'الأقسام الفرعية: ${subDepts.join(" • ")}',
-                      style:
-                          TextStyle(color: colors.textSecondary, fontSize: 12),
-                    ),
-                  ],
-                ),
-                Chip(
-                  backgroundColor: session.isManager
-                      ? colors.accent.withValues(alpha: 0.2)
-                      : colors.cyan.withValues(alpha: 0.15),
-                  label: Text(
-                    session.isManager
-                        ? 'مدير (صلاحيات كاملة)'
-                        : 'كاشير (خاضع للقيود)',
-                    style: TextStyle(
-                      color: session.isManager
-                          ? colors.accentSoft
-                          : colors.cyan,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-
-          // مؤشرات الأرباح والمبيعات لا تظهر إلا عند السماح بعرض التقارير
-          if (session.canViewReports) ...[
-            LayoutBuilder(
-              builder: (context, constraints) {
-                final crossCount = constraints.maxWidth >= 950
-                    ? 4
-                    : (constraints.maxWidth >= 560 ? 2 : 1);
-                final cards = [
-                  ('مبيعات اليوم', '0.00', Icons.trending_up_rounded,
-                      colors.teal),
-                  ('مشتريات اليوم', '0.00', Icons.shopping_cart_rounded,
-                      colors.cyan),
-                  ('رصيد الصندوق', '0.00', Icons.account_balance_wallet_rounded,
-                      colors.accent),
-                  ('تنبيهات حد الطلب / الانتهاء', '0',
-                      Icons.warning_amber_rounded, colors.danger),
-                ];
-
-                return GridView.builder(
-                  shrinkWrap: true,
-                  physics: const NeverScrollableScrollPhysics(),
-                  gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                    crossAxisCount: crossCount,
-                    crossAxisSpacing: 12,
-                    mainAxisSpacing: 12,
-                    childAspectRatio: crossCount == 1 ? 3.8 : 2.3,
-                  ),
-                  itemCount: cards.length,
-                  itemBuilder: (_, i) {
-                    final c = cards[i];
-                    return Container(
-                      padding: const EdgeInsets.all(14),
-                      decoration: BoxDecoration(
-                        color: colors.surface,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(
-                          color: c.$4.withValues(alpha: 0.35),
-                        ),
-                      ),
-                      child: Row(
-                        children: [
-                          CircleAvatar(
-                            backgroundColor: c.$4.withValues(alpha: 0.16),
-                            child: Icon(c.$3, color: c.$4),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  c.$1,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: colors.textSecondary,
-                                    fontSize: 12,
-                                  ),
-                                ),
-                                const SizedBox(height: 4),
-                                Text(
-                                  c.$2,
-                                  style: TextStyle(
-                                    color: colors.textPrimary,
-                                    fontSize: 20,
-                                    fontWeight: FontWeight.bold,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                );
-              },
-            ),
-            const SizedBox(height: 20),
-          ] else ...[
+    return Container(
+      width: collapsed ? 70 : 254,
+      color: const Color(0xFF141D26),
+      child: SafeArea(
+        child: Column(
+          children: [
+            // شعار النظام
             Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: colors.surfaceAlt,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: colors.border),
+              padding: EdgeInsets.symmetric(
+                horizontal: collapsed ? 8 : 14,
+                vertical: 14,
+              ),
+              decoration: const BoxDecoration(
+                border: Border(bottom: BorderSide(color: Colors.white12)),
               ),
               child: Row(
+                mainAxisAlignment: collapsed
+                    ? MainAxisAlignment.center
+                    : MainAxisAlignment.start,
                 children: [
-                  Icon(Icons.lock_outline, color: colors.accentSoft, size: 20),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      'تم إخفاء مؤشرات الأرباح والإجماليات لأن صلاحية عرض التقارير غير مفعّلة لهذا الكاشير.',
-                      style: TextStyle(
-                        color: colors.textSecondary,
-                        fontSize: 12.5,
-                      ),
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: Colors.amber.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: const Icon(
+                      Icons.layers_rounded,
+                      color: Colors.amberAccent,
+                      size: 22,
                     ),
                   ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 20),
-          ],
-
-          Text(
-            'اختصارات سريعة',
-            style: TextStyle(
-              color: colors.textPrimary,
-              fontSize: 15,
-              fontWeight: FontWeight.bold,
-            ),
-          ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 12,
-            runSpacing: 12,
-            children: quickShortcuts
-                .map(
-                  (item) => InkWell(
-                    borderRadius: BorderRadius.circular(14),
-                    onTap: () => _openItem(item),
-                    child: Container(
-                      width: 175,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 16,
-                      ),
-                      decoration: BoxDecoration(
-                        color: colors.surface,
-                        borderRadius: BorderRadius.circular(14),
-                        border: Border.all(color: colors.border),
-                      ),
-                      child: Row(
+                  if (!collapsed) ...[
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Icon(item.icon, color: colors.cyan),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Text(
-                              item.title,
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                color: colors.textPrimary,
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w600,
-                              ),
+                          Text(
+                            _t('أونكس نبراس ERP', 'Onyx Nebras ERP'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.amberAccent,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14.5,
+                            ),
+                          ),
+                          Text(
+                            widget.staffSession.isManager
+                                ? _t('مدير النظام', 'Manager')
+                                : _t('مستخدم', 'Staff'),
+                            style: const TextStyle(
+                              color: Colors.white54,
+                              fontSize: 11,
                             ),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                )
-                .toList(),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildModulePlaceholder(ShellMenuItem item, OnyxShellColors colors) {
-    final s = widget.staffSession;
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 540),
-          child: Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: colors.surface,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: colors.border),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                CircleAvatar(
-                  radius: 30,
-                  backgroundColor: colors.cyan.withValues(alpha: 0.14),
-                  child: Icon(item.icon, size: 32, color: colors.cyan),
-                ),
-                const SizedBox(height: 14),
-                Text(
-                  item.title,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                    color: colors.textPrimary,
-                    fontSize: 19,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  item.subDepartment != null
-                      ? 'قسم فرعي مخصص من القطاع: ${extractSectorName(widget.activationRecord)}'
-                      : 'المعرف البرمجي للشاشة: ${item.routeId}',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: colors.textSecondary, fontSize: 12.5),
-                ),
-                const SizedBox(height: 16),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  alignment: WrapAlignment.center,
-                  children: [
-                    _permBadge(
-                      'حذف الفواتير',
-                      s.canDeleteInvoice,
-                      colors,
-                    ),
-                    _permBadge(
-                      'تعديل السعر والخصم',
-                      s.canEditPrice,
-                      colors,
-                    ),
-                    _permBadge(
-                      'عرض التقارير',
-                      s.canViewReports,
-                      colors,
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 18),
-                Text(
-                  'الهيكل والتبويب جاهزان — ستُركّب هذه الشاشة مباشرة عبر screenBuilder في الخطوة التالية.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: colors.textMuted, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _permBadge(String label, bool allowed, OnyxShellColors colors) {
-    final c = allowed ? colors.teal : colors.danger;
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-      decoration: BoxDecoration(
-        color: c.withValues(alpha: 0.14),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: c.withValues(alpha: 0.45)),
-      ),
-      child: Text(
-        '$label: ${allowed ? "مسموح" : "مقيّد"}',
-        style: TextStyle(color: c, fontSize: 11.5, fontWeight: FontWeight.w600),
-      ),
-    );
-  }
-
-  Widget _buildTopBar(OnyxShellColors colors, {required bool isWide}) {
-    final sectorName = extractSectorName(widget.activationRecord);
-    final businessOwner =
-        widget.activationRecord['full_name_id'] as String? ?? 'Onyx Nebras ERP';
-
-    return Container(
-      height: 58,
-      padding: const EdgeInsets.symmetric(horizontal: 12),
-      decoration: BoxDecoration(
-        color: colors.surface,
-        border: Border(bottom: BorderSide(color: colors.border)),
-      ),
-      child: Row(
-        children: [
-          if (isWide)
-            IconButton(
-              tooltip:
-                  _isSidebarCollapsed ? 'توسيع القائمة' : 'طي القائمة',
-              onPressed: () =>
-                  setState(() => _isSidebarCollapsed = !_isSidebarCollapsed),
-              icon: Icon(
-                _isSidebarCollapsed
-                    ? Icons.menu_open_rounded
-                    : Icons.menu_rounded,
-                color: colors.textPrimary,
-              ),
-            ),
-          ClipRRect(
-            borderRadius: BorderRadius.circular(8),
-            child: Image.asset(
-              'packages/onyx_core/lib/logo/onyx_2.jpeg',
-              width: 34,
-              height: 34,
-              fit: BoxFit.cover,
-              errorBuilder: (_, __, ___) => Icon(
-                Icons.business_rounded,
-                color: colors.accent,
-                size: 28,
-              ),
-            ),
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  businessOwner,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: colors.textPrimary,
-                    fontSize: isWide ? 14.5 : 13.5,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                Text(
-                  sectorName,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: colors.accentSoft, fontSize: 11),
-                ),
-              ],
-            ),
-          ),
-
-          // مؤشر المزامنة والاتصال
-          InkWell(
-            borderRadius: BorderRadius.circular(20),
-            onTap: widget.onSyncNow,
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-              decoration: BoxDecoration(
-                color: (widget.isOnline ? colors.teal : colors.accent)
-                    .withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(
-                  color: (widget.isOnline ? colors.teal : colors.accent)
-                      .withValues(alpha: 0.4),
-                ),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(
-                    widget.isOnline
-                        ? Icons.cloud_done_rounded
-                        : Icons.cloud_off_rounded,
-                    size: 16,
-                    color: widget.isOnline ? colors.teal : colors.accentSoft,
-                  ),
-                  if (isWide) ...[
-                    const SizedBox(width: 6),
-                    Text(
-                      widget.pendingSyncCount > 0
-                          ? '${widget.isOnline ? "مزامنة" : "أوفلاين"} (${widget.pendingSyncCount})'
-                          : (widget.isOnline ? 'متصل' : 'أوفلاين'),
-                      style: TextStyle(
-                        color: widget.isOnline
-                            ? colors.teal
-                            : colors.accentSoft,
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
                   ],
                 ],
               ),
             ),
-          ),
-          const SizedBox(width: 6),
 
-          IconButton(
-            tooltip: _isDark ? 'الوضع الفاتح' : 'الوضع الداكن',
-            onPressed: _toggleTheme,
-            icon: Icon(
-              _isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
-              color: colors.textSecondary,
-              size: 21,
-            ),
-          ),
-
-          if (isWide) ...[
-            const SizedBox(width: 4),
-            Chip(
-              avatar: Icon(
-                widget.staffSession.isManager
-                    ? Icons.manage_accounts_rounded
-                    : Icons.point_of_sale_rounded,
-                size: 16,
-                color: colors.accentSoft,
-              ),
-              backgroundColor: colors.surfaceAlt,
-              side: BorderSide(color: colors.border),
-              label: Text(
-                widget.staffSession.username,
-                style: TextStyle(color: colors.textPrimary, fontSize: 12),
-              ),
-            ),
-            const SizedBox(width: 4),
-            FilledButton.tonalIcon(
-              style: FilledButton.styleFrom(
-                backgroundColor: _isBotOpen
-                    ? colors.accent.withValues(alpha: 0.28)
-                    : colors.surfaceAlt,
-                foregroundColor:
-                    _isBotOpen ? colors.accentSoft : colors.cyan,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-              ),
-              onPressed: () => setState(() => _isBotOpen = !_isBotOpen),
-              icon: const Icon(Icons.auto_awesome_rounded, size: 18),
-              label: const Text('البوت المساعد', style: TextStyle(fontSize: 12)),
-            ),
-          ],
-
-          IconButton(
-            tooltip: 'قفل / تبديل المستخدم',
-            onPressed: widget.onSwitchUser,
-            icon: Icon(Icons.logout_rounded, color: colors.danger, size: 21),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildSidebar(OnyxShellColors colors) {
-    final activeId = _activeItem.routeId;
-
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 220),
-      curve: Curves.easeInOut,
-      width: _isSidebarCollapsed ? 72 : 264,
-      decoration: BoxDecoration(
-        color: colors.surface,
-        border: BorderDirectional(end: BorderSide(color: colors.border)),
-      ),
-      child: LayoutBuilder(
-        builder: (context, constraints) {
-          final showExpanded = constraints.maxWidth > 140;
-
-          if (!showExpanded) {
-            // وضع الطي: أيقونات فقط مع تلميح وقائمة منبثقة للعناصر الفرعية
-            return ListView.builder(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              itemCount: _groups.length,
-              itemBuilder: (_, i) {
-                final group = _groups[i];
-                final isGroupActive =
-                    group.items.any((it) => it.routeId == activeId);
-
-                if (group.items.length == 1) {
-                  final single = group.items.first;
-                  return Tooltip(
-                    message: single.title,
-                    child: IconButton(
-                      onPressed: () => _openItem(single),
-                      icon: Icon(
-                        single.icon,
-                        color:
-                            isGroupActive ? colors.accent : colors.textSecondary,
-                      ),
+            // حقل بحث سريع في القائمة
+            if (!collapsed)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+                child: TextField(
+                  controller: _searchCtrl,
+                  onChanged: (v) => setState(() => _menuSearch = v),
+                  style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                  decoration: InputDecoration(
+                    hintText: _t('بحث في القوائم...', 'Search menu...'),
+                    hintStyle:
+                        const TextStyle(color: Colors.white38, fontSize: 12),
+                    prefixIcon: const Icon(Icons.search,
+                        color: Colors.amber, size: 17),
+                    suffixIcon: _menuSearch.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _menuSearch = '');
+                            },
+                            icon: const Icon(Icons.close,
+                                color: Colors.white54, size: 16),
+                          )
+                        : null,
+                    filled: true,
+                    fillColor: const Color(0xFF101820),
+                    isDense: true,
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(10),
+                      borderSide: BorderSide.none,
                     ),
-                  );
-                }
+                  ),
+                ),
+              ),
 
-                return PopupMenuButton<ShellMenuItem>(
-                  tooltip: group.title,
-                  color: colors.surfaceAlt,
-                  onSelected: _openItem,
-                  itemBuilder: (_) => group.items
-                      .map(
-                        (item) => PopupMenuItem<ShellMenuItem>(
-                          value: item,
-                          child: Directionality(
-                            textDirection: TextDirection.rtl,
-                            child: Row(
-                              children: [
-                                Icon(item.icon, size: 18, color: colors.cyan),
-                                const SizedBox(width: 8),
-                                Text(
-                                  item.title,
-                                  style: TextStyle(
-                                    color: colors.textPrimary,
-                                    fontSize: 13,
-                                  ),
-                                ),
-                              ],
-                            ),
+            // عناصر القائمة
+            Expanded(
+              child: ListView(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                children: grouped.entries.expand((grp) {
+                  return [
+                    if (!collapsed)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(10, 10, 10, 4),
+                        child: Text(
+                          grp.key,
+                          style: const TextStyle(
+                            color: Colors.white38,
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
                           ),
                         ),
-                      )
-                      .toList(),
-                  child: Container(
-                    height: 46,
-                    margin: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 3,
-                    ),
-                    decoration: BoxDecoration(
-                      color: isGroupActive
-                          ? colors.accent.withValues(alpha: 0.16)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: Icon(
-                      group.icon,
-                      color:
-                          isGroupActive ? colors.accent : colors.textSecondary,
-                    ),
-                  ),
-                );
-              },
-            );
-          }
-
-          // وضع التوسيع الكامل
-          return Theme(
-            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
-            child: ListView(
-              padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 8),
-              children: _groups.map((group) {
-                final isGroupActive =
-                    group.items.any((it) => it.routeId == activeId);
-
-                if (group.items.length == 1) {
-                  final single = group.items.first;
-                  final selected = single.routeId == activeId;
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 4),
-                    decoration: BoxDecoration(
-                      color: selected
-                          ? colors.accent.withValues(alpha: 0.18)
-                          : Colors.transparent,
-                      borderRadius: BorderRadius.circular(10),
-                    ),
-                    child: ListTile(
-                      dense: true,
-                      shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(10),
                       ),
-                      leading: Icon(
-                        single.icon,
-                        size: 20,
-                        color: selected ? colors.accentSoft : colors.cyan,
-                      ),
-                      title: Text(
-                        single.title,
-                        style: TextStyle(
+                    ...grp.value.map((e) {
+                      final selected = e.routeId == activeRoute;
+                      final title = _lc.isArabic ? e.titleAr : e.titleEn;
+
+                      if (collapsed) {
+                        return Tooltip(
+                          message: title,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(10),
+                            onTap: () => _openRouteById(
+                              e.routeId,
+                              closeDrawer: isDrawer,
+                            ),
+                            child: Container(
+                              margin: const EdgeInsets.symmetric(vertical: 2),
+                              padding: const EdgeInsets.symmetric(vertical: 10),
+                              decoration: BoxDecoration(
+                                color: selected
+                                    ? Colors.amber.withValues(alpha: 0.18)
+                                    : Colors.transparent,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(
+                                e.icon,
+                                color: selected
+                                    ? Colors.amberAccent
+                                    : Colors.white70,
+                                size: 21,
+                              ),
+                            ),
+                          ),
+                        );
+                      }
+
+                      return Container(
+                        margin: const EdgeInsets.symmetric(vertical: 1.5),
+                        decoration: BoxDecoration(
                           color: selected
-                              ? colors.textPrimary
-                              : colors.textSecondary,
-                          fontWeight:
-                              selected ? FontWeight.bold : FontWeight.w600,
-                          fontSize: 13.5,
-                        ),
-                      ),
-                      onTap: () => _openItem(single),
-                    ),
-                  );
-                }
-
-                final isExpanded = _expandedGroupIds.contains(group.id);
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 4),
-                  decoration: BoxDecoration(
-                    color: isGroupActive
-                        ? colors.surfaceAlt.withValues(alpha: 0.55)
-                        : Colors.transparent,
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                  child: ExpansionTile(
-                    key: PageStorageKey('group_${group.id}'),
-                    initiallyExpanded: isExpanded,
-                    onExpansionChanged: (open) {
-                      setState(() {
-                        if (open) {
-                          _expandedGroupIds.add(group.id);
-                        } else {
-                          _expandedGroupIds.remove(group.id);
-                        }
-                      });
-                    },
-                    tilePadding: const EdgeInsets.symmetric(horizontal: 10),
-                    childrenPadding: const EdgeInsets.only(bottom: 6),
-                    leading: Icon(
-                      group.icon,
-                      size: 20,
-                      color: isGroupActive
-                          ? colors.accentSoft
-                          : colors.textSecondary,
-                    ),
-                    title: Text(
-                      group.title,
-                      style: TextStyle(
-                        color: isGroupActive
-                            ? colors.textPrimary
-                            : colors.textSecondary,
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    iconColor: colors.accentSoft,
-                    collapsedIconColor: colors.textMuted,
-                    children: group.items.map((item) {
-                      final selected = item.routeId == activeId;
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 1.5,
+                              ? Colors.amber.withValues(alpha: 0.14)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(10),
+                          border: selected
+                              ? Border.all(
+                                  color: Colors.amber.withValues(alpha: 0.35),
+                                )
+                              : null,
                         ),
                         child: ListTile(
                           dense: true,
-                          visualDensity: VisualDensity.compact,
-                          selected: selected,
-                          selectedTileColor:
-                              colors.accent.withValues(alpha: 0.2),
+                          visualDensity: const VisualDensity(vertical: -2),
                           shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          contentPadding: const EdgeInsetsDirectional.only(
-                            start: 28,
-                            end: 8,
+                            borderRadius: BorderRadius.circular(10),
                           ),
                           leading: Icon(
-                            item.icon,
-                            size: 17,
-                            color: selected ? colors.accentSoft : colors.cyan,
+                            e.icon,
+                            color: selected
+                                ? Colors.amberAccent
+                                : Colors.white70,
+                            size: 19,
                           ),
                           title: Text(
-                            item.title,
+                            title,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: selected
-                                  ? colors.textPrimary
-                                  : colors.textSecondary,
-                              fontSize: 12.2,
+                                  ? Colors.amberAccent
+                                  : Colors.white,
                               fontWeight: selected
                                   ? FontWeight.bold
                                   : FontWeight.normal,
+                              fontSize: 12.8,
                             ),
                           ),
-                          onTap: () => _openItem(item),
+                          onTap: () => _openRouteById(
+                            e.routeId,
+                            closeDrawer: isDrawer,
+                          ),
                         ),
                       );
-                    }).toList(),
-                  ),
-                );
-              }).toList(),
+                    }),
+                  ];
+                }).toList(),
+              ),
             ),
-          );
-        },
+
+            // زر طي القائمة الجانبية على سطح المكتب
+            if (!isDrawer)
+              Container(
+                decoration: const BoxDecoration(
+                  border: Border(top: BorderSide(color: Colors.white12)),
+                ),
+                child: IconButton(
+                  tooltip: collapsed
+                      ? _t('توسيع القائمة', 'Expand Menu')
+                      : _t('طي القائمة', 'Collapse Menu'),
+                  onPressed: () =>
+                      setState(() => _sidebarCollapsed = !_sidebarCollapsed),
+                  icon: Icon(
+                    collapsed
+                        ? Icons.chevron_right_rounded
+                        : Icons.chevron_left_rounded,
+                    color: Colors.white70,
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
 
-  /// شريط التبويبات المفتوحة القابل للتمرير والإغلاق (مشابه لأونكس برو)
-  Widget _buildTabsStrip(OnyxShellColors colors) {
+  Widget _buildTabBar() {
+    if (_openTabIds.length <= 1) return const SizedBox.shrink();
+
     return Container(
-      height: 42,
-      decoration: BoxDecoration(
-        color: colors.tabBarBg,
-        border: Border(bottom: BorderSide(color: colors.border)),
-      ),
+      height: 40,
+      color: const Color(0xFF141D26),
       child: ListView.separated(
-        controller: _tabsScrollController,
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-        itemCount: _openTabs.length,
+        padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+        itemCount: _openTabIds.length,
         separatorBuilder: (_, __) => const SizedBox(width: 6),
-        itemBuilder: (_, index) {
-          final tab = _openTabs[index];
-          final isActive = index == _activeTabIndex;
+        itemBuilder: (_, idx) {
+          final id = _openTabIds[idx];
+          final entry = _findEntry(id);
+          final label = entry != null
+              ? (_lc.isArabic ? entry.titleAr : entry.titleEn)
+              : id;
+          final isActive = idx == _activeIndex;
 
           return InkWell(
             borderRadius: BorderRadius.circular(8),
-            onTap: () => setState(() => _activeTabIndex = index),
+            onTap: () {
+              setState(() => _activeIndex = idx);
+              if (id == _dashboardId) _dashboardRefresh.value++;
+            },
             child: Container(
-              padding: const EdgeInsetsDirectional.only(start: 10, end: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10),
               decoration: BoxDecoration(
-                color: isActive ? colors.surface : colors.surfaceAlt,
+                color: isActive
+                    ? const Color(0xFF1E2B37)
+                    : const Color(0xFF101820),
                 borderRadius: BorderRadius.circular(8),
                 border: Border.all(
-                  color: isActive ? colors.accent : colors.border,
-                  width: isActive ? 1.2 : 1,
+                  color: isActive
+                      ? Colors.amberAccent.withValues(alpha: 0.6)
+                      : Colors.white12,
                 ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Icon(
-                    tab.icon,
-                    size: 15,
-                    color: isActive ? colors.accentSoft : colors.textSecondary,
+                    entry?.icon ?? Icons.tab_rounded,
+                    size: 14,
+                    color: isActive ? Colors.amberAccent : Colors.white54,
                   ),
                   const SizedBox(width: 6),
                   Text(
-                    tab.title,
+                    label,
                     style: TextStyle(
-                      color:
-                          isActive ? colors.textPrimary : colors.textSecondary,
+                      color: isActive ? Colors.white : Colors.white60,
                       fontSize: 12,
                       fontWeight:
                           isActive ? FontWeight.bold : FontWeight.normal,
                     ),
                   ),
-                  if (tab.closable) ...[
-                    const SizedBox(width: 4),
+                  if (idx > 0) ...[
+                    const SizedBox(width: 6),
                     InkWell(
-                      borderRadius: BorderRadius.circular(12),
-                      onTap: () => _closeTab(index),
-                      child: Padding(
-                        padding: const EdgeInsets.all(2),
-                        child: Icon(
-                          Icons.close_rounded,
-                          size: 14,
-                          color: colors.textMuted,
-                        ),
+                      onTap: () => _closeTab(idx),
+                      child: const Icon(
+                        Icons.close_rounded,
+                        size: 14,
+                        color: Colors.white54,
                       ),
                     ),
-                  ] else
-                    const SizedBox(width: 6),
+                  ],
                 ],
               ),
             ),
@@ -1229,361 +902,127 @@ class _AppShellState extends State<AppShell> {
     );
   }
 
-  Widget _buildBotPanel({
-    required OnyxShellColors colors,
-    required VoidCallback onClose,
-    required ValueChanged<String> onSend,
-    bool isBottomSheet = false,
-  }) {
-    final quickPrompts = <String>[
-      'افتح نقطة البيع',
-      if (widget.staffSession.canViewReports) 'الأصناف الناقصة',
-      if (widget.staffSession.canViewReports) 'تقرير صنف من مورد',
-      'ماهي صلاحياتي',
-      'القطاع المفعّل',
-    ];
-
-    return Container(
-      width: isBottomSheet ? double.infinity : 320,
-      decoration: BoxDecoration(
-        color: colors.surface,
-        borderRadius: isBottomSheet
-            ? const BorderRadius.vertical(top: Radius.circular(20))
-            : BorderRadius.zero,
-        border: isBottomSheet
-            ? null
-            : BorderDirectional(start: BorderSide(color: colors.border)),
-      ),
-      child: Column(
-        children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-            decoration: BoxDecoration(
-              color: colors.surfaceAlt,
-              borderRadius: isBottomSheet
-                  ? const BorderRadius.vertical(top: Radius.circular(20))
-                  : BorderRadius.zero,
-              border: Border(bottom: BorderSide(color: colors.border)),
-            ),
-            child: Row(
-              children: [
-                Icon(Icons.auto_awesome_rounded, color: colors.accentSoft),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'البوت المساعد الذكي',
-                    style: TextStyle(
-                      color: colors.textPrimary,
-                      fontWeight: FontWeight.bold,
-                      fontSize: 14,
-                    ),
-                  ),
-                ),
-                IconButton(
-                  onPressed: onClose,
-                  icon: Icon(Icons.close, color: colors.textSecondary, size: 20),
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(8),
-            child: Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: quickPrompts
-                  .map(
-                    (prompt) => ActionChip(
-                      backgroundColor: colors.surfaceAlt,
-                      side: BorderSide(color: colors.border),
-                      label: Text(
-                        prompt,
-                        style: TextStyle(
-                          color: colors.cyan,
-                          fontSize: 11,
-                        ),
-                      ),
-                      onPressed: () => onSend(prompt),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-          Expanded(
-            child: ListView.builder(
-              padding: const EdgeInsets.all(10),
-              itemCount: _botMessages.length,
-              itemBuilder: (_, i) {
-                final msg = _botMessages[i];
-                return Align(
-                  alignment: msg.fromBot
-                      ? AlignmentDirectional.centerStart
-                      : AlignmentDirectional.centerEnd,
-                  child: Container(
-                    margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 9,
-                    ),
-                    constraints: const BoxConstraints(maxWidth: 260),
-                    decoration: BoxDecoration(
-                      color: msg.fromBot
-                          ? colors.surfaceAlt
-                          : colors.accent.withValues(alpha: 0.22),
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(
-                        color: msg.fromBot
-                            ? colors.border
-                            : colors.accent.withValues(alpha: 0.5),
-                      ),
-                    ),
-                    child: Text(
-                      msg.text,
-                      style: TextStyle(
-                        color: colors.textPrimary,
-                        fontSize: 12.5,
-                      ),
-                    ),
-                  ),
-                );
-              },
-            ),
-          ),
-          Container(
-            padding: const EdgeInsets.all(8),
-            decoration: BoxDecoration(
-              color: colors.surfaceAlt,
-              border: Border(top: BorderSide(color: colors.border)),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _botInputController,
-                    style: TextStyle(color: colors.textPrimary, fontSize: 13),
-                    onSubmitted: onSend,
-                    decoration: InputDecoration(
-                      hintText: 'اكتب أمراً أو سؤالاً...',
-                      hintStyle:
-                          TextStyle(color: colors.textMuted, fontSize: 12.5),
-                      isDense: true,
-                      filled: true,
-                      fillColor: colors.bg,
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 10,
-                      ),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(20),
-                        borderSide: BorderSide.none,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 6),
-                CircleAvatar(
-                  radius: 19,
-                  backgroundColor: colors.accent,
-                  child: IconButton(
-                    icon: const Icon(
-                      Icons.send_rounded,
-                      size: 18,
-                      color: Colors.black,
-                    ),
-                    onPressed: () => onSend(_botInputController.text),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildWorkspace(OnyxShellColors colors, {required bool isWide}) {
-    return Expanded(
-      child: Column(
-        children: [
-          if (isWide) _buildTabsStrip(colors),
-          Expanded(
-            child: IndexedStack(
-              index: _activeTabIndex.clamp(0, _openTabs.length - 1),
-              children: _openTabs
-                  .map(
-                    (tab) => KeyedSubtree(
-                      key: ValueKey(tab.routeId),
-                      child: _buildTabContent(tab, colors),
-                    ),
-                  )
-                  .toList(),
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  /// شريط التنقل السفلي للأندرويد (5 عناصر ثابتة مع حجب التقارير عند التقييد)
-  Widget _buildMobileBottomBar(OnyxShellColors colors) {
-    final canReports = widget.staffSession.canViewReports;
-    final fourthRoute = canReports ? 'report_by_item' : 'sector_sub_0';
-    final fourthLabel = canReports ? 'التقارير' : 'القطاع';
-    final fourthIcon =
-        canReports ? Icons.analytics_outlined : Icons.workspaces_outlined;
-    final fourthSelectedIcon =
-        canReports ? Icons.analytics_rounded : Icons.workspaces_rounded;
-
-    final activeRoute = _activeItem.routeId;
-    int selectedIndex = 4; // المزيد
-    if (activeRoute == 'dashboard') {
-      selectedIndex = 0;
-    } else if (activeRoute == 'pos_fast') {
-      selectedIndex = 1;
-    } else if (activeRoute == 'items_inquiry') {
-      selectedIndex = 2;
-    } else if (activeRoute == fourthRoute) {
-      selectedIndex = 3;
-    }
-
-    return NavigationBar(
-      backgroundColor: colors.surface,
-      indicatorColor: colors.accent.withValues(alpha: 0.24),
-      selectedIndex: selectedIndex,
-      onDestinationSelected: (idx) {
-        switch (idx) {
-          case 0:
-            _openRouteById('dashboard');
-            break;
-          case 1:
-            _openRouteById('pos_fast');
-            break;
-          case 2:
-            _openRouteById('items_inquiry');
-            break;
-          case 3:
-            _openRouteById(fourthRoute);
-            break;
-          case 4:
-            _openMobileMoreSheet(colors);
-            break;
-        }
-      },
-      destinations: [
-        NavigationDestination(
-          icon: Icon(Icons.dashboard_outlined, color: colors.textSecondary),
-          selectedIcon: Icon(Icons.dashboard_rounded, color: colors.accentSoft),
-          label: 'الرئيسية',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.point_of_sale_outlined, color: colors.textSecondary),
-          selectedIcon:
-              Icon(Icons.point_of_sale_rounded, color: colors.accentSoft),
-          label: 'نقطة البيع',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.inventory_2_outlined, color: colors.textSecondary),
-          selectedIcon:
-              Icon(Icons.inventory_2_rounded, color: colors.accentSoft),
-          label: 'المخزون',
-        ),
-        NavigationDestination(
-          icon: Icon(fourthIcon, color: colors.textSecondary),
-          selectedIcon: Icon(fourthSelectedIcon, color: colors.accentSoft),
-          label: fourthLabel,
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.apps_rounded, color: colors.textSecondary),
-          selectedIcon: Icon(Icons.apps_rounded, color: colors.accentSoft),
-          label: 'المزيد',
-        ),
-      ],
-    );
-  }
-
   @override
   Widget build(BuildContext context) {
-    final colors = OnyxShellColors(_isDark);
+    return ValueListenableBuilder<Locale>(
+      valueListenable: _lc.locale,
+      builder: (context, _, __) {
+        final isWide =
+            MediaQuery.of(context).size.width >= _desktopBreakpoint;
+        final activeEntry = _findEntry(_openTabIds[_activeIndex]);
+        final activeTitle = activeEntry != null
+            ? (_lc.isArabic ? activeEntry.titleAr : activeEntry.titleEn)
+            : '';
+        final company = PosPrintBridge.resolveCompanyName(
+          widget.activationRecord,
+          isArabic: _lc.isArabic,
+        );
 
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: CallbackShortcuts(
-        bindings: <ShortcutActivator, VoidCallback>{
-          const SingleActivator(LogicalKeyboardKey.f2): () =>
-              _openRouteById('items_inquiry'),
-          const SingleActivator(LogicalKeyboardKey.f4): () =>
-              _openRouteById('customers'),
-          const SingleActivator(LogicalKeyboardKey.f9): () =>
-              _handleShortcut('save'),
-          const SingleActivator(LogicalKeyboardKey.f10): () =>
-              _handleShortcut('save_print'),
-          const SingleActivator(LogicalKeyboardKey.keyW, control: true): () =>
-              _closeTab(_activeTabIndex),
-          const SingleActivator(LogicalKeyboardKey.keyB, control: true): () =>
-              setState(() => _isBotOpen = !_isBotOpen),
-          const SingleActivator(LogicalKeyboardKey.escape): () {
-            if (_isBotOpen) setState(() => _isBotOpen = false);
-          },
-        },
-        child: Focus(
-          autofocus: true,
-          child: LayoutBuilder(
-            builder: (context, constraints) {
-              final isWide = constraints.maxWidth >= _wideBreakpoint;
-
-              return Scaffold(
-                backgroundColor: colors.bg,
-                bottomNavigationBar:
-                    isWide ? null : _buildMobileBottomBar(colors),
-                floatingActionButton: isWide
-                    ? null
-                    : FloatingActionButton(
-                        tooltip: 'البوت المساعد',
-                        backgroundColor: colors.accent,
-                        foregroundColor: Colors.black,
-                        onPressed: () => _openMobileBotSheet(colors),
-                        child: const Icon(Icons.auto_awesome_rounded),
-                      ),
-                body: SafeArea(
+        return Directionality(
+          textDirection: _lc.direction,
+          child: Scaffold(
+            backgroundColor: const Color(0xFF101820),
+            drawer: isWide
+                ? null
+                : Drawer(
+                    backgroundColor: const Color(0xFF141D26),
+                    child: _buildSidebarContent(isDrawer: true),
+                  ),
+            appBar: AppBar(
+              backgroundColor: const Color(0xFF18222C),
+              elevation: 0,
+              title: Text(
+                activeTitle.isEmpty ? company : '$company  •  $activeTitle',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontSize: 15),
+              ),
+              actions: [
+                // شارة حالة الطابعة الحرارية
+                TextButton.icon(
+                  onPressed: () => _openRouteById('settings_printers'),
+                  icon: Icon(
+                    _printerBadge.autoPrintReceipt
+                        ? Icons.print_rounded
+                        : Icons.print_disabled_rounded,
+                    size: 18,
+                    color: _printerBadge.autoPrintReceipt
+                        ? Colors.tealAccent
+                        : Colors.white54,
+                  ),
+                  label: Text(
+                    '${_printerBadge.receiptPaperMm}mm',
+                    style: TextStyle(
+                      color: _printerBadge.autoPrintReceipt
+                          ? Colors.tealAccent
+                          : Colors.white54,
+                      fontSize: 12,
+                    ),
+                  ),
+                ),
+                // مزامنة يدوية سريعة
+                IconButton(
+                  tooltip: _t('مزامنة سحابية', 'Cloud Sync'),
+                  onPressed: _syncing ? null : _runSync,
+                  icon: _syncing
+                      ? const SizedBox(
+                          width: 17,
+                          height: 17,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Colors.cyanAccent,
+                          ),
+                        )
+                      : const Icon(
+                          Icons.sync_rounded,
+                          color: Colors.cyanAccent,
+                        ),
+                ),
+                // تبديل اللغة
+                TextButton(
+                  onPressed: _toggleLanguage,
+                  child: Text(
+                    _lc.isArabic ? 'EN' : 'عربي',
+                    style: const TextStyle(
+                      color: Colors.amberAccent,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                if (widget.onLogout != null)
+                  IconButton(
+                    tooltip: _t('تسجيل الخروج', 'Logout'),
+                    onPressed: widget.onLogout,
+                    icon: const Icon(
+                      Icons.logout_rounded,
+                      color: Colors.redAccent,
+                    ),
+                  ),
+              ],
+            ),
+            body: Row(
+              children: [
+                if (isWide) _buildSidebarContent(isDrawer: false),
+                Expanded(
                   child: Column(
                     children: [
-                      _buildTopBar(colors, isWide: isWide),
+                      _buildTabBar(),
                       Expanded(
-                        child: isWide
-                            ? Row(
-                                children: [
-                                  _buildSidebar(colors),
-                                  _buildWorkspace(colors, isWide: true),
-                                  if (_isBotOpen)
-                                    _buildBotPanel(
-                                      colors: colors,
-                                      onClose: () =>
-                                          setState(() => _isBotOpen = false),
-                                      onSend: _handleBotQuery,
-                                    ),
-                                ],
-                              )
-                            : Row(
-                                children: [
-                                  _buildWorkspace(colors, isWide: false),
-                                ],
-                              ),
+                        child: IndexedStack(
+                          index: _activeIndex,
+                          children: _openTabIds
+                              .map(_buildTabWidget)
+                              .toList(),
+                        ),
                       ),
                     ],
                   ),
                 ),
-              );
-            },
+              ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
-}
-
-class _BotChatMessage {
-  final bool fromBot;
-  final String text;
-
-  const _BotChatMessage({required this.fromBot, required this.text});
 }
