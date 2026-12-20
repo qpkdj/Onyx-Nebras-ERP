@@ -27,6 +27,10 @@ dependencies:
   path: any
   path_provider: any
 
+  # تصدير وطباعة تقارير PDF
+  pdf: any
+  printing: any
+
   # التشفير وروابط الدعم والتواصل
   crypto: any
   url_launcher: any
@@ -42,9 +46,8 @@ dev_dependencies:
 flutter:
   uses-material-design: true
 
-  # شعارات النظام (onyx_2.jpeg و owner_icon.jpeg) مسجّلة داخل packages/onyx_core/pubspec.yaml
-  # وتُحمّل مباشرة عبر: packages/onyx_core/lib/logo/onyx_2.jpeg
-  # إذا أضفت ملفات خاصة بهذا التطبيق فقط مستقبلاً، أزل علامة # وحدد المجلد:
+  # شعارات النظام مسجّلة داخل packages/onyx_core/pubspec.yaml.
+  # اختياري (لضمان خط عربي موحّد في PDF على كل أجهزة Android):
+  # ضع Cairo-Regular.ttf و Cairo-Bold.ttf داخل مجلد assets/fonts/ ثم أزل علامة # عن السطرين التاليين:
   # assets:
-  #   - assets/images/
   #   - assets/fonts/
