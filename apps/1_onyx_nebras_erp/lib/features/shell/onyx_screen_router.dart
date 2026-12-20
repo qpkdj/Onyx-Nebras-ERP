@@ -3,6 +3,7 @@ import '../../core/sync_engine/sync_engine.dart';
 import '../inventory/items_screen.dart';
 import '../permissions/staff_permissions_screen.dart';
 import '../pos_sales/pos_screen.dart';
+import '../settings/branches_screen.dart';
 import 'shell_models.dart';
 
 typedef PrintReceiptCallback = Future<void> Function(
@@ -54,6 +55,14 @@ Widget? buildOnyxScreen({
         staffSession: session,
         syncEngine: syncEngine,
         inquiryOnly: true,
+      );
+
+    case 'settings_branches':
+      return BranchesScreen(
+        key: const ValueKey('settings_branches'),
+        activationRecord: activation,
+        staffSession: session,
+        syncEngine: syncEngine,
       );
 
     case 'settings_permissions':
