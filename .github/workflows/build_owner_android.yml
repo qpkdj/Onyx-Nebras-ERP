@@ -34,6 +34,22 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Validate Supabase secrets
+        working-directory: .
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
+            echo "::error::Missing SUPABASE_URL or SUPABASE_ANON_KEY in GitHub Repository Secrets."
+            exit 1
+          fi
+          if [[ "$SUPABASE_URL" == *"/rest/v1"* ]] || [[ "$SUPABASE_URL" == */ ]]; then
+            echo "::error::SUPABASE_URL must be the base project URL without /rest/v1 or a trailing slash."
+            exit 1
+          fi
+
       - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
         with:
@@ -59,11 +75,25 @@ jobs:
 
       - name: Build Owner Android APK
         if: github.event.inputs.artifact_format != 'appbundle'
-        run: flutter build apk --release
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter build apk --release \
+            --dart-define="SUPABASE_URL=$SUPABASE_URL" \
+            --dart-define="SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
 
       - name: Build Owner Android AppBundle
         if: github.event.inputs.artifact_format == 'appbundle'
-        run: flutter build appbundle --release
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter build appbundle --release \
+            --dart-define="SUPABASE_URL=$SUPABASE_URL" \
+            --dart-define="SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
 
       - name: Upload Owner APK artifact
         if: github.event.inputs.artifact_format != 'appbundle'
