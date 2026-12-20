@@ -1,10 +1,10 @@
-name: Build Onyx Nebras ERP (Android & Windows)
+name: Build ERP (Android + Windows)
 
 on:
   workflow_dispatch:
     inputs:
       target:
-        description: 'المنصة المستهدفة للبناء'
+        description: 'المنصة المستهدفة لبناء نظام المستخدمين'
         required: true
         default: 'both'
         type: choice
@@ -12,23 +12,23 @@ on:
           - windows
           - android
           - both
-      android_format:
-        description: 'صيغة حزمة الأندرويد'
-        required: true
-        default: 'apk'
-        type: choice
-        options:
-          - apk
-          - appbundle
-
-concurrency:
-  group: onyx-erp-multi-build-${{ github.event.inputs.target || 'both' }}
-  cancel-in-progress: true
+  push:
+    branches: [main, master]
+    paths:
+      - '.github/workflows/build_erp_android_windows.yml'
+      - 'apps/1_onyx_nebras_erp/**'
+      - 'packages/onyx_core/**'
 
 jobs:
   build-windows:
-    if: github.event.inputs.target == 'windows' || github.event.inputs.target == 'both'
+    if: github.event.inputs.target == 'windows' || github.event.inputs.target == 'both' || github.event_name == 'push'
     runs-on: windows-latest
+    concurrency:
+      group: onyx-erp-windows-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: apps/1_onyx_nebras_erp
 
     steps:
       - name: Checkout repository
@@ -39,75 +39,58 @@ jobs:
         with:
           channel: stable
           cache: true
-          cache-key: 'flutter-erp-win-onyx-nebras'
+          cache-key: 'flutter-erp-win-v1'
 
-      - name: Detect project directory & ensure Windows platform
-        id: proj
+      - name: Verify ERP path and ensure Windows desktop platform
         shell: pwsh
         run: |
-          $dir = if (Test-Path "apps\1_onyx_nebras_erp\pubspec.yaml") {
-            "apps\1_onyx_nebras_erp"
-          } elseif (Test-Path "pubspec.yaml") {
-            "."
-          } else {
-            throw "pubspec.yaml not found"
+          if (-not (Test-Path "pubspec.yaml")) {
+            throw "pubspec.yaml not found in apps/1_onyx_nebras_erp"
           }
-          "dir=$dir" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
-          Push-Location $dir
           flutter config --enable-windows-desktop
           if (-not (Test-Path "windows")) {
             flutter create --platforms=windows .
           }
-          Pop-Location
 
       - name: Install dependencies
-        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
 
       - name: Build Windows release
-        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter build windows --release
 
-      - name: Verify and package Windows release into ZIP
+      - name: Verify EXE and DLLs and package ZIP
         shell: pwsh
         run: |
-          $projDir = "${{ steps.proj.outputs.dir }}"
-          $releaseDir = Join-Path $projDir "build\windows\x64\runner\Release"
-          if (-not (Test-Path -Path $releaseDir)) {
+          $releaseDir = Join-Path (Get-Location) "build\windows\x64\runner\Release"
+          if (-not (Test-Path $releaseDir)) {
             throw "Release directory not found: $releaseDir"
           }
-
-          $exeFiles = Get-ChildItem -Path $releaseDir -Filter "*.exe"
-          if ($exeFiles.Count -eq 0) {
-            throw "No .exe binary found inside $releaseDir"
+          $exeFiles = Get-ChildItem -Path $releaseDir -Filter "*.exe" -File
+          $dllFiles = Get-ChildItem -Path $releaseDir -Filter "*.dll" -File
+          if ($exeFiles.Count -eq 0 -or $dllFiles.Count -eq 0) {
+            throw "Missing EXE or DLL dependencies in $releaseDir"
           }
+          $zipPath = Join-Path (Get-Location) "build\Onyx-Nebras-ERP-Windows.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
+          Compress-Archive -Path (Join-Path $releaseDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
 
-          $dataDir = Join-Path $releaseDir "data"
-          if (-not (Test-Path -Path $dataDir)) {
-            throw "Flutter data assets folder missing in $releaseDir"
-          }
-
-          $zipPath = Join-Path $projDir "build\Onyx-Nebras-ERP-Windows.zip"
-          if (Test-Path -Path $zipPath) {
-            Remove-Item -Path $zipPath -Force
-          }
-
-          Compress-Archive -Path "$releaseDir\*" -DestinationPath $zipPath -CompressionLevel Optimal
-          Get-Item -Path $zipPath | Select-Object Name, Length
-
-      - name: Upload Windows artifact
+      - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-erp-windows-release
-          path: ${{ steps.proj.outputs.dir }}/build/Onyx-Nebras-ERP-Windows.zip
+          name: onyx-nebras-erp-windows-zip
+          path: apps/1_onyx_nebras_erp/build/Onyx-Nebras-ERP-Windows.zip
           if-no-files-found: error
-          overwrite: true
           retention-days: 14
 
   build-android:
-    if: github.event.inputs.target == 'android' || github.event.inputs.target == 'both'
+    if: github.event.inputs.target == 'android' || github.event.inputs.target == 'both' || github.event_name == 'push'
     runs-on: ubuntu-latest
+    concurrency:
+      group: onyx-erp-android-${{ github.ref }}
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: apps/1_onyx_nebras_erp
 
     steps:
       - name: Checkout repository
@@ -124,61 +107,25 @@ jobs:
         with:
           channel: stable
           cache: true
-          cache-key: 'flutter-erp-android-onyx-nebras'
-
-      - name: Detect project directory
-        id: proj
-        shell: bash
-        run: |
-          if [ -f "apps/1_onyx_nebras_erp/pubspec.yaml" ]; then
-            echo "dir=apps/1_onyx_nebras_erp" >> "$GITHUB_OUTPUT"
-          elif [ -f "pubspec.yaml" ]; then
-            echo "dir=." >> "$GITHUB_OUTPUT"
-          else
-            echo "pubspec.yaml not found" >&2
-            exit 1
-          fi
+          cache-key: 'flutter-erp-android-v1'
 
       - name: Ensure Android project files exist
-        working-directory: ${{ steps.proj.outputs.dir }}
-        shell: bash
         run: |
-          ls -la android/app/ || true
+          test -f pubspec.yaml
           if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
             flutter create --platforms=android .
           fi
-          test -f "android/app/build.gradle" || test -f "android/app/build.gradle.kts"
 
       - name: Install dependencies
-        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
 
       - name: Build Android APK
-        if: github.event.inputs.android_format != 'appbundle'
-        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter build apk --release
 
-      - name: Build Android AppBundle
-        if: github.event.inputs.android_format == 'appbundle'
-        working-directory: ${{ steps.proj.outputs.dir }}
-        run: flutter build appbundle --release
-
-      - name: Upload Android APK artifact
-        if: github.event.inputs.android_format != 'appbundle'
+      - name: Upload ERP Android APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: onyx-nebras-erp-android-apk
-          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          path: apps/1_onyx_nebras_erp/build/app/outputs/flutter-apk/app-release.apk
           if-no-files-found: error
-          overwrite: true
-          retention-days: 14
-
-      - name: Upload Android AAB artifact
-        if: github.event.inputs.android_format == 'appbundle'
-        uses: actions/upload-artifact@v4
-        with:
-          name: onyx-nebras-erp-android-aab
-          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/bundle/release/app-release.aab
-          if-no-files-found: error
-          overwrite: true
           retention-days: 14
