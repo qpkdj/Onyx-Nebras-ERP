@@ -59,6 +59,17 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure Android project files exist
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          ls -la android/app/ || true
+          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
+            echo "Missing android/app/build.gradle(.kts) -> generating Android platform..."
+            flutter create --platforms=android .
+          fi
+          test -f "android/app/build.gradle" || test -f "android/app/build.gradle.kts"
+
       - name: Install dependencies
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
