@@ -5,6 +5,7 @@ import '../partners/partners_screen.dart';
 import '../permissions/staff_permissions_screen.dart';
 import '../pos_sales/pos_screen.dart';
 import '../purchases/purchases_stock_screen.dart';
+import '../reports/reports_screen.dart';
 import '../settings/branches_screen.dart';
 import 'shell_models.dart';
 
@@ -23,6 +24,17 @@ Widget? buildOnyxScreen({
   required void Function(String routeId) openRouteById,
   PrintReceiptCallback? onPrintReceipt,
 }) {
+  Widget? reportRoute(String mode) {
+    if (!session.isManager && !session.canViewReports) return null;
+    return ReportsScreen(
+      key: ValueKey('report_$mode'),
+      activationRecord: activation,
+      staffSession: session,
+      syncEngine: syncEngine,
+      initialMode: mode,
+    );
+  }
+
   switch (item.routeId) {
     case 'pos_fast':
       return PosScreen(
@@ -104,6 +116,29 @@ Widget? buildOnyxScreen({
         inquiryOnly: true,
       );
 
+    // --- مركز التقارير ---
+    case 'report_by_item':
+      return reportRoute('by_item');
+    case 'report_by_group':
+      return reportRoute('by_group');
+    case 'report_by_supplier':
+      return reportRoute('by_supplier');
+    case 'report_by_customer':
+      return reportRoute('by_customer');
+    case 'report_by_invoices':
+      return reportRoute('by_invoices');
+    case 'report_by_stock_move':
+      return reportRoute('by_stock_move');
+    case 'report_by_expiry':
+      return reportRoute('by_expiry');
+    case 'report_by_reorder':
+      return reportRoute('by_reorder');
+    case 'report_cross_filter':
+      return reportRoute('cross_filter');
+    case 'report_financial':
+      return reportRoute('financial');
+
+    // --- الإعدادات ---
     case 'settings_branches':
       return BranchesScreen(
         key: const ValueKey('settings_branches'),
