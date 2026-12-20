@@ -1,0 +1,50 @@
+name: onyx_nebras_erp
+description: "نظام أونكس نبراس ERP المحاسبي والإداري متعدد القطاعات والفروع (Android & Windows)"
+publish_to: 'none'
+
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.3.0 <4.0.0'
+  flutter: '>=3.19.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # المكتبة المشتركة (التفعيل، استخراج HWID، إعدادات القطاعات، والشعارات)
+  onyx_core:
+    path: ../../packages/onyx_core
+
+  # السحابة والمزامنة
+  supabase_flutter: any
+
+  # قاعدة البيانات المحلية أوفلاين (Android & Windows)
+  sqflite: any
+  sqflite_common_ffi: any
+  path: any
+  path_provider: any
+
+  # التشفير وروابط الدعم والتواصل
+  crypto: any
+  url_launcher: any
+
+  # أيقونات إضافية
+  cupertino_icons: any
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: any
+
+flutter:
+  uses-material-design: true
+
+  # شعارات النظام (onyx_2.jpeg و owner_icon.jpeg) مسجّلة داخل packages/onyx_core/pubspec.yaml
+  # وتُحمّل مباشرة عبر: packages/onyx_core/lib/logo/onyx_2.jpeg
+  # إذا أضفت ملفات خاصة بهذا التطبيق فقط مستقبلاً، أزل علامة # وحدد المجلد:
+  # assets:
+  #   - assets/images/
+  #   - assets/fonts/
