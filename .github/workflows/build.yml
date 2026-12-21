@@ -170,9 +170,9 @@ jobs:
           flutter config --enable-windows-desktop
           flutter pub get
           $logPath = Join-Path $env:RUNNER_TEMP "analyze.txt"
-          dart analyze --no-fatal-infos --no-fatal-warnings 2>&1 | Tee-Object -FilePath $logPath | Out-Null
+          dart analyze --no-fatal-warnings 2>&1 | ForEach-Object { $_.ToString() } | Out-File -FilePath $logPath -Encoding utf8
           $analyzeExit = $LASTEXITCODE
-          $errs = @(Select-String -Path $logPath -Pattern '^\s*error\s*[-•]')
+          $errs = @(Select-String -Path $logPath -Pattern '^\s*error\s*[-\u2022]')
           Write-Host "=== DART ERRORS: $($errs.Count) ==="
           $errs | Select-Object -First 60 | ForEach-Object { Write-Host $_.Line }
           if ($errs.Count -gt 0) {
