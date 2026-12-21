@@ -1,192 +1,343 @@
-/// نموذج نتيجة تحليل رقم الهاتف وفصله عن رمز الدولة
-class ParsedPhoneNumber {
-  final String rawInput;
-  final String isoCode;
-  final String countryNameAr;
-  final String countryNameEn;
-  final String flagEmoji;
-  final String dialCode; // مثال: +967
-  final String nationalNumber; // بدون صفر بادئ إن وجد
-  final String e164; // مثال: +967735114406
-  final bool isValid;
-
-  const ParsedPhoneNumber({
-    required this.rawInput,
-    required this.isoCode,
-    required this.countryNameAr,
-    required this.countryNameEn,
-    required this.flagEmoji,
-    required this.dialCode,
-    required this.nationalNumber,
-    required this.e164,
-    required this.isValid,
-  });
-
-  Map<String, dynamic> toJson() => {
-        'raw_input': rawInput,
-        'iso_code': isoCode,
-        'country_name_ar': countryNameAr,
-        'country_name_en': countryNameEn,
-        'flag_emoji': flagEmoji,
-        'dial_code': dialCode,
-        'national_number': nationalNumber,
-        'e164': e164,
-        'is_valid': isValid,
-      };
-}
-
-class _CountryPhoneSpec {
+class CountryPhoneSpec {
   final String iso;
+  final String dialCode;
   final String nameAr;
   final String nameEn;
   final String flag;
-  final String dialCode;
   final int minLen;
   final int maxLen;
+  final List<String> mobilePrefixes;
 
-  const _CountryPhoneSpec({
+  const CountryPhoneSpec({
     required this.iso,
+    required this.dialCode,
     required this.nameAr,
     required this.nameEn,
     required this.flag,
-    required this.dialCode,
     required this.minLen,
     required this.maxLen,
+    this.mobilePrefixes = const <String>[],
   });
 }
 
-/// محلل ذكي لأرقام الهواتف في منظومة أونكس نبراس
-/// يدعم اللصق المباشر، تحويل الأرقام العربية/الفارسية، فصل المفتاح، والتحقق من التطابق
+class ParsedPhoneResult {
+  final String raw;
+  final String digits;
+  final String e164;
+  final String national;
+  final String? iso;
+  final String? dialCode;
+  final String? countryNameAr;
+  final String? countryNameEn;
+  final String? flag;
+  final bool isValid;
+  final bool isLikelyMobile;
+  final String? error;
+
+  const ParsedPhoneResult({
+    required this.raw,
+    required this.digits,
+    required this.e164,
+    required this.national,
+    required this.iso,
+    required this.dialCode,
+    required this.countryNameAr,
+    required this.countryNameEn,
+    required this.flag,
+    required this.isValid,
+    required this.isLikelyMobile,
+    this.error,
+  });
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+        'raw': raw,
+        'digits': digits,
+        'e164': e164,
+        'national': national,
+        'iso': iso,
+        'dial_code': dialCode,
+        'country_name_ar': countryNameAr,
+        'country_name_en': countryNameEn,
+        'flag': flag,
+        'is_valid': isValid,
+        'is_likely_mobile': isLikelyMobile,
+        'error': error,
+      };
+}
+
 class PhoneSmartParser {
   PhoneSmartParser._();
 
-  static const List<_CountryPhoneSpec> _countries = [
-    _CountryPhoneSpec(iso: 'YE', nameAr: 'اليمن', nameEn: 'Yemen', flag: '🇾🇪', dialCode: '+967', minLen: 9, maxLen: 9),
-    _CountryPhoneSpec(iso: 'SA', nameAr: 'السعودية', nameEn: 'Saudi Arabia', flag: '🇸🇦', dialCode: '+966', minLen: 9, maxLen: 9),
-    _CountryPhoneSpec(iso: 'AE', nameAr: 'الإمارات', nameEn: 'UAE', flag: '🇦🇪', dialCode: '+971', minLen: 9, maxLen: 9),
-    _CountryPhoneSpec(iso: 'QA', nameAr: 'قطر', nameEn: 'Qatar', flag: '🇶🇦', dialCode: '+974', minLen: 8, maxLen: 8),
-    _CountryPhoneSpec(iso: 'KW', nameAr: 'الكويت', nameEn: 'Kuwait', flag: '🇰🇼', dialCode: '+965', minLen: 8, maxLen: 8),
-    _CountryPhoneSpec(iso: 'BH', nameAr: 'البحرين', nameEn: 'Bahrain', flag: '🇧🇭', dialCode: '+973', minLen: 8, maxLen: 8),
-    _CountryPhoneSpec(iso: 'OM', nameAr: 'عُمان', nameEn: 'Oman', flag: '🇴🇲', dialCode: '+968', minLen: 8, maxLen: 8),
-    _CountryPhoneSpec(iso: 'EG', nameAr: 'مصر', nameEn: 'Egypt', flag: '🇪🇬', dialCode: '+20', minLen: 10, maxLen: 11),
-    _CountryPhoneSpec(iso: 'JO', nameAr: 'الأردن', nameEn: 'Jordan', flag: '🇯🇴', dialCode: '+962', minLen: 9, maxLen: 9),
-    _CountryPhoneSpec(iso: 'IQ', nameAr: 'العراق', nameEn: 'Iraq', flag: '🇮🇶', dialCode: '+964', minLen: 10, maxLen: 10),
-    _CountryPhoneSpec(iso: 'TR', nameAr: 'تركيا', nameEn: 'Turkey', flag: '🇹🇷', dialCode: '+90', minLen: 10, maxLen: 10),
-    _CountryPhoneSpec(iso: 'US', nameAr: 'الولايات المتحدة', nameEn: 'United States', flag: '🇺🇸', dialCode: '+1', minLen: 10, maxLen: 10),
+  static const List<CountryPhoneSpec> countries = <CountryPhoneSpec>[
+    CountryPhoneSpec(
+      iso: 'YE',
+      dialCode: '967',
+      nameAr: 'اليمن',
+      nameEn: 'Yemen',
+      flag: '🇾🇪',
+      minLen: 7,
+      maxLen: 9,
+      mobilePrefixes: <String>['70', '71', '73', '77', '78'],
+    ),
+    CountryPhoneSpec(
+      iso: 'SA',
+      dialCode: '966',
+      nameAr: 'السعودية',
+      nameEn: 'Saudi Arabia',
+      flag: '🇸🇦',
+      minLen: 9,
+      maxLen: 9,
+      mobilePrefixes: <String>['50', '53', '54', '55', '56', '57', '58', '59'],
+    ),
+    CountryPhoneSpec(
+      iso: 'AE',
+      dialCode: '971',
+      nameAr: 'الإمارات',
+      nameEn: 'United Arab Emirates',
+      flag: '🇦🇪',
+      minLen: 9,
+      maxLen: 9,
+      mobilePrefixes: <String>['50', '52', '54', '55', '56', '58'],
+    ),
+    CountryPhoneSpec(
+      iso: 'OM',
+      dialCode: '968',
+      nameAr: 'عُمان',
+      nameEn: 'Oman',
+      flag: '🇴🇲',
+      minLen: 8,
+      maxLen: 8,
+      mobilePrefixes: <String>['71', '72', '78', '79', '91', '92', '93', '94', '95', '96', '97', '98', '99'],
+    ),
+    CountryPhoneSpec(
+      iso: 'QA',
+      dialCode: '974',
+      nameAr: 'قطر',
+      nameEn: 'Qatar',
+      flag: '🇶🇦',
+      minLen: 8,
+      maxLen: 8,
+      mobilePrefixes: <String>['33', '50', '55', '66', '70', '74', '77'],
+    ),
+    CountryPhoneSpec(
+      iso: 'KW',
+      dialCode: '965',
+      nameAr: 'الكويت',
+      nameEn: 'Kuwait',
+      flag: '🇰🇼',
+      minLen: 8,
+      maxLen: 8,
+      mobilePrefixes: <String>['5', '6', '9'],
+    ),
+    CountryPhoneSpec(
+      iso: 'BH',
+      dialCode: '973',
+      nameAr: 'البحرين',
+      nameEn: 'Bahrain',
+      flag: '🇧🇭',
+      minLen: 8,
+      maxLen: 8,
+      mobilePrefixes: <String>['3', '6'],
+    ),
+    CountryPhoneSpec(
+      iso: 'EG',
+      dialCode: '20',
+      nameAr: 'مصر',
+      nameEn: 'Egypt',
+      flag: '🇪🇬',
+      minLen: 10,
+      maxLen: 10,
+      mobilePrefixes: <String>['10', '11', '12', '15'],
+    ),
+    CountryPhoneSpec(
+      iso: 'JO',
+      dialCode: '962',
+      nameAr: 'الأردن',
+      nameEn: 'Jordan',
+      flag: '🇯🇴',
+      minLen: 9,
+      maxLen: 9,
+      mobilePrefixes: <String>['77', '78', '79'],
+    ),
+    CountryPhoneSpec(
+      iso: 'IQ',
+      dialCode: '964',
+      nameAr: 'العراق',
+      nameEn: 'Iraq',
+      flag: '🇮🇶',
+      minLen: 10,
+      maxLen: 10,
+      mobilePrefixes: <String>['75', '77', '78', '79'],
+    ),
+    CountryPhoneSpec(
+      iso: 'TR',
+      dialCode: '90',
+      nameAr: 'تركيا',
+      nameEn: 'Turkey',
+      flag: '🇹🇷',
+      minLen: 10,
+      maxLen: 10,
+      mobilePrefixes: <String>['5'],
+    ),
+    CountryPhoneSpec(
+      iso: 'US',
+      dialCode: '1',
+      nameAr: 'الولايات المتحدة',
+      nameEn: 'United States',
+      flag: '🇺🇸',
+      minLen: 10,
+      maxLen: 10,
+      mobilePrefixes: const <String>[],
+    ),
   ];
 
-  static List> get supportedCountries => _countries
-      .map((c) => {
-            'iso': c.iso,
-            'name_ar': c.nameAr,
-            'name_en': c.nameEn,
-            'flag': c.flag,
-            'dial_code': c.dialCode,
-          })
-      .toList();
-
-  /// تحويل الأرقام العربية الشرقية والفارسية إلى أرقام لاتينية وتنظيف الرموز
-  static String normalizeDigits(String input) {
-    const map = {
-      '٠': '0', '١': '1', '٢': '2', '٣': '3', '٤': '4',
-      '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
-      '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
-      '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
-    };
-    final buffer = StringBuffer();
-    for (final ch in input.runes) {
-      final s = String.fromCharCode(ch);
-      buffer.write(map[s] ?? s);
+  static CountryPhoneSpec? findByIso(String? iso) {
+    if (iso == null || iso.trim().isEmpty) return null;
+    final target = iso.trim().toUpperCase();
+    for (final CountryPhoneSpec spec in countries) {
+      if (spec.iso == target) return spec;
     }
-    return buffer.toString().trim();
+    return null;
   }
 
-  /// تحليل رقم الهاتف مع إمكانية فرض دولة افتراضية عند غياب المفتاح الدولي
-  static ParsedPhoneNumber parse(
-    String input, {
-    String defaultIso = 'YE',
-  }) {
-    final normalized = normalizeDigits(input);
-    var digitsOnly = normalized.replaceAll(RegExp(r'[^0-9]'), '');
-
-    if (digitsOnly.startsWith('00')) {
-      digitsOnly = digitsOnly.substring(2);
-    }
-
-    _CountryPhoneSpec? matched;
-    String national = digitsOnly;
-
-    // مطابقة أطول مفتاح دولة أولاً لتجنب الالتباس (مثل +967 vs +96)
-    final sorted = List<_CountryPhoneSpec>.from(_countries)
-      ..sort((a, b) => b.dialCode.length.compareTo(a.dialCode.length));
-
-    for (final c in sorted) {
-      final codeDigits = c.dialCode.replaceAll('+', '');
-      if (normalized.startsWith(c.dialCode) ||
-          (digitsOnly.startsWith(codeDigits) &&
-              digitsOnly.length >= codeDigits.length + c.minLen - 1)) {
-        matched = c;
-        national = digitsOnly.substring(codeDigits.length);
-        break;
+  static String normalizeDigits(String input) {
+    final StringBuffer buffer = StringBuffer();
+    for (final int rune in input.runes) {
+      final String ch = String.fromCharCode(rune);
+      // الأرقام العربية الشرقية (٠-٩)
+      if (rune >= 0x0660 && rune <= 0x0669) {
+        buffer.write(rune - 0x0660);
+        continue;
+      }
+      // الأرقام الفارسية/الأردية (۰-۹)
+      if (rune >= 0x06F0 && rune <= 0x06F9) {
+        buffer.write(rune - 0x06F0);
+        continue;
+      }
+      // الأرقام اللاتينية (0-9)
+      if (rune >= 0x0030 && rune <= 0x0039) {
+        buffer.write(ch);
       }
     }
+    return buffer.toString();
+  }
 
-    matched ??= _countries.firstWhere(
-      (c) => c.iso == defaultIso.toUpperCase(),
-      orElse: () => _countries.first,
-    );
-
-    // إزالة الصفر المحلي البادئ إن وجد
-    while (national.startsWith('0') && national.length > matched.minLen) {
-      national = national.substring(1);
+  static ParsedPhoneResult parse(
+    String rawInput, {
+    String defaultIso = 'YE',
+  }) {
+    final String trimmed = rawInput.trim();
+    if (trimmed.isEmpty) {
+      return const ParsedPhoneResult(
+        raw: '',
+        digits: '',
+        e164: '',
+        national: '',
+        iso: null,
+        dialCode: null,
+        countryNameAr: null,
+        countryNameEn: null,
+        flag: null,
+        isValid: false,
+        isLikelyMobile: false,
+        error: 'empty_phone',
+      );
     }
-    if (national.startsWith('0') && matched.iso == 'YE' && national.length == 10) {
-      national = national.substring(1);
+
+    String digits = normalizeDigits(trimmed);
+    if (digits.startsWith('00') && digits.length > 4) {
+      digits = digits.substring(2);
     }
 
-    final isValid = national.length >= matched.minLen &&
-        national.length <= matched.maxLen &&
-        RegExp(r'^[0-9]+$').hasMatch(national);
+    final bool hadExplicitPlus = trimmed.startsWith('+') || trimmed.startsWith('00');
+    final CountryPhoneSpec? fallbackSpec = findByIso(defaultIso);
 
-    final e164 = '${matched.dialCode}$national';
+    CountryPhoneSpec? matchedSpec;
+    String nationalDigits = digits;
 
-    return ParsedPhoneNumber(
-      rawInput: input,
-      isoCode: matched.iso,
-      countryNameAr: matched.nameAr,
-      countryNameEn: matched.nameEn,
-      flagEmoji: matched.flag,
-      dialCode: matched.dialCode,
-      nationalNumber: national,
-      e164: e164,
-      isValid: isValid,
+    if (hadExplicitPlus) {
+      matchedSpec = _matchDialCode(digits);
+      if (matchedSpec != null) {
+        nationalDigits = digits.substring(matchedSpec.dialCode.length);
+      }
+    } else if (fallbackSpec != null &&
+        digits.startsWith(fallbackSpec.dialCode) &&
+        digits.length > fallbackSpec.maxLen) {
+      matchedSpec = fallbackSpec;
+      nationalDigits = digits.substring(fallbackSpec.dialCode.length);
+    } else {
+      matchedSpec = fallbackSpec;
+      nationalDigits = _stripLeadingTrunkZero(digits);
+    }
+
+    if (matchedSpec == null) {
+      final bool validGeneric = digits.length >= 7 && digits.length <= 15;
+      return ParsedPhoneResult(
+        raw: trimmed,
+        digits: digits,
+        e164: validGeneric ? '+$digits' : '',
+        national: nationalDigits,
+        iso: null,
+        dialCode: null,
+        countryNameAr: null,
+        countryNameEn: null,
+        flag: null,
+        isValid: validGeneric,
+        isLikelyMobile: false,
+        error: validGeneric ? null : 'invalid_length',
+      );
+    }
+
+    final CountryPhoneSpec spec = matchedSpec;
+    final bool validLength =
+        nationalDigits.length >= spec.minLen && nationalDigits.length <= spec.maxLen;
+    final bool likelyMobile = _isLikelyMobile(spec, nationalDigits);
+    final String e164 = '${spec.dialCode}$nationalDigits';
+
+    return ParsedPhoneResult(
+      raw: trimmed,
+      digits: digits,
+      e164: validLength ? '+$e164' : '',
+      national: nationalDigits,
+      iso: spec.iso,
+      dialCode: spec.dialCode,
+      countryNameAr: spec.nameAr,
+      countryNameEn: spec.nameEn,
+      flag: spec.flag,
+      isValid: validLength,
+      isLikelyMobile: likelyMobile,
+      error: validLength ? null : 'invalid_length',
     );
   }
 
-  /// التحقق من تطابق رقمين بعد توحيدهما إلى صيغة E.164
-  static bool areMatching(
-    String first,
-    String second, {
-    String defaultIso = 'YE',
-  }) {
-    final a = parse(first, defaultIso: defaultIso);
-    final b = parse(second, defaultIso: defaultIso);
-    if (a.nationalNumber.isEmpty || b.nationalNumber.isEmpty) return false;
-    return a.e164 == b.e164;
+  static CountryPhoneSpec? _matchDialCode(String digits) {
+    final List<CountryPhoneSpec> sorted = List<CountryPhoneSpec>.from(countries)
+      ..sort((a, b) => b.dialCode.length.compareTo(a.dialCode.length));
+
+    for (final CountryPhoneSpec spec in sorted) {
+      if (digits.startsWith(spec.dialCode)) {
+        final String rest = digits.substring(spec.dialCode.length);
+        if (rest.length >= spec.minLen && rest.length <= spec.maxLen + 2) {
+          return spec;
+        }
+      }
+    }
+    return null;
   }
 
-  /// توليد رابط واتساب مباشر (wa.me) إذا كان الرقم صالحاً
-  static String? buildWhatsAppUrl(
-    String phone, {
-    String defaultIso = 'YE',
-    String? message,
-  }) {
-    final parsed = parse(phone, defaultIso: defaultIso);
-    if (!parsed.isValid) return null;
-    final cleanNumber = parsed.e164.replaceAll('+', '');
-    if (message == null || message.trim().isEmpty) {
-      return 'https://wa.me/$cleanNumber';
+  static String _stripLeadingTrunkZero(String digits) {
+    String current = digits;
+    while (current.startsWith('0') && current.length > 1) {
+      current = current.substring(1);
     }
-    return 'https://wa.me/$cleanNumber?text=${Uri.encodeComponent(message.trim())}';
+    return current;
+  }
+
+  static bool _isLikelyMobile(CountryPhoneSpec spec, String national) {
+    if (national.isEmpty || spec.mobilePrefixes.isEmpty) return false;
+    for (final String prefix in spec.mobilePrefixes) {
+      if (national.startsWith(prefix)) return true;
+    }
+    return false;
   }
 }
