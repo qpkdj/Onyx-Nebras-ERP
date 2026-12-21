@@ -1,42 +1,28 @@
-name: Build ERP (Android + Windows)
+name: Build Onyx Nebras ERP (Android & Windows)
 
 on:
   workflow_dispatch:
-    inputs:
-      target:
-        description: 'المنصة المستهدفة لبناء نظام المستخدمين'
-        required: true
-        default: 'both'
-        type: choice
-        options:
-          - windows
-          - android
-          - both
   push:
-    branches: [main, master]
-    paths:
-      - '.github/workflows/build_erp_android_windows.yml'
-      - 'apps/1_onyx_nebras_erp/**'
-      - 'packages/onyx_core/**'
+    branches: [main]
 
 jobs:
   build-windows:
-    if: github.event.inputs.target == 'windows' || github.event.inputs.target == 'both' || github.event_name == 'push'
     runs-on: windows-latest
-    concurrency:
-      group: onyx-erp-windows-${{ github.ref }}
-      cancel-in-progress: false
     defaults:
       run:
-        working-directory: apps/1_onyx_nebras_erp
+        shell: pwsh
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
       - name: Validate Supabase secrets
-        working-directory: .
-        shell: pwsh
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
@@ -44,132 +30,73 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:SUPABASE_URL) -or [string]::IsNullOrWhiteSpace($env:SUPABASE_ANON_KEY)) {
             throw "Missing SUPABASE_URL or SUPABASE_ANON_KEY in GitHub Repository Secrets."
           }
-          if ($env:SUPABASE_URL -like "*/rest/v1*" -or $env:SUPABASE_URL.EndsWith("/")) {
-            throw "SUPABASE_URL must be the base project URL without /rest/v1 or a trailing slash."
+          $cleanUrl = $env:SUPABASE_URL.Trim().TrimEnd('/')
+          if ($cleanUrl -notmatch '^https://[a-z0-9-]+\.supabase\.co$') {
+            throw "SUPABASE_URL must look like https://<project-ref>.supabase.co without trailing paths."
           }
+          "SUPABASE_URL_HOST=$((([Uri]$cleanUrl).Host))" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SUPABASE_ANON_KEY_LEN=$($env:SUPABASE_ANON_KEY.Trim().Length)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "Supabase secrets validated (host: $env:SUPABASE_URL_HOST, key_len: $env:SUPABASE_ANON_KEY_LEN)."
 
-      - name: Setup Flutter SDK
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
-          cache-key: 'flutter-erp-win-v1'
-
-      - name: Verify ERP path and ensure Windows desktop platform
-        shell: pwsh
+      - name: Install dependencies and analyze
+        working-directory: apps/1_onyx_nebras_erp
         run: |
-          if (-not (Test-Path "pubspec.yaml")) {
-            throw "pubspec.yaml not found in apps/1_onyx_nebras_erp"
-          }
-          flutter config --enable-windows-desktop
-          if (-not (Test-Path "windows")) {
-            flutter create --platforms=windows .
-          }
-
-      - name: Install dependencies
-        run: flutter pub get
+          flutter pub get
+          dart analyze
 
       - name: Build Windows release
-        shell: pwsh
+        working-directory: apps/1_onyx_nebras_erp
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
+          $url = $env:SUPABASE_URL.Trim().TrimEnd('/')
+          $key = $env:SUPABASE_ANON_KEY.Trim()
           flutter build windows --release `
-            --dart-define="SUPABASE_URL=$env:SUPABASE_URL" `
-            --dart-define="SUPABASE_ANON_KEY=$env:SUPABASE_ANON_KEY"
+            --dart-define=SUPABASE_URL=$url `
+            --dart-define=SUPABASE_ANON_KEY=$key
 
-      - name: Verify EXE and DLLs and package ZIP
-        shell: pwsh
-        run: |
-          $releaseDir = Join-Path (Get-Location) "build\windows\x64\runner\Release"
-          if (-not (Test-Path $releaseDir)) {
-            throw "Release directory not found: $releaseDir"
-          }
-          $exeFiles = Get-ChildItem -Path $releaseDir -Filter "*.exe" -File
-          $dllFiles = Get-ChildItem -Path $releaseDir -Filter "*.dll" -File
-          if ($exeFiles.Count -eq 0 -or $dllFiles.Count -eq 0) {
-            throw "Missing EXE or DLL dependencies in $releaseDir"
-          }
-          $zipPath = Join-Path (Get-Location) "build\Onyx-Nebras-ERP-Windows.zip"
-          if (Test-Path $zipPath) { Remove-Item $zipPath -Force }
-          Compress-Archive -Path (Join-Path $releaseDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
-
-      - name: Upload Windows ZIP artifact
+      - name: Upload Windows artifact
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-erp-windows-zip
-          path: apps/1_onyx_nebras_erp/build/Onyx-Nebras-ERP-Windows.zip
-          if-no-files-found: error
-          retention-days: 14
+          name: onyx-nebras-erp-windows-release
+          path: apps/1_onyx_nebras_erp/build/windows/x64/runner/Release/
 
   build-android:
-    if: github.event.inputs.target == 'android' || github.event.inputs.target == 'both' || github.event_name == 'push'
     runs-on: ubuntu-latest
-    concurrency:
-      group: onyx-erp-android-${{ github.ref }}
-      cancel-in-progress: false
-    defaults:
-      run:
-        working-directory: apps/1_onyx_nebras_erp
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Validate Supabase secrets
-        working-directory: .
-        shell: bash
-        env:
-          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
-        run: |
-          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ]; then
-            echo "::error::Missing SUPABASE_URL or SUPABASE_ANON_KEY in GitHub Repository Secrets."
-            exit 1
-          fi
-          if [[ "$SUPABASE_URL" == *"/rest/v1"* ]] || [[ "$SUPABASE_URL" == */ ]]; then
-            echo "::error::SUPABASE_URL must be the base project URL without /rest/v1 or a trailing slash."
-            exit 1
-          fi
-
-      - name: Setup Java (JDK 17)
+      - name: Setup Java & Flutter
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Flutter SDK
-        uses: subosito/flutter-action@v2
+      - uses: subosito/flutter-action@v2
         with:
           channel: stable
           cache: true
-          cache-key: 'flutter-erp-android-v1'
 
-      - name: Ensure Android project files exist
-        run: |
-          test -f pubspec.yaml
-          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
-            flutter create --platforms=android .
-          fi
-
-      - name: Install dependencies
-        run: flutter pub get
-
-      - name: Build Android APK
-        shell: bash
+      - name: Validate Supabase secrets
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
         run: |
-          flutter build apk --release \
-            --dart-define="SUPABASE_URL=$SUPABASE_URL" \
-            --dart-define="SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
+          if [ -z "${SUPABASE_URL:-}" ] || [ -z "${SUPABASE_ANON_KEY:-}" ]; then
+            echo "Missing SUPABASE_URL or SUPABASE_ANON_KEY in GitHub Repository Secrets."
+            exit 1
+          fi
+          CLEAN_URL="${SUPABASE_URL%/}"
+          echo "SUPABASE_URL_CLEAN=$CLEAN_URL" >> "$GITHUB_ENV"
+          echo "Supabase secrets OK (key length: ${#SUPABASE_ANON_KEY})"
 
-      - name: Upload ERP Android APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: onyx-nebras-erp-android-apk
-          path: apps/1_onyx_nebras_erp/build/app/outputs/flutter-apk/app-release.apk
-          if-no-files-found: error
-          retention-days: 14
+      - name: Build Android APK release
+        working-directory: apps/1_onyx_nebras_erp
+        env:
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          flutter pub get
+          flutter build apk --release \
+            --dart-define="SUPABASE_URL=${SUPABASE_URL_CLEAN}" \
+            --dart-define="SUPABASE_ANON_KEY=${SUPABASE_ANON_KEY}"
