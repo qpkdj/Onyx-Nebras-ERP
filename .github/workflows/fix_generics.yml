@@ -1,0 +1,82 @@
+name: Fix Stripped Generics
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  fix-and-analyze:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Restore stripped Map generics
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+
+          root = pathlib.Path("apps/1_onyx_nebras_erp/lib")
+          LT = chr(60)
+          GT = chr(62)
+          MAP_TAG = LT + "Map" + LT + "String, dynamic" + GT
+
+          p_list_double = re.compile(r"\bList" + re.escape(GT + GT))
+          p_generic = re.compile(
+              r"\b(Future|List|ValueChanged|Set|Iterable|Stream)(\??)" + re.escape(GT)
+          )
+          p_str_dyn_lit = re.compile(
+              r"(?<!Map)" + re.escape(LT) + r"String,\s*dynamic" + re.escape(GT + GT) + r"\["
+          )
+          p_list_lit = re.compile(r"(?<![A-Za-z0-9_=>])" + re.escape(GT) + r"\[")
+          p_cast = re.compile(r"\.cast" + re.escape(GT) + r"\(")
+
+          changed = 0
+          for path in sorted(root.rglob("*.dart")):
+              text = path.read_text(encoding="utf-8")
+              orig = text
+
+              text = p_list_double.sub("List" + MAP_TAG + GT + GT, text)
+              text = p_generic.sub(
+                  lambda m: m.group(1) + MAP_TAG + m.group(2) + GT, text
+              )
+              text = p_str_dyn_lit.sub(MAP_TAG + GT + "[", text)
+              text = p_list_lit.sub(MAP_TAG + GT + "[", text)
+              text = p_cast.sub(".cast" + MAP_TAG + GT + "(", text)
+
+              if text != orig:
+                  path.write_text(text, encoding="utf-8", newline="\n")
+                  print(f"Fixed: {path}")
+                  changed += 1
+
+          print(f"Total files fixed: {changed}")
+          EOF
+
+      - name: Commit and push fixed files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add apps/1_onyx_nebras_erp/lib
+          if git diff --cached --quiet; then
+            echo "No changes needed."
+          else
+            git commit -m "fix: restore stripped Map generics"
+            git push
+          fi
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Run dart analyze
+        working-directory: apps/1_onyx_nebras_erp
+        run: |
+          flutter pub get
+          dart analyze
