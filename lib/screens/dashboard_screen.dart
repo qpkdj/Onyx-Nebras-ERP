@@ -13,31 +13,42 @@ import 'settings_screen.dart';
 import 'login_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
-  const DashboardScreen({super.key});
+  final Map currentUser;
+
+  const DashboardScreen({super.key, required this.currentUser});
 
   @override
   State<DashboardScreen> createState() => _DashboardScreenState();
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
-  int _selectedIndex = 0;
+  int _selectedId = 0;
   double _salesTotal = 0;
   double _expensesTotal = 0;
   double _profitTotal = 0;
   double _cashTotal = 0;
   List _recentInvoices = [];
 
-  final _menuItems = [
-    {'title': 'لوحة التحكم', 'icon': Icons.dashboard_rounded},
-    {'title': 'الحسابات العامة', 'icon': Icons.account_balance_wallet_rounded},
-    {'title': 'المبيعات ونقطة البيع', 'icon': Icons.point_of_sale_rounded},
-    {'title': 'المشتريات والموردين', 'icon': Icons.shopping_bag_rounded},
-    {'title': 'المخازن والباركود', 'icon': Icons.inventory_2_rounded},
-    {'title': 'الخزينة والبنوك', 'icon': Icons.account_balance_rounded},
-    {'title': 'التقارير والعملات', 'icon': Icons.analytics_rounded},
-    {'title': 'إدارة المستخدمين', 'icon': Icons.badge_rounded},
-    {'title': 'الإعدادات والترخيص', 'icon': Icons.tune_rounded},
-  ];
+  bool _hasPerm(String key) {
+    final val = widget.currentUser[key];
+    return val == 1 || val == true || '$val' == '1';
+  }
+
+  List get _allowedMenuItems {
+    final isAdmin = '${widget.currentUser['role']}' == 'مدير نظام';
+    final all = [
+      {'id': 0, 'title': 'لوحة التحكم', 'icon': Icons.dashboard_rounded, 'show': true},
+      {'id': 1, 'title': 'الحسابات العامة', 'icon': Icons.account_balance_wallet_rounded, 'show': isAdmin || _hasPerm('p_reports')},
+      {'id': 2, 'title': 'المبيعات ونقطة البيع', 'icon': Icons.point_of_sale_rounded, 'show': isAdmin || _hasPerm('p_sales')},
+      {'id': 3, 'title': 'المشتريات والموردين', 'icon': Icons.shopping_bag_rounded, 'show': isAdmin || _hasPerm('p_purchases')},
+      {'id': 4, 'title': 'المخازن والباركود', 'icon': Icons.inventory_2_rounded, 'show': isAdmin || _hasPerm('p_inventory')},
+      {'id': 5, 'title': 'الخزينة والبنوك', 'icon': Icons.account_balance_rounded, 'show': isAdmin || _hasPerm('p_sales') || _hasPerm('p_reports')},
+      {'id': 6, 'title': 'التقارير والعملات', 'icon': Icons.analytics_rounded, 'show': isAdmin || _hasPerm('p_reports')},
+      {'id': 7, 'title': 'إدارة المستخدمين', 'icon': Icons.badge_rounded, 'show': isAdmin || _hasPerm('p_settings')},
+      {'id': 8, 'title': 'الإعدادات والترخيص', 'icon': Icons.tune_rounded, 'show': isAdmin || _hasPerm('p_settings')},
+    ];
+    return all.where((item) => item['show'] == true).toList();
+  }
 
   @override
   void initState() {
@@ -99,7 +110,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildActiveScreen(bool isWide) {
-    switch (_selectedIndex) {
+    switch (_selectedId) {
       case 1:
         return const AccountsScreen();
       case 2:
@@ -155,6 +166,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildSidebar({required bool isDrawer}) {
+    final menuItems = _allowedMenuItems;
+    final userName = '${widget.currentUser['name'] ?? 'مستخدم'}';
+    final userRole = '${widget.currentUser['role'] ?? 'صلاحية مخصصة'}';
+
     return Container(
       decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
       child: Column(
@@ -204,10 +219,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Expanded(
             child: ListView.builder(
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              itemCount: _menuItems.length,
+              itemCount: menuItems.length,
               itemBuilder: (context, index) {
-                final item = _menuItems[index];
-                final isSelected = index == _selectedIndex;
+                final item = menuItems[index] as Map;
+                final int id = item['id'] as int;
+                final isSelected = id == _selectedId;
                 return AnimatedContainer(
                   duration: const Duration(milliseconds: 180),
                   margin: const EdgeInsets.symmetric(vertical: 3),
@@ -233,8 +249,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       ),
                     ),
                     onTap: () {
-                      setState(() => _selectedIndex = index);
-                      if (index == 0) _loadDashboard();
+                      setState(() => _selectedId = id);
+                      if (id == 0) _loadDashboard();
                       if (isDrawer) Navigator.pop(context);
                     },
                   ),
@@ -259,12 +275,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: const Icon(Icons.person_rounded, color: AppTheme.sidebarBg, size: 22),
                 ),
                 const SizedBox(width: 10),
-                const Expanded(
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('المدير المالي', style: TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold)),
-                      Text('متصل • Offline-First', style: TextStyle(color: Color(0xFF56D4A5), fontSize: 10)),
+                      Text(userName, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.bold)),
+                      Text(userRole, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Color(0xFF56D4A5), fontSize: 10)),
                     ],
                   ),
                 ),
@@ -282,6 +298,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildTopBar(bool isWide) {
+    final isAdmin = '${widget.currentUser['role']}' == 'مدير نظام';
+    final canSales = isAdmin || _hasPerm('p_sales');
+    final canTreasury = isAdmin || _hasPerm('p_sales') || _hasPerm('p_reports');
+
     return Container(
       height: 70,
       padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -319,12 +339,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           ),
           if (isWide) ...[
-            const SizedBox(width: 16),
-            _quickTopPill('فاتورة مبيعات', Icons.add_rounded, AppTheme.primaryTeal, () => setState(() => _selectedIndex = 2)),
-            const SizedBox(width: 8),
-            _quickTopPill('سند قبض', Icons.arrow_downward_rounded, AppTheme.successGreen, () => setState(() => _selectedIndex = 5)),
-            const SizedBox(width: 8),
-            _quickTopPill('سند صرف', Icons.arrow_upward_rounded, AppTheme.dangerRed, () => setState(() => _selectedIndex = 5)),
+            if (canSales) ...[
+              const SizedBox(width: 16),
+              _quickTopPill('فاتورة مبيعات', Icons.add_rounded, AppTheme.primaryTeal, () => setState(() => _selectedId = 2)),
+            ],
+            if (canTreasury) ...[
+              const SizedBox(width: 8),
+              _quickTopPill('سند قبض', Icons.arrow_downward_rounded, AppTheme.successGreen, () => setState(() => _selectedId = 5)),
+              const SizedBox(width: 8),
+              _quickTopPill('سند صرف', Icons.arrow_upward_rounded, AppTheme.dangerRed, () => setState(() => _selectedId = 5)),
+            ],
           ],
           const Spacer(),
           Container(
@@ -363,6 +387,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildDashboardContent(bool isWide) {
+    final userName = '${widget.currentUser['name'] ?? 'مستخدم'}';
+    final isAdmin = '${widget.currentUser['role']}' == 'مدير نظام';
+    final canSales = isAdmin || _hasPerm('p_sales');
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -380,20 +408,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text('مرحباً بك في Onyx Nebras Ultra ERP', style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800)),
+                    Text('مرحباً بك، $userName', style: const TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800)),
                     const SizedBox(height: 6),
                     Text('ملخص الأداء المالي الفوري • جميع العمليات تعمل محلياً بسرعة فائقة بدون إنترنت', style: TextStyle(color: Colors.white.withOpacity(0.85), fontSize: 13)),
                   ],
                 ),
               ),
-              if (isWide)
+              if (isWide && canSales)
                 ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: AppTheme.accentGold,
                     foregroundColor: AppTheme.sidebarBg,
                     padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
                   ),
-                  onPressed: () => setState(() => _selectedIndex = 2),
+                  onPressed: () => setState(() => _selectedId = 2),
                   icon: const Icon(Icons.point_of_sale_rounded, size: 18),
                   label: const Text('فتح نقطة البيع (POS)', style: TextStyle(fontWeight: FontWeight.bold)),
                 ),
@@ -582,7 +610,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               const Text('آخر العمليات والفواتير', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
-              TextButton(onPressed: () => setState(() => _selectedIndex = 2), child: const Text('عرض الكل')),
+              if ('${widget.currentUser['role']}' == 'مدير نظام' || _hasPerm('p_sales'))
+                TextButton(onPressed: () => setState(() => _selectedId = 2), child: const Text('عرض الكل')),
             ],
           ),
           const SizedBox(height: 8),
