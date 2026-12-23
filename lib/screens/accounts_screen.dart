@@ -23,6 +23,81 @@ class _AccountsScreenState extends State<AccountsScreen> {
     if (mounted) setState(() => _accounts = data);
   }
 
+  void _showStatementDialog(String code, String name, double balance) async {
+    final rows = await DbHelper.instance.getAccountStatement(code);
+    if (!mounted) return;
+
+    double totalDebit = 0;
+    double totalCredit = 0;
+    for (final r in rows) {
+      totalDebit += (r['debit'] as num?)?.toDouble() ?? 0.0;
+      totalCredit += (r['credit'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: Text('كشف حساب: $name ($code)', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
+          content: SizedBox(
+            width: 520,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (rows.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 20),
+                      child: Text('لا توجد حركات مسجلة في دفتر اليومية لهذا الحساب بعد.', style: TextStyle(color: AppTheme.textMuted, fontSize: 13)),
+                    )
+                  else
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: DataTable(
+                        columns: const [
+                          DataColumn(label: Text('التاريخ')),
+                          DataColumn(label: Text('المرجع')),
+                          DataColumn(label: Text('مدين')),
+                          DataColumn(label: Text('دائن')),
+                          DataColumn(label: Text('البيان')),
+                        ],
+                        rows: rows.map((r) {
+                          final d = (r['debit'] as num?)?.toDouble() ?? 0.0;
+                          final c = (r['credit'] as num?)?.toDouble() ?? 0.0;
+                          return DataRow(cells: [
+                            DataCell(Text('${r['date']}', style: const TextStyle(fontSize: 11))),
+                            DataCell(Text('${r['ref_no']}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
+                            DataCell(Text(d > 0 ? '\$${d.toStringAsFixed(2)}' : '-', style: const TextStyle(fontSize: 11, color: AppTheme.successGreen))),
+                            DataCell(Text(c > 0 ? '\$${c.toStringAsFixed(2)}' : '-', style: const TextStyle(fontSize: 11, color: AppTheme.dangerRed))),
+                            DataCell(Text('${r['note']}', style: const TextStyle(fontSize: 11))),
+                          ]);
+                        }).toList(),
+                      ),
+                    ),
+                  const Divider(height: 20),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text('إجمالي المدين: \$${totalDebit.toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, color: AppTheme.successGreen, fontWeight: FontWeight.bold)),
+                      Text('إجمالي الدائن: \$${totalCredit.toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, color: AppTheme.dangerRed, fontWeight: FontWeight.bold)),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  Text('الرصيد الحالي: \$${balance.toStringAsFixed(2)}', style: const TextStyle(fontSize: 14, color: AppTheme.primaryTeal, fontWeight: FontWeight.bold)),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق')),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _showAddDialog() {
     final codeCtrl = TextEditingController();
     final nameCtrl = TextEditingController();
@@ -107,14 +182,24 @@ class _AccountsScreenState extends State<AccountsScreen> {
                 DataColumn(label: Text('اسم الحساب')),
                 DataColumn(label: Text('النوع')),
                 DataColumn(label: Text('الرصيد الحالي')),
+                DataColumn(label: Text('كشف حساب')),
               ],
               rows: _accounts.map((a) {
+                final code = '${a['code']}';
+                final name = '${a['name']}';
                 final bal = (a['balance'] as num?)?.toDouble() ?? 0.0;
                 return DataRow(cells: [
-                  DataCell(Text('${a['code']}')),
-                  DataCell(Text('${a['name']}', style: const TextStyle(fontWeight: FontWeight.bold))),
+                  DataCell(Text(code)),
+                  DataCell(Text(name, style: const TextStyle(fontWeight: FontWeight.bold))),
                   DataCell(Text('${a['type']}')),
                   DataCell(Text('\$${bal.toStringAsFixed(2)}', style: const TextStyle(color: AppTheme.primaryTeal, fontWeight: FontWeight.bold))),
+                  DataCell(
+                    IconButton(
+                      icon: const Icon(Icons.receipt_long, color: AppTheme.primaryTeal),
+                      tooltip: 'عرض كشف الحساب التفصيلي',
+                      onPressed: () => _showStatementDialog(code, name, bal),
+                    ),
+                  ),
                 ]);
               }).toList(),
             ),
