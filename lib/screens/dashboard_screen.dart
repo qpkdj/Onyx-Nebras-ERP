@@ -1,6 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../theme/app_theme.dart';
+import 'accounts_screen.dart';
+import 'sales_screen.dart';
+import 'purchases_screen.dart';
+import 'inventory_screen.dart';
+import 'treasury_screen.dart';
+import 'reports_screen.dart';
+import 'users_screen.dart';
+import 'settings_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -24,6 +32,70 @@ class _DashboardScreenState extends State<DashboardScreen> {
     {'title': 'الإعدادات', 'icon': Icons.settings_outlined},
   ];
 
+  Widget _buildActiveScreen(bool isWide) {
+    switch (_selectedIndex) {
+      case 1:
+        return const AccountsScreen();
+      case 2:
+        return const SalesScreen();
+      case 3:
+        return const PurchasesScreen();
+      case 4:
+        return const InventoryScreen();
+      case 5:
+        return const TreasuryScreen();
+      case 6:
+        return const ReportsScreen();
+      case 7:
+        return const UsersScreen();
+      case 8:
+        return const SettingsScreen();
+      default:
+        return _buildDashboardContent(isWide);
+    }
+  }
+
+  Widget _buildDashboardContent(bool isWide) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildBreadcrumbHeader(),
+        const SizedBox(height: 16),
+        _buildKpiCards(isWide),
+        const SizedBox(height: 16),
+        if (isWide)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 3, child: _buildMonthlyChartCard()),
+              const SizedBox(width: 16),
+              Expanded(flex: 1, child: _buildExpenseDonutCard()),
+            ],
+          )
+        else ...[
+          _buildMonthlyChartCard(),
+          const SizedBox(height: 16),
+          _buildExpenseDonutCard(),
+        ],
+        const SizedBox(height: 16),
+        if (isWide)
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(flex: 3, child: _buildRecentTransactionsCard()),
+              const SizedBox(width: 16),
+              Expanded(flex: 1, child: _buildQuickAccessCard()),
+            ],
+          )
+        else ...[
+          _buildRecentTransactionsCard(),
+          const SizedBox(height: 16),
+          _buildQuickAccessCard(),
+        ],
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final isWide = MediaQuery.of(context).size.width >= 900;
@@ -31,10 +103,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Directionality(
       textDirection: TextDirection.rtl,
       child: Scaffold(
-        drawer: isWide ? null : Drawer(child: _buildSidebar()),
+        drawer: isWide ? null : Drawer(child: _buildSidebar(isDrawer: true)),
         body: Row(
           children: [
-            if (isWide) SizedBox(width: 240, child: _buildSidebar()),
+            if (isWide) SizedBox(width: 240, child: _buildSidebar(isDrawer: false)),
             Expanded(
               child: Column(
                 children: [
@@ -42,44 +114,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   Expanded(
                     child: SingleChildScrollView(
                       padding: const EdgeInsets.all(16),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          _buildBreadcrumbHeader(),
-                          const SizedBox(height: 16),
-                          _buildKpiCards(isWide),
-                          const SizedBox(height: 16),
-                          if (isWide)
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(flex: 3, child: _buildMonthlyChartCard()),
-                                const SizedBox(width: 16),
-                                Expanded(flex: 1, child: _buildExpenseDonutCard()),
-                              ],
-                            )
-                          else ...[
-                            _buildMonthlyChartCard(),
-                            const SizedBox(height: 16),
-                            _buildExpenseDonutCard(),
-                          ],
-                          const SizedBox(height: 16),
-                          if (isWide)
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Expanded(flex: 3, child: _buildRecentTransactionsCard()),
-                                const SizedBox(width: 16),
-                                Expanded(flex: 1, child: _buildQuickAccessCard()),
-                              ],
-                            )
-                          else ...[
-                            _buildRecentTransactionsCard(),
-                            const SizedBox(height: 16),
-                            _buildQuickAccessCard(),
-                          ],
-                        ],
-                      ),
+                      child: _buildActiveScreen(isWide),
                     ),
                   ),
                 ],
@@ -91,7 +126,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildSidebar() {
+  Widget _buildSidebar({required bool isDrawer}) {
     return Container(
       color: AppTheme.sidebarBg,
       child: Column(
@@ -114,18 +149,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        'ONYX NEBRAS',
-                        style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13),
-                      ),
-                      Text(
-                        'ULTRA ERP',
-                        style: TextStyle(color: AppTheme.accentGold, fontWeight: FontWeight.bold, fontSize: 12),
-                      ),
-                      Text(
-                        'النظام المحاسبي المتكامل',
-                        style: TextStyle(color: Colors.white60, fontSize: 10),
-                      ),
+                      Text('ONYX NEBRAS', style: TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 13)),
+                      Text('ULTRA ERP', style: TextStyle(color: AppTheme.accentGold, fontWeight: FontWeight.bold, fontSize: 12)),
+                      Text('النظام المحاسبي المتكامل', style: TextStyle(color: Colors.white60, fontSize: 10)),
                     ],
                   ),
                 ),
@@ -160,7 +186,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         fontSize: 13,
                       ),
                     ),
-                    onTap: () => setState(() => _selectedIndex = index),
+                    onTap: () {
+                      setState(() => _selectedIndex = index);
+                      if (isDrawer) Navigator.pop(context);
+                    },
                   ),
                 );
               },
@@ -171,11 +200,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             padding: EdgeInsets.all(14),
             child: Row(
               children: [
-                CircleAvatar(
-                  radius: 16,
-                  backgroundColor: Colors.white24,
-                  child: Icon(Icons.person, color: Colors.white, size: 18),
-                ),
+                CircleAvatar(radius: 16, backgroundColor: Colors.white24, child: Icon(Icons.person, color: Colors.white, size: 18)),
                 SizedBox(width: 10),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -211,10 +236,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             child: Container(
               height: 36,
               padding: const EdgeInsets.symmetric(horizontal: 12),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.08),
-                borderRadius: BorderRadius.circular(8),
-              ),
+              decoration: BoxDecoration(color: Colors.white.withOpacity(0.08), borderRadius: BorderRadius.circular(8)),
               child: const Row(
                 children: [
                   Icon(Icons.search, color: Colors.white54, size: 18),
@@ -226,22 +248,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           if (isWide) ...[
             const SizedBox(width: 12),
-            _topActionBtn('+ فاتورة جديدة', Icons.add),
+            GestureDetector(onTap: () => setState(() => _selectedIndex = 2), child: _topActionBtn('+ فاتورة جديدة', Icons.add)),
             const SizedBox(width: 8),
-            _topActionBtn('سند قبض', Icons.description_outlined),
+            GestureDetector(onTap: () => setState(() => _selectedIndex = 5), child: _topActionBtn('سند قبض', Icons.description_outlined)),
             const SizedBox(width: 8),
-            _topActionBtn('سند صرف', Icons.compare_arrows),
+            GestureDetector(onTap: () => setState(() => _selectedIndex = 5), child: _topActionBtn('سند صرف', Icons.compare_arrows)),
           ],
           const Spacer(),
           const Text('2026/2027', style: TextStyle(color: Colors.white70, fontSize: 12)),
           const SizedBox(width: 12),
           const Icon(Icons.notifications_none, color: Colors.white, size: 20),
           const SizedBox(width: 10),
-          const CircleAvatar(
-            radius: 15,
-            backgroundColor: AppTheme.accentGold,
-            child: Icon(Icons.person, color: Colors.white, size: 16),
-          ),
+          const CircleAvatar(radius: 15, backgroundColor: AppTheme.accentGold, child: Icon(Icons.person, color: Colors.white, size: 16)),
         ],
       ),
     );
@@ -250,11 +268,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _topActionBtn(String label, IconData icon) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.08),
-        borderRadius: BorderRadius.circular(6),
-        border: Border.all(color: Colors.white12),
-      ),
+      decoration: BoxDecoration(color: Colors.white.withOpacity(0.08), borderRadius: BorderRadius.circular(6), border: Border.all(color: Colors.white12)),
       child: Row(
         children: [
           Icon(icon, color: Colors.white, size: 14),
@@ -269,17 +283,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        const Text(
-          'الرئيسية  ›  النظام المحاسبي',
-          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textDark),
-        ),
+        const Text('الرئيسية  ›  النظام المحاسبي', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
         ElevatedButton.icon(
-          style: ElevatedButton.styleFrom(
-            backgroundColor: AppTheme.primaryTeal,
-            foregroundColor: Colors.white,
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-          ),
-          onPressed: () {},
+          style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10)),
+          onPressed: () => setState(() => _selectedIndex = 2),
           icon: const Icon(Icons.add, size: 16),
           label: const Text('عملية جديدة', style: TextStyle(fontSize: 12)),
         ),
@@ -294,31 +301,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _kpiCard('صافي الأرباح', '\$246,100.00', '+18.5%', AppTheme.successGreen, true),
       _kpiCard('رصيد الخزينة والبنوك', '\$315,950.00', 'محدث', AppTheme.accentGold, true),
     ];
-
     if (isWide) {
-      return Row(
-        children: cards.map((c) => Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: c))).toList(),
-      );
+      return Row(children: cards.map((c) => Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: c))).toList());
     }
-    return GridView.count(
-      crossAxisCount: 2,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      mainAxisSpacing: 10,
-      crossAxisSpacing: 10,
-      childAspectRatio: 1.45,
-      children: cards,
-    );
+    return GridView.count(crossAxisCount: 2, shrinkWrap: true, physics: const NeverScrollableScrollPhysics(), mainAxisSpacing: 10, crossAxisSpacing: 10, childAspectRatio: 1.45, children: cards);
   }
 
   Widget _kpiCard(String title, String value, String trend, Color color, bool positive) {
     return Container(
       padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -345,11 +337,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Container(
       height: 290,
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -391,13 +379,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
                 barGroups: List.generate(6, (i) {
-                  return BarChartGroupData(
-                    x: i,
-                    barRods: [
-                      BarChartRodData(toY: (12 + i * 4).toDouble(), color: AppTheme.primaryTeal, width: 10),
-                      BarChartRodData(toY: (6 + i * 2).toDouble(), color: AppTheme.accentGold, width: 10),
-                    ],
-                  );
+                  return BarChartGroupData(x: i, barRods: [
+                    BarChartRodData(toY: (12 + i * 4).toDouble(), color: AppTheme.primaryTeal, width: 10),
+                    BarChartRodData(toY: (6 + i * 2).toDouble(), color: AppTheme.accentGold, width: 10),
+                  ]);
                 }),
               ),
             ),
@@ -411,11 +396,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Container(
       height: 290,
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -458,11 +439,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -481,27 +458,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 DataColumn(label: Text('الحالة')),
               ],
               rows: rows.map((r) {
-                final badgeColor = r[5] == 'مدفوع'
-                    ? AppTheme.successGreen
-                    : r[5] == 'معلق'
-                        ? AppTheme.accentGold
-                        : AppTheme.primaryTeal;
-                return DataRow(
-                  cells: [
-                    DataCell(Text(r[0], style: const TextStyle(fontSize: 12))),
-                    DataCell(Text(r[1], style: const TextStyle(fontSize: 12))),
-                    DataCell(Text(r[2], style: const TextStyle(fontSize: 12))),
-                    DataCell(Text(r[3], style: const TextStyle(fontSize: 12))),
-                    DataCell(Text(r[4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold))),
-                    DataCell(
-                      Container(
-                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                        decoration: BoxDecoration(color: badgeColor.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
-                        child: Text(r[5], style: TextStyle(color: badgeColor, fontSize: 11, fontWeight: FontWeight.bold)),
-                      ),
-                    ),
-                  ],
-                );
+                final badgeColor = r[5] == 'مدفوع' ? AppTheme.successGreen : r[5] == 'معلق' ? AppTheme.accentGold : AppTheme.primaryTeal;
+                return DataRow(cells: [
+                  DataCell(Text(r[0], style: const TextStyle(fontSize: 12))),
+                  DataCell(Text(r[1], style: const TextStyle(fontSize: 12))),
+                  DataCell(Text(r[2], style: const TextStyle(fontSize: 12))),
+                  DataCell(Text(r[3], style: const TextStyle(fontSize: 12))),
+                  DataCell(Text(r[4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold))),
+                  DataCell(Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(color: badgeColor.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
+                    child: Text(r[5], style: TextStyle(color: badgeColor, fontSize: 11, fontWeight: FontWeight.bold)),
+                  )),
+                ]);
               }).toList(),
             ),
           ),
@@ -513,21 +482,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildQuickAccessCard() {
     return Container(
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           const Text('الوصول السريع', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
           const SizedBox(height: 12),
-          _quickBtn('الميزانية العمومية', Icons.balance),
+          GestureDetector(onTap: () => setState(() => _selectedIndex = 6), child: _quickBtn('الميزانية العمومية', Icons.balance)),
           const SizedBox(height: 8),
-          _quickBtn('الأرباح والخسائر', Icons.trending_up),
+          GestureDetector(onTap: () => setState(() => _selectedIndex = 6), child: _quickBtn('الأرباح والخسائر', Icons.trending_up)),
           const SizedBox(height: 8),
-          _quickBtn('التدفق النقدي', Icons.swap_horiz),
+          GestureDetector(onTap: () => setState(() => _selectedIndex = 5), child: _quickBtn('التدفق النقدي', Icons.swap_horiz)),
         ],
       ),
     );
@@ -536,11 +501,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _quickBtn(String title, IconData icon) {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: AppTheme.canvasBg,
-        borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: Colors.grey.shade200),
-      ),
+      decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(8), border: Border.all(color: Colors.grey.shade200)),
       child: Row(
         children: [
           Icon(icon, color: AppTheme.primaryTeal, size: 18),
