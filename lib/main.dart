@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_localizations/flutter_localizations.dart';
 import 'theme/app_theme.dart';
-import 'screens/dashboard_screen.dart';
+import 'database/db_helper.dart';
+import 'screens/login_screen.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await DbHelper.instance.database;
   runApp(const OnyxNebrasApp());
 }
 
@@ -17,14 +18,7 @@ class OnyxNebrasApp extends StatelessWidget {
       title: 'Onyx Nebras Ultra ERP',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.lightTheme,
-      locale: const Locale('ar', 'YE'),
-      supportedLocales: const [Locale('ar', 'YE')],
-      localizationsDelegates: const [
-        GlobalMaterialLocalizations.delegate,
-        GlobalWidgetsLocalizations.delegate,
-        GlobalCupertinoLocalizations.delegate,
-      ],
-      home: const DashboardScreen(),
+      home: const LoginScreen(),
     );
   }
 }
