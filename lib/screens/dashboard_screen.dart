@@ -12,7 +12,7 @@ class DashboardScreen extends StatefulWidget {
 class _DashboardScreenState extends State<DashboardScreen> {
   int _selectedIndex = 0;
 
-  final List> _menuItems = [
+  final _menuItems = [
     {'title': 'الرئيسية', 'icon': Icons.home_outlined},
     {'title': 'الحسابات العامة', 'icon': Icons.account_balance_wallet_outlined},
     {'title': 'المبيعات والفواتير', 'icon': Icons.receipt_long_outlined},
