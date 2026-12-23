@@ -12,6 +12,9 @@ class InventoryScreen extends StatefulWidget {
 
 class _InventoryScreenState extends State<InventoryScreen> {
   List _items = [];
+  String _searchQuery = '';
+  int _filterMode = 0; // 0: الكل, 1: قريب النفاد, 2: متوفر
+  final _searchCtrl = TextEditingController();
 
   @override
   void initState() {
@@ -24,24 +27,42 @@ class _InventoryScreenState extends State<InventoryScreen> {
     if (mounted) setState(() => _items = data);
   }
 
-  void _showBarcodeDialog(String code, String name, double price) {
+  void _showBarcodeDialog(String code, String name, double price, int qty) {
     showDialog(
       context: context,
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          title: Text(name, textAlign: TextAlign.center, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: Text(name, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              BarcodeWidget(
-                barcode: Barcode.code128(),
-                data: code,
-                width: 220,
-                height: 80,
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+                  borderRadius: BorderRadius.circular(14),
+                  border: Border.all(color: AppTheme.borderLight),
+                ),
+                child: Column(
+                  children: [
+                    BarcodeWidget(
+                      barcode: Barcode.code128(),
+                      data: code,
+                      width: 220,
+                      height: 82,
+                    ),
+                    const SizedBox(height: 10),
+                    Text(
+                      '\$${price.toStringAsFixed(2)}',
+                      style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.primaryTeal),
+                    ),
+                    const SizedBox(height: 4),
+                    Text('الرصيد المتاح: $qty', style: const TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                  ],
+                ),
               ),
-              const SizedBox(height: 10),
-              Text('السعر: \$${price.toStringAsFixed(2)}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
             ],
           ),
           actions: [
@@ -55,7 +76,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
   void _showAddItemDialog() {
     final barcodeCtrl = TextEditingController();
     final nameCtrl = TextEditingController();
-    final qtyCtrl = TextEditingController(text: '1');
+    final qtyCtrl = TextEditingController(text: '10');
     final priceCtrl = TextEditingController();
 
     showDialog(
@@ -63,19 +84,33 @@ class _InventoryScreenState extends State<InventoryScreen> {
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
-          title: const Text('إضافة صنف جديد'),
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Row(
+            children: [
+              Icon(Icons.add_box_rounded, color: AppTheme.primaryTeal),
+              SizedBox(width: 8),
+              Text('إضافة صنف جديد للمخزن', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ],
+          ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: barcodeCtrl, decoration: const InputDecoration(labelText: 'الباركود')),
-              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'اسم الصنف')),
-              TextField(controller: qtyCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الكمية')),
-              TextField(controller: priceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'سعر البيع')),
+              TextField(controller: barcodeCtrl, decoration: const InputDecoration(labelText: 'الباركود', prefixIcon: Icon(Icons.qr_code_rounded))),
+              const SizedBox(height: 10),
+              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'اسم الصنف', prefixIcon: Icon(Icons.inventory_2_outlined))),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(child: TextField(controller: qtyCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الكمية'))),
+                  const SizedBox(width: 10),
+                  Expanded(child: TextField(controller: priceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'سعر البيع'))),
+                ],
+              ),
             ],
           ),
           actions: [
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(
+            ElevatedButton.icon(
               style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
               onPressed: () async {
                 if (barcodeCtrl.text.trim().isEmpty || nameCtrl.text.trim().isEmpty) return;
@@ -88,7 +123,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 if (ctx.mounted) Navigator.pop(ctx);
                 _loadData();
               },
-              child: const Text('حفظ الصنف'),
+              icon: const Icon(Icons.save_rounded, size: 16),
+              label: const Text('حفظ الصنف'),
             ),
           ],
         ),
@@ -98,58 +134,241 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    int totalUnits = 0;
+    double totalValue = 0;
+    int lowCount = 0;
+
+    for (final it in _items) {
+      final q = (it['qty'] as num?)?.toInt() ?? 0;
+      final p = (it['price'] as num?)?.toDouble() ?? 0.0;
+      totalUnits += q;
+      totalValue += q * p;
+      if (q <= 15) lowCount++;
+    }
+
+    final filtered = _items.where((it) {
+      final q = (it['qty'] as num?)?.toInt() ?? 0;
+      if (_filterMode == 1 && q > 15) return false;
+      if (_filterMode == 2 && q <= 15) return false;
+      if (_searchQuery.isEmpty) return true;
+      final s = _searchQuery.toLowerCase();
+      return '${it['name']}'.toLowerCase().contains(s) || '${it['barcode']}'.toLowerCase().contains(s);
+    }).toList();
+
+    final isWide = MediaQuery.of(context).size.width >= 900;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
+        // العنوان والزر الرئيسي
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text('المخازن والمستودعات › الأصناف', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('المخازن والباركود', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+                Text('إدارة الأصناف، الأرصدة الفورية، وطباعة ملصقات الباركود', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+              ],
+            ),
             ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryTeal,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+              ),
               onPressed: _showAddItemDialog,
-              icon: const Icon(Icons.qr_code_scanner, size: 16),
-              label: const Text('إضافة صنف', style: TextStyle(fontSize: 12)),
+              icon: const Icon(Icons.add_rounded, size: 18),
+              label: const Text('صنف جديد', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
         const SizedBox(height: 16),
+
+        // بطاقات ملخص المخزون
+        GridView.count(
+          crossAxisCount: isWide ? 4 : 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: isWide ? 2.1 : 1.7,
+          children: [
+            _statCard('إجمالي الأصناف', '${_items.length}', Icons.category_rounded, AppTheme.primaryTeal),
+            _statCard('إجمالي الوحدات', '$totalUnits', Icons.inventory_2_rounded, AppTheme.brightTeal),
+            _statCard('قيمة المخزون', '\$${totalValue.toStringAsFixed(0)}', Icons.monetization_on_rounded, AppTheme.accentGold),
+            _statCard('قريب النفاد', '$lowCount', Icons.warning_amber_rounded, lowCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen),
+          ],
+        ),
+        const SizedBox(height: 16),
+
+        // شريط البحث والفلترة
         Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: DataTable(
-              columns: const [
-                DataColumn(label: Text('الباركود')),
-                DataColumn(label: Text('اسم الصنف')),
-                DataColumn(label: Text('الكمية المتاحة')),
-                DataColumn(label: Text('سعر البيع')),
-                DataColumn(label: Text('عرض الملصق')),
-              ],
-              rows: _items.map((item) {
-                final price = (item['price'] as num?)?.toDouble() ?? 0.0;
-                final code = '${item['barcode']}';
-                final name = '${item['name']}';
-                return DataRow(cells: [
-                  DataCell(Text(code)),
-                  DataCell(Text(name, style: const TextStyle(fontWeight: FontWeight.bold))),
-                  DataCell(Text('${item['qty']}')),
-                  DataCell(Text('\$${price.toStringAsFixed(2)}', style: const TextStyle(color: AppTheme.successGreen, fontWeight: FontWeight.bold))),
-                  DataCell(
-                    IconButton(
-                      icon: const Icon(Icons.qr_code_2, color: AppTheme.primaryTeal),
-                      tooltip: 'عرض الباركود',
-                      onPressed: () => _showBarcodeDialog(code, name, price),
-                    ),
-                  ),
-                ]);
-              }).toList(),
-            ),
+          padding: const EdgeInsets.all(14),
+          decoration: AppTheme.cardDecoration(),
+          child: Column(
+            children: [
+              TextField(
+                controller: _searchCtrl,
+                decoration: const InputDecoration(
+                  hintText: 'ابحث باسم الصنف أو الباركود...',
+                  prefixIcon: Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+                ),
+                onChanged: (v) => setState(() => _searchQuery = v.trim()),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  _filterChip('الكل (${_items.length})', 0, AppTheme.primaryTeal),
+                  const SizedBox(width: 8),
+                  _filterChip('قريب النفاد ($lowCount)', 1, AppTheme.dangerRed),
+                  const SizedBox(width: 8),
+                  _filterChip('متوفر (${_items.length - lowCount})', 2, AppTheme.successGreen),
+                ],
+              ),
+            ],
           ),
         ),
+        const SizedBox(height: 16),
+
+        // شبكة بطاقات الأصناف
+        if (filtered.isEmpty)
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(36),
+            decoration: AppTheme.cardDecoration(),
+            child: const Center(
+              child: Text('لا توجد أصناف مطابقة للبحث الحالي', style: TextStyle(color: AppTheme.textMuted)),
+            ),
+          )
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: isWide ? 3 : 1,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: isWide ? 1.9 : 2.6,
+            ),
+            itemCount: filtered.length,
+            itemBuilder: (context, index) {
+              final item = filtered[index];
+              final code = '${item['barcode']}';
+              final name = '${item['name']}';
+              final qty = (item['qty'] as num?)?.toInt() ?? 0;
+              final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+              final isLow = qty <= 15;
+              final statusColor = isLow ? AppTheme.dangerRed : AppTheme.successGreen;
+
+              return Container(
+                padding: const EdgeInsets.all(14),
+                decoration: AppTheme.cardDecoration(),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Row(
+                      children: [
+                        Container(
+                          width: 40,
+                          height: 40,
+                          decoration: BoxDecoration(
+                            color: AppTheme.primaryTeal.withOpacity(0.1),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: const Icon(Icons.inventory_2_rounded, color: AppTheme.primaryTeal, size: 20),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: AppTheme.textDark)),
+                              Text('باركود: $code', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                            ],
+                          ),
+                        ),
+                        IconButton(
+                          icon: const Icon(Icons.qr_code_2_rounded, color: AppTheme.primaryTeal),
+                          tooltip: 'عرض ملصق الباركود',
+                          onPressed: () => _showBarcodeDialog(code, name, price, qty),
+                        ),
+                      ],
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: statusColor.withOpacity(0.12),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: Text(
+                            isLow ? 'قريب النفاد: $qty' : 'متوفر: $qty',
+                            style: TextStyle(color: statusColor, fontSize: 11, fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                        Text(
+                          '\$${price.toStringAsFixed(2)}',
+                          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: AppTheme.primaryTeal),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
       ],
+    );
+  }
+
+  Widget _statCard(String title, String value, IconData icon, Color color) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: AppTheme.cardDecoration(),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: color, size: 22),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(title, style: const TextStyle(fontSize: 11, color: AppTheme.textMuted, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis),
+                Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _filterChip(String label, int index, Color color) {
+    final active = _filterMode == index;
+    return InkWell(
+      onTap: () => setState(() => _filterMode = index),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? color : AppTheme.canvasBg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: active ? color : AppTheme.borderLight),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted),
+        ),
+      ),
     );
   }
 }
