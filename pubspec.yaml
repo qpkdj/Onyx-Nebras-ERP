@@ -11,6 +11,9 @@ dependencies:
     sdk: flutter
   cupertino_icons: ^1.0.8
 
+  # الخطوط العربية (Cairo)
+  google_fonts: ^6.2.1
+
   # قاعدة البيانات المحلية (Android + Windows)
   sqflite: ^2.3.3+1
   sqflite_common_ffi: ^2.3.3
