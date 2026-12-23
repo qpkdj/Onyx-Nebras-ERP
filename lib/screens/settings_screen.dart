@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
+import '../database/db_helper.dart';
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -9,10 +10,10 @@ class SettingsScreen extends StatefulWidget {
 }
 
 class _SettingsScreenState extends State<SettingsScreen> {
-  final _companyCtrl = TextEditingController(text: 'أونكس نبراس - Onyx Nebras ERP');
-  final _phoneCtrl = TextEditingController(text: '735114406');
-  final _addressCtrl = TextEditingController(text: 'صنعاء - اليمن');
-  final _taxCtrl = TextEditingController(text: '0');
+  final _companyCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _addressCtrl = TextEditingController();
+  final _taxCtrl = TextEditingController();
 
   String _sector = 'إلكترونيات وهواتف';
   String _printerSize = '80mm حراري';
@@ -20,6 +21,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoBackup = true;
   bool _offlineLock = true;
   bool _showDevSupport = false;
+  bool _loading = true;
+  List _backups = [];
 
   final List _sectors = [
     'إلكترونيات وهواتف',
@@ -32,7 +35,68 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'مستشفيات وصيدليات',
   ];
 
+  @override
+  void initState() {
+    super.initState();
+    _loadAll();
+  }
+
+  Future<void> _loadAll() async {
+    final s = await DbHelper.instance.getAllSettings();
+    final backups = await DbHelper.instance.listBackups();
+    if (!mounted) return;
+    setState(() {
+      _companyCtrl.text = '${s['company_name'] ?? 'أونكس نبراس - Onyx Nebras ERP'}';
+      _phoneCtrl.text = '${s['phone'] ?? '735114406'}';
+      _addressCtrl.text = '${s['address'] ?? 'صنعاء - اليمن'}';
+      _taxCtrl.text = '${s['tax_rate'] ?? '0'}';
+      final sec = '${s['sector'] ?? _sector}';
+      _sector = _sectors.contains(sec) ? sec : _sectors.first;
+      _printerSize = '${s['printer_size'] ?? '80mm حراري'}';
+      _baseCurrency = '${s['base_currency'] ?? 'USD'}';
+      _autoBackup = '${s['auto_backup'] ?? '1'}' == '1';
+      _offlineLock = '${s['offline_lock'] ?? '1'}' == '1';
+      _backups = backups;
+      _loading = false;
+    });
+  }
+
+  Future<void> _saveSettings() async {
+    await DbHelper.instance.saveSettingsMap({
+      'company_name': _companyCtrl.text.trim(),
+      'phone': _phoneCtrl.text.trim(),
+      'address': _addressCtrl.text.trim(),
+      'tax_rate': _taxCtrl.text.trim().isEmpty ? '0' : _taxCtrl.text.trim(),
+      'sector': _sector,
+      'printer_size': _printerSize,
+      'base_currency': _baseCurrency,
+      'auto_backup': _autoBackup ? '1' : '0',
+      'offline_lock': _offlineLock ? '1' : '0',
+    });
+    _showMsg('تم حفظ الإعدادات بشكل دائم في قاعدة البيانات SQLite', AppTheme.successGreen);
+  }
+
+  Future<void> _createBackup() async {
+    final path = await DbHelper.instance.backupDatabase();
+    final backups = await DbHelper.instance.listBackups();
+    if (!mounted) return;
+    setState(() => _backups = backups);
+    _showMsg('تم إنشاء نسخة احتياطية فعلية بنجاح: ${path.split('/').last}', AppTheme.successGreen);
+  }
+
+  Future<void> _restoreFrom(String path, String name) async {
+    final ok = await DbHelper.instance.restoreDatabase(path);
+    if (!mounted) return;
+    if (ok) {
+      await _loadAll();
+      _showMsg('تمت استعادة قاعدة البيانات من $name بنجاح', AppTheme.successGreen);
+    } else {
+      _showMsg('تعذّر العثور على ملف النسخة الاحتياطية', AppTheme.dangerRed);
+    }
+  }
+
   void _showMsg(String text, Color color) {
+    if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(backgroundColor: color, content: Text(text)),
     );
@@ -40,6 +104,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_loading) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(40),
+          child: CircularProgressIndicator(color: AppTheme.primaryTeal),
+        ),
+      );
+    }
+
     final isWide = MediaQuery.of(context).size.width >= 950;
 
     return Column(
@@ -49,7 +122,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Text('الإعدادات والترخيص والنسخ الاحتياطي', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-            Text('تهيئة المنشأة، اختيار القطاع، إعدادات الطابعة الحرارية، وحماية قاعدة البيانات', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+            Text('جميع الإعدادات والنسخ الاحتياطية محفوظة فعلياً داخل SQLite', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
           ],
         ),
         const SizedBox(height: 18),
@@ -160,9 +233,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 foregroundColor: Colors.white,
                 padding: const EdgeInsets.symmetric(vertical: 14),
               ),
-              onPressed: () => _showMsg('تم حفظ إعدادات المنشأة والقطاع ($_sector) بنجاح', AppTheme.successGreen),
+              onPressed: _saveSettings,
               icon: const Icon(Icons.save_rounded, size: 18),
-              label: const Text('حفظ جميع الإعدادات', style: TextStyle(fontWeight: FontWeight.bold)),
+              label: const Text('حفظ جميع الإعدادات في SQLite', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ),
         ],
@@ -201,14 +274,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 activeColor: AppTheme.lightGold,
                 title: const Text('النسخ الاحتياطي التلقائي عند الإغلاق', style: TextStyle(color: Colors.white, fontSize: 12.5)),
                 value: _autoBackup,
-                onChanged: (v) => setState(() => _autoBackup = v),
+                onChanged: (v) {
+                  setState(() => _autoBackup = v);
+                  DbHelper.instance.saveSettingsMap({'auto_backup': v ? '1' : '0'});
+                },
               ),
               SwitchListTile(
                 contentPadding: EdgeInsets.zero,
                 activeColor: AppTheme.lightGold,
                 title: const Text('تشغيل Offline-First وتشفير محلي', style: TextStyle(color: Colors.white, fontSize: 12.5)),
                 value: _offlineLock,
-                onChanged: (v) => setState(() => _offlineLock = v),
+                onChanged: (v) {
+                  setState(() => _offlineLock = v);
+                  DbHelper.instance.saveSettingsMap({'offline_lock': v ? '1' : '0'});
+                },
               ),
             ],
           ),
@@ -221,28 +300,55 @@ class _SettingsScreenState extends State<SettingsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              const Text('إدارة النسخ الاحتياطي لقاعدة البيانات', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
-              const SizedBox(height: 12),
               Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  Expanded(
-                    child: ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg),
-                      onPressed: () => _showMsg('تم إنشاء نسخة احتياطية محلية من SQLite بنجاح', AppTheme.successGreen),
-                      icon: const Icon(Icons.backup_rounded, size: 17),
-                      label: const Text('نسخة احتياطية', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => _showMsg('اختر ملف النسخة الاحتياطية للاستعادة', AppTheme.primaryTeal),
-                      icon: const Icon(Icons.restore_rounded, size: 17, color: AppTheme.primaryTeal),
-                      label: const Text('استعادة', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
-                    ),
+                  const Text('النسخ الاحتياطية (SQLite)', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg),
+                    onPressed: _createBackup,
+                    icon: const Icon(Icons.backup_rounded, size: 16),
+                    label: const Text('نسخة الآن', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
                   ),
                 ],
               ),
+              const SizedBox(height: 10),
+              if (_backups.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.symmetric(vertical: 12),
+                  child: Text('لا توجد نسخ احتياطية محفوظة بعد. اضغط "نسخة الآن" لإنشاء أول نسخة.', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                )
+              else
+                ..._backups.map((b) {
+                  final name = '${b['name']}';
+                  final path = '${b['path']}';
+                  final size = '${b['size_kb']}';
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                    decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(10), border: Border.all(color: AppTheme.borderLight)),
+                    child: Row(
+                      children: [
+                        const Icon(Icons.storage_rounded, size: 18, color: AppTheme.primaryTeal),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                              Text('الحجم: $size KB', style: const TextStyle(fontSize: 10, color: AppTheme.textMuted)),
+                            ],
+                          ),
+                        ),
+                        TextButton.icon(
+                          onPressed: () => _restoreFrom(path, name),
+                          icon: const Icon(Icons.restore_rounded, size: 15, color: AppTheme.primaryTeal),
+                          label: const Text('استعادة', style: TextStyle(fontSize: 11, color: AppTheme.primaryTeal, fontWeight: FontWeight.bold)),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
               const Divider(height: 24),
               InkWell(
                 onTap: () => setState(() => _showDevSupport = !_showDevSupport),
