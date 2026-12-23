@@ -429,4 +429,14 @@ class DbHelper {
       'net_cash': cashSales + receipts - payments,
     };
   }
+  // ---- كشف حساب تفصيلي لحساب محدد ----
+  Future<List> getAccountStatement(String accountCode) async {
+    final db = await database;
+    return await db.query(
+      'journal_entries',
+      where: 'account_code = ?',
+      whereArgs: [accountCode],
+      orderBy: 'id ASC',
+    );
+  }
 }
