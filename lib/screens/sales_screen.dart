@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import '../services/thermal_printer_service.dart';
+import '../widgets/scanner_dialog.dart';
 
 class SalesScreen extends StatefulWidget {
   const SalesScreen({super.key});
@@ -22,6 +24,9 @@ class _SalesScreenState extends State<SalesScreen> {
   String _paymentMethod = 'نقدي';
   String _searchQuery = '';
 
+  final stt.SpeechToText _speech = stt.SpeechToText();
+  bool _isListening = false;
+
   @override
   void initState() {
     super.initState();
@@ -36,6 +41,69 @@ class _SalesScreenState extends State<SalesScreen> {
       _invoices = invData;
       _catalogItems = itemData;
     });
+  }
+
+  Future<void> _toggleVoiceSearch() async {
+    if (_isListening) {
+      await _speech.stop();
+      setState(() => _isListening = false);
+      return;
+    }
+    final available = await _speech.initialize();
+    if (!available) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('الميكروفون غير متاح أو لم يتم منح الإذن')),
+        );
+      }
+      return;
+    }
+    setState(() => _isListening = true);
+    _speech.listen(
+      localeId: 'ar_SA',
+      onResult: (res) {
+        if (!mounted) return;
+        setState(() {
+          _searchCtrl.text = res.recognizedWords;
+          _searchQuery = res.recognizedWords.trim();
+        });
+      },
+    );
+  }
+
+  Future<void> _scanAndAddToCart() async {
+    final code = await showDialog<String>(
+      context: context,
+      builder: (_) => const BarcodeScannerDialog(),
+    );
+    if (code == null || !mounted) return;
+
+    final matchIndex = _catalogItems.indexWhere(
+      (it) => '${it['barcode']}'.trim().toLowerCase() == code.trim().toLowerCase(),
+    );
+
+    if (matchIndex >= 0) {
+      final item = _catalogItems[matchIndex] as Map;
+      _addToCart(item);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.successGreen,
+          content: Text('تمت إضافة (${item['name']}) إلى السلة تلقائياً'),
+          duration: const Duration(seconds: 2),
+        ),
+      );
+    } else {
+      setState(() {
+        _searchCtrl.text = code;
+        _searchQuery = code;
+      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.accentGold,
+          content: Text('لم يُعثر على صنف مطابق للباركود: $code'),
+        ),
+      );
+    }
   }
 
   double get _subtotal {
@@ -137,7 +205,6 @@ class _SalesScreenState extends State<SalesScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // شريط العنوان والتبديل بين POS والسجل
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
@@ -145,7 +212,7 @@ class _SalesScreenState extends State<SalesScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('إصدار فواتير سريعة مع خصم تلقائي من المخزن وقيد محاسبي فوري', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text('إضافة فورية بالصوت أو مسح الباركود بالكاميرا مع خصم تلقائي من المخزن', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
               ],
             ),
             Container(
@@ -161,10 +228,7 @@ class _SalesScreenState extends State<SalesScreen> {
           ],
         ),
         const SizedBox(height: 18),
-        if (_mode == 0)
-          _buildPosWorkspace(isWide)
-        else
-          _buildInvoicesHistory(),
+        if (_mode == 0) _buildPosWorkspace(isWide) else _buildInvoicesHistory(),
       ],
     );
   }
@@ -210,9 +274,24 @@ class _SalesScreenState extends State<SalesScreen> {
         children: [
           TextField(
             controller: _searchCtrl,
-            decoration: const InputDecoration(
-              hintText: 'ابحث بالاسم أو امسح الباركود...',
-              prefixIcon: Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+            decoration: InputDecoration(
+              hintText: 'ابحث بالاسم، بالصوت، أو امسح الباركود لإضافة الصنف...',
+              prefixIcon: const Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    icon: Icon(_isListening ? Icons.mic_rounded : Icons.mic_none_rounded, color: _isListening ? AppTheme.dangerRed : AppTheme.primaryTeal),
+                    tooltip: 'بحث صوتي بالميكروفون',
+                    onPressed: _toggleVoiceSearch,
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+                    tooltip: 'مسح وإضافة فورية للسلة',
+                    onPressed: _scanAndAddToCart,
+                  ),
+                ],
+              ),
             ),
             onChanged: (v) => setState(() => _searchQuery = v.trim()),
           ),
@@ -316,7 +395,7 @@ class _SalesScreenState extends State<SalesScreen> {
             const Padding(
               padding: EdgeInsets.symmetric(vertical: 28),
               child: Center(
-                child: Text('اضغط على أي صنف لإضافته إلى الفاتورة', style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
+                child: Text('اضغط على أي صنف أو امسح باركوده لإضافته للسلة', style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
               ),
             )
           else
