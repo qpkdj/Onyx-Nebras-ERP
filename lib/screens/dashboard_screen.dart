@@ -24,7 +24,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   double _expensesTotal = 0;
   double _profitTotal = 0;
   double _cashTotal = 0;
-  List> _recentInvoices = [];
+  List _recentInvoices = [];
 
   final _menuItems = [
     {'title': 'الرئيسية', 'icon': Icons.home_outlined},
@@ -52,7 +52,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _expensesTotal = (summary['expenses'] as num?)?.toDouble() ?? 0;
       _profitTotal = (summary['profit'] as num?)?.toDouble() ?? 0;
       _cashTotal = (summary['cash'] as num?)?.toDouble() ?? 0;
-      _recentInvoices = List>.from(summary['recent'] ?? []);
+      _recentInvoices = List.from(summary['recent'] ?? []);
     });
   }
 
