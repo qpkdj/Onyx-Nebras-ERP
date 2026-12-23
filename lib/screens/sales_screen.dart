@@ -11,8 +11,16 @@ class SalesScreen extends StatefulWidget {
 }
 
 class _SalesScreenState extends State<SalesScreen> {
+  int _mode = 0; // 0: نقطة البيع POS, 1: سجل الفواتير
   List _invoices = [];
   List _catalogItems = [];
+  List _cart = [];
+
+  final _searchCtrl = TextEditingController();
+  final _customerCtrl = TextEditingController(text: 'عميل نقدي');
+  final _discountCtrl = TextEditingController(text: '0');
+  String _paymentMethod = 'نقدي';
+  String _searchQuery = '';
 
   @override
   void initState() {
@@ -23,267 +31,469 @@ class _SalesScreenState extends State<SalesScreen> {
   Future<void> _loadData() async {
     final invData = await DbHelper.instance.getInvoices('sale');
     final itemData = await DbHelper.instance.getItems();
+    if (!mounted) return;
+    setState(() {
+      _invoices = invData;
+      _catalogItems = itemData;
+    });
+  }
+
+  double get _subtotal {
+    double s = 0;
+    for (final l in _cart) {
+      s += (l['line_total'] as num?)?.toDouble() ?? 0.0;
+    }
+    return s;
+  }
+
+  double get _discount => double.tryParse(_discountCtrl.text.trim()) ?? 0.0;
+  double get _netTotal => (_subtotal - _discount).clamp(0.0, double.infinity);
+
+  void _addToCart(Map item) {
+    final barcode = '${item['barcode']}';
+    final name = '${item['name']}';
+    final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+    setState(() {
+      final idx = _cart.indexWhere((e) => e['barcode'] == barcode);
+      if (idx >= 0) {
+        final q = (_cart[idx]['qty'] as int) + 1;
+        _cart[idx]['qty'] = q;
+        _cart[idx]['line_total'] = q * price;
+      } else {
+        _cart.add({
+          'barcode': barcode,
+          'item_name': name,
+          'qty': 1,
+          'price': price,
+          'discount': 0.0,
+          'line_total': price,
+        });
+      }
+    });
+  }
+
+  Future<void> _saveAndMaybePrint({required bool printAfter}) async {
+    if (_cart.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('أضف صنفاً واحداً على الأقل إلى السلة')),
+      );
+      return;
+    }
+    final now = DateTime.now();
+    final no = 'INV-${now.millisecondsSinceEpoch.toString().substring(7)}';
+    final dateStr = '${now.day}/${now.month}/${now.year}';
+    final status = _paymentMethod == 'آجل' ? 'آجل' : 'مدفوعة';
+    final customer = _customerCtrl.text.trim().isEmpty ? 'عميل نقدي' : _customerCtrl.text.trim();
+    final savedLines = List.from(_cart);
+    final total = _netTotal;
+
+    await DbHelper.instance.insertDetailedInvoice(
+      {
+        'invoice_no': no,
+        'kind': 'sale',
+        'party_name': customer,
+        'date': dateStr,
+        'subtotal': _subtotal,
+        'discount': _discount,
+        'total': total,
+        'currency': 'USD',
+        'payment_method': _paymentMethod,
+        'status': status,
+      },
+      savedLines,
+    );
+
     if (mounted) {
       setState(() {
-        _invoices = invData;
-        _catalogItems = itemData;
+        _cart = [];
+        _discountCtrl.text = '0';
+        _customerCtrl.text = 'عميل نقدي';
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.successGreen,
+          content: Text('تم حفظ الفاتورة $no وترحيلها للمخزن والحسابات بنجاح'),
+        ),
+      );
+    }
+    await _loadData();
+
+    if (printAfter) {
+      await ThermalPrinterService.printInvoice(
+        invoiceNo: no,
+        customerName: customer,
+        date: dateStr,
+        total: total,
+        status: status,
+        lines: savedLines,
+      );
     }
   }
 
-  void _showDetailedInvoiceDialog() {
-    final customerCtrl = TextEditingController(text: 'عميل نقدي');
-    final discountCtrl = TextEditingController(text: '0');
-    String paymentMethod = 'نقدي';
-    List cartLines = [];
+  @override
+  Widget build(BuildContext context) {
+    final isWide = MediaQuery.of(context).size.width >= 950;
 
-    showDialog(
-      context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          double subtotal = 0;
-          for (final l in cartLines) {
-            subtotal += (l['line_total'] as num?)?.toDouble() ?? 0.0;
-          }
-          final discount = double.tryParse(discountCtrl.text.trim()) ?? 0.0;
-          final netTotal = (subtotal - discount).clamp(0.0, double.infinity);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        // شريط العنوان والتبديل بين POS والسجل
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            const Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+                Text('إصدار فواتير سريعة مع خصم تلقائي من المخزن وقيد محاسبي فوري', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+              ],
+            ),
+            Container(
+              padding: const EdgeInsets.all(4),
+              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.borderLight)),
+              child: Row(
+                children: [
+                  _modePill('نقطة البيع (POS)', Icons.point_of_sale_rounded, 0),
+                  _modePill('سجل الفواتير (${_invoices.length})', Icons.receipt_long_rounded, 1),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        if (_mode == 0)
+          _buildPosWorkspace(isWide)
+        else
+          _buildInvoicesHistory(),
+      ],
+    );
+  }
 
-          return Directionality(
-            textDirection: TextDirection.rtl,
-            child: AlertDialog(
-              title: const Text('فاتورة مبيعات تفصيلية (خصم تلقائي من المخزن)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-              content: SizedBox(
-                width: 480,
-                child: SingleChildScrollView(
+  Widget _modePill(String label, IconData icon, int index) {
+    final active = _mode == index;
+    return InkWell(
+      onTap: () {
+        setState(() => _mode = index);
+        if (index == 1) _loadData();
+      },
+      borderRadius: BorderRadius.circular(10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        decoration: BoxDecoration(
+          gradient: active ? AppTheme.tealGradient : null,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          children: [
+            Icon(icon, size: 16, color: active ? AppTheme.lightGold : AppTheme.textMuted),
+            const SizedBox(width: 6),
+            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildPosWorkspace(bool isWide) {
+    final filtered = _catalogItems.where((it) {
+      if (_searchQuery.isEmpty) return true;
+      final q = _searchQuery.toLowerCase();
+      return '${it['name']}'.toLowerCase().contains(q) || '${it['barcode']}'.toLowerCase().contains(q);
+    }).toList();
+
+    final productsPanel = Container(
+      padding: const EdgeInsets.all(16),
+      decoration: AppTheme.cardDecoration(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          TextField(
+            controller: _searchCtrl,
+            decoration: const InputDecoration(
+              hintText: 'ابحث بالاسم أو امسح الباركود...',
+              prefixIcon: Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+            ),
+            onChanged: (v) => setState(() => _searchQuery = v.trim()),
+          ),
+          const SizedBox(height: 16),
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: isWide ? 3 : 2,
+              mainAxisSpacing: 12,
+              crossAxisSpacing: 12,
+              childAspectRatio: 1.25,
+            ),
+            itemCount: filtered.length,
+            itemBuilder: (context, index) {
+              final item = filtered[index];
+              final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+              final qty = (item['qty'] as num?)?.toInt() ?? 0;
+              final low = qty <= 15;
+              return InkWell(
+                onTap: () => _addToCart(item as Map),
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: AppTheme.canvasBg,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(color: AppTheme.borderLight),
+                  ),
                   child: Column(
-                    mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
                     children: [
                       Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Expanded(
-                            child: TextField(controller: customerCtrl, decoration: const InputDecoration(labelText: 'اسم العميل', isDense: true)),
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: DropdownButtonFormField<String>(
-                              value: paymentMethod,
-                              decoration: const InputDecoration(labelText: 'طريقة الدفع', isDense: true),
-                              items: const [
-                                DropdownMenuItem(value: 'نقدي', child: Text('نقدي')),
-                                DropdownMenuItem(value: 'آجل', child: Text('آجل')),
-                                DropdownMenuItem(value: 'تحويل بنكي', child: Text('تحويل بنكي')),
-                              ],
-                              onChanged: (v) => setDialogState(() => paymentMethod = v ?? 'نقدي'),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: (low ? AppTheme.dangerRed : AppTheme.successGreen).withOpacity(0.12),
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Text(
+                              'متاح: $qty',
+                              style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: low ? AppTheme.dangerRed : AppTheme.successGreen),
                             ),
                           ),
+                          const Icon(Icons.add_circle_rounded, color: AppTheme.primaryTeal, size: 22),
                         ],
                       ),
-                      const SizedBox(height: 12),
-                      const Text('اختر صنفاً لإضافته للفاتورة:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
-                      const SizedBox(height: 6),
-                      Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: _catalogItems.map((item) {
-                          final barcode = '${item['barcode']}';
-                          final name = '${item['name']}';
-                          final price = (item['price'] as num?)?.toDouble() ?? 0.0;
-                          final stock = (item['qty'] as num?)?.toInt() ?? 0;
-                          return ActionChip(
-                            label: Text('$name ($stock)', style: const TextStyle(fontSize: 11)),
-                            onPressed: () {
-                              setDialogState(() {
-                                final existing = cartLines.indexWhere((e) => e['barcode'] == barcode);
-                                if (existing >= 0) {
-                                  final newQty = (cartLines[existing]['qty'] as int) + 1;
-                                  cartLines[existing]['qty'] = newQty;
-                                  cartLines[existing]['line_total'] = newQty * price;
-                                } else {
-                                  cartLines.add({
-                                    'barcode': barcode,
-                                    'item_name': name,
-                                    'qty': 1,
-                                    'price': price,
-                                    'discount': 0.0,
-                                    'line_total': price,
-                                  });
-                                }
-                              });
-                            },
-                          );
-                        }).toList(),
-                      ),
-                      const SizedBox(height: 12),
-                      if (cartLines.isNotEmpty)
-                        Container(
-                          padding: const EdgeInsets.all(8),
-                          decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(8)),
-                          child: Column(
-                            children: cartLines.asMap().entries.map((entry) {
-                              final idx = entry.key;
-                              final l = entry.value;
-                              return Row(
-                                children: [
-                                  Expanded(child: Text('${l['item_name']}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
-                                  IconButton(
-                                    icon: const Icon(Icons.remove_circle_outline, size: 18),
-                                    onPressed: () {
-                                      setDialogState(() {
-                                        final q = (l['qty'] as int) - 1;
-                                        if (q <= 0) {
-                                          cartLines.removeAt(idx);
-                                        } else {
-                                          l['qty'] = q;
-                                          l['line_total'] = q * ((l['price'] as num).toDouble());
-                                        }
-                                      });
-                                    },
-                                  ),
-                                  Text('${l['qty']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                                  IconButton(
-                                    icon: const Icon(Icons.add_circle_outline, size: 18),
-                                    onPressed: () {
-                                      setDialogState(() {
-                                        final q = (l['qty'] as int) + 1;
-                                        l['qty'] = q;
-                                        l['line_total'] = q * ((l['price'] as num).toDouble());
-                                      });
-                                    },
-                                  ),
-                                  Text('\$${((l['line_total'] as num).toDouble()).toStringAsFixed(2)}', style: const TextStyle(fontSize: 11)),
-                                ],
-                              );
-                            }).toList(),
-                          ),
-                        ),
-                      const SizedBox(height: 10),
+                      Text('${item['name']}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppTheme.textDark)),
                       Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Expanded(
-                            child: TextField(
-                              controller: discountCtrl,
-                              keyboardType: TextInputType.number,
-                              decoration: const InputDecoration(labelText: 'خصم على الفاتورة', isDense: true),
-                              onChanged: (_) => setDialogState(() {}),
-                            ),
-                          ),
-                          const SizedBox(width: 12),
-                          Text('الصافي: \$${netTotal.toStringAsFixed(2)}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
+                          Text('\$${price.toStringAsFixed(2)}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: AppTheme.primaryTeal)),
+                          Text('${item['barcode']}', style: const TextStyle(fontSize: 9.5, color: AppTheme.textMuted)),
                         ],
                       ),
                     ],
                   ),
                 ),
+              );
+            },
+          ),
+        ],
+      ),
+    );
+
+    final cartPanel = Container(
+      padding: const EdgeInsets.all(18),
+      decoration: AppTheme.cardDecoration(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            children: [
+              const Text('سلة الفاتورة الحالية', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+              if (_cart.isNotEmpty)
+                TextButton(
+                  onPressed: () => setState(() => _cart = []),
+                  child: const Text('تفريغ', style: TextStyle(color: AppTheme.dangerRed, fontSize: 12)),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          TextField(controller: _customerCtrl, decoration: const InputDecoration(labelText: 'اسم العميل', prefixIcon: Icon(Icons.person_outline_rounded))),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<String>(
+            value: _paymentMethod,
+            decoration: const InputDecoration(labelText: 'طريقة الدفع', prefixIcon: Icon(Icons.payments_outlined)),
+            items: const [
+              DropdownMenuItem(value: 'نقدي', child: Text('نقدي (الصندوق)')),
+              DropdownMenuItem(value: 'آجل', child: Text('آجل (ذمم العملاء)')),
+              DropdownMenuItem(value: 'تحويل بنكي', child: Text('تحويل بنكي / بطاقة')),
+            ],
+            onChanged: (v) => setState(() => _paymentMethod = v ?? 'نقدي'),
+          ),
+          const Divider(height: 22),
+          if (_cart.isEmpty)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: Text('اضغط على أي صنف لإضافته إلى الفاتورة', style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
               ),
-              actions: [
-                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-                  onPressed: () async {
-                    if (cartLines.isEmpty || customerCtrl.text.trim().isEmpty) return;
-                    final now = DateTime.now();
-                    final no = 'INV-${now.millisecondsSinceEpoch.toString().substring(7)}';
-                    await DbHelper.instance.insertDetailedInvoice(
-                      {
-                        'invoice_no': no,
-                        'kind': 'sale',
-                        'party_name': customerCtrl.text.trim(),
-                        'date': '${now.day}/${now.month}/${now.year}',
-                        'subtotal': subtotal,
-                        'discount': discount,
-                        'total': netTotal,
-                        'payment_method': paymentMethod,
-                        'status': paymentMethod == 'آجل' ? 'آجل' : 'مدفوعة',
+            )
+          else
+            ..._cart.asMap().entries.map((entry) {
+              final idx = entry.key;
+              final l = entry.value;
+              final price = (l['price'] as num).toDouble();
+              final lineTotal = (l['line_total'] as num).toDouble();
+              return Container(
+                margin: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(10)),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('${l['item_name']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                          Text('\$${price.toStringAsFixed(2)} للوحدة', style: const TextStyle(fontSize: 10, color: AppTheme.textMuted)),
+                        ],
+                      ),
+                    ),
+                    IconButton(
+                      icon: const Icon(Icons.remove_circle_outline, size: 18, color: AppTheme.dangerRed),
+                      onPressed: () {
+                        setState(() {
+                          final q = (l['qty'] as int) - 1;
+                          if (q <= 0) {
+                            _cart.removeAt(idx);
+                          } else {
+                            l['qty'] = q;
+                            l['line_total'] = q * price;
+                          }
+                        });
                       },
-                      cartLines,
+                    ),
+                    Text('${l['qty']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    IconButton(
+                      icon: const Icon(Icons.add_circle_outline, size: 18, color: AppTheme.primaryTeal),
+                      onPressed: () {
+                        setState(() {
+                          final q = (l['qty'] as int) + 1;
+                          l['qty'] = q;
+                          l['line_total'] = q * price;
+                        });
+                      },
+                    ),
+                    SizedBox(
+                      width: 60,
+                      child: Text('\$${lineTotal.toStringAsFixed(2)}', textAlign: TextAlign.end, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                    ),
+                  ],
+                ),
+              );
+            }),
+          const Divider(height: 22),
+          TextField(
+            controller: _discountCtrl,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'خصم على الفاتورة (\$)', prefixIcon: Icon(Icons.discount_outlined)),
+            onChanged: (_) => setState(() {}),
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(gradient: AppTheme.darkExecutiveGradient, borderRadius: BorderRadius.circular(14)),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text('الإجمالي الصافي', style: TextStyle(color: Colors.white70, fontSize: 13)),
+                Text('\$${_netTotal.toStringAsFixed(2)}', style: const TextStyle(color: AppTheme.lightGold, fontSize: 22, fontWeight: FontWeight.w800)),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 14)),
+                  onPressed: () => _saveAndMaybePrint(printAfter: false),
+                  icon: const Icon(Icons.check_circle_rounded, size: 18),
+                  label: const Text('حفظ وترحيل', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg, padding: const EdgeInsets.symmetric(vertical: 14)),
+                  onPressed: () => _saveAndMaybePrint(printAfter: true),
+                  icon: const Icon(Icons.print_rounded, size: 18),
+                  label: const Text('حفظ + طباعة', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    if (isWide) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(flex: 3, child: productsPanel),
+          const SizedBox(width: 18),
+          Expanded(flex: 2, child: cartPanel),
+        ],
+      );
+    }
+    return Column(
+      children: [
+        productsPanel,
+        const SizedBox(height: 16),
+        cartPanel,
+      ],
+    );
+  }
+
+  Widget _buildInvoicesHistory() {
+    return Container(
+      padding: const EdgeInsets.all(18),
+      decoration: AppTheme.cardDecoration(),
+      child: Column(
+        children: _invoices.map((inv) {
+          final isPaid = inv['status'] == 'مدفوعة';
+          final color = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
+          final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
+          return Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+            decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(14), border: Border.all(color: AppTheme.borderLight)),
+            child: Row(
+              children: [
+                CircleAvatar(
+                  backgroundColor: color.withOpacity(0.14),
+                  child: Icon(Icons.receipt_long_rounded, color: color, size: 20),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text('${inv['party_name']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
+                      Text('${inv['invoice_no']}  •  ${inv['date']}  •  ${inv['payment_method'] ?? 'نقدي'}', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                    ],
+                  ),
+                ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text('\$${total.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                    Text('${inv['status']}', style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.bold)),
+                  ],
+                ),
+                const SizedBox(width: 10),
+                IconButton(
+                  icon: const Icon(Icons.print_rounded, color: AppTheme.primaryTeal),
+                  tooltip: 'طباعة حرارية 80mm',
+                  onPressed: () async {
+                    final lines = await DbHelper.instance.getInvoiceItems('${inv['invoice_no']}');
+                    ThermalPrinterService.printInvoice(
+                      invoiceNo: '${inv['invoice_no']}',
+                      customerName: '${inv['party_name']}',
+                      date: '${inv['date']}',
+                      total: total,
+                      status: '${inv['status']}',
+                      lines: lines,
                     );
-                    if (ctx.mounted) Navigator.pop(ctx);
-                    _loadData();
                   },
-                  icon: const Icon(Icons.save, size: 16),
-                  label: const Text('حفظ وترحيل'),
                 ),
               ],
             ),
           );
-        },
+        }).toList(),
       ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-          children: [
-            const Text('المبيعات والفواتير', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-              onPressed: _showDetailedInvoiceDialog,
-              icon: const Icon(Icons.add_shopping_cart, size: 16),
-              label: const Text('فاتورة تفصيلية جديدة', style: TextStyle(fontSize: 12)),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(16),
-          decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: DataTable(
-              columns: const [
-                DataColumn(label: Text('رقم الفاتورة')),
-                DataColumn(label: Text('العميل')),
-                DataColumn(label: Text('الدفع')),
-                DataColumn(label: Text('التاريخ')),
-                DataColumn(label: Text('الإجمالي')),
-                DataColumn(label: Text('الحالة')),
-                DataColumn(label: Text('طباعة')),
-              ],
-              rows: _invoices.map((inv) {
-                final isPaid = inv['status'] == 'مدفوعة';
-                final color = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
-                final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
-                return DataRow(cells: [
-                  DataCell(Text('${inv['invoice_no']}', style: const TextStyle(fontWeight: FontWeight.bold))),
-                  DataCell(Text('${inv['party_name']}')),
-                  DataCell(Text('${inv['payment_method'] ?? 'نقدي'}')),
-                  DataCell(Text('${inv['date']}')),
-                  DataCell(Text('\$${total.toStringAsFixed(2)}')),
-                  DataCell(Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                    decoration: BoxDecoration(color: color.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
-                    child: Text('${inv['status']}', style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.bold)),
-                  )),
-                  DataCell(
-                    IconButton(
-                      icon: const Icon(Icons.print, color: AppTheme.primaryTeal),
-                      tooltip: 'طباعة حرارية تفصيلية 80mm',
-                      onPressed: () async {
-                        final lines = await DbHelper.instance.getInvoiceItems('${inv['invoice_no']}');
-                        ThermalPrinterService.printInvoice(
-                          invoiceNo: '${inv['invoice_no']}',
-                          customerName: '${inv['party_name']}',
-                          date: '${inv['date']}',
-                          total: total,
-                          status: '${inv['status']}',
-                          lines: lines,
-                        );
-                      },
-                    ),
-                  ),
-                ]);
-              }).toList(),
-            ),
-          ),
-        ),
-      ],
     );
   }
 }
