@@ -10,7 +10,7 @@ class TreasuryScreen extends StatefulWidget {
 }
 
 class _TreasuryScreenState extends State<TreasuryScreen> {
-  List> _vouchers = [];
+  List _vouchers = [];
 
   @override
   void initState() {
