@@ -10,7 +10,7 @@ class SalesScreen extends StatefulWidget {
 }
 
 class _SalesScreenState extends State<SalesScreen> {
-  List> _invoices = [];
+  List _invoices = [];
 
   @override
   void initState() {
