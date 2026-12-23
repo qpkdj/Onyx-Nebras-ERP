@@ -10,7 +10,7 @@ class PurchasesScreen extends StatefulWidget {
 }
 
 class _PurchasesScreenState extends State<PurchasesScreen> {
-  List> _orders = [];
+  List _orders = [];
 
   @override
   void initState() {
