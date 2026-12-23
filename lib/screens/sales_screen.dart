@@ -12,6 +12,7 @@ class SalesScreen extends StatefulWidget {
 
 class _SalesScreenState extends State<SalesScreen> {
   List _invoices = [];
+  List _catalogItems = [];
 
   @override
   void initState() {
@@ -20,61 +21,193 @@ class _SalesScreenState extends State<SalesScreen> {
   }
 
   Future<void> _loadData() async {
-    final data = await DbHelper.instance.getInvoices('sale');
-    if (mounted) setState(() => _invoices = data);
+    final invData = await DbHelper.instance.getInvoices('sale');
+    final itemData = await DbHelper.instance.getItems();
+    if (mounted) {
+      setState(() {
+        _invoices = invData;
+        _catalogItems = itemData;
+      });
+    }
   }
 
-  void _showAddInvoiceDialog() {
-    final customerCtrl = TextEditingController();
-    final totalCtrl = TextEditingController();
-    String status = 'مدفوعة';
+  void _showDetailedInvoiceDialog() {
+    final customerCtrl = TextEditingController(text: 'عميل نقدي');
+    final discountCtrl = TextEditingController(text: '0');
+    String paymentMethod = 'نقدي';
+    List cartLines = [];
 
     showDialog(
       context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          title: const Text('فاتورة مبيعات جديدة'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: customerCtrl, decoration: const InputDecoration(labelText: 'اسم العميل')),
-              TextField(controller: totalCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الإجمالي')),
-              DropdownButtonFormField<String>(
-                value: status,
-                decoration: const InputDecoration(labelText: 'الحالة'),
-                items: const [
-                  DropdownMenuItem(value: 'مدفوعة', child: Text('مدفوعة')),
-                  DropdownMenuItem(value: 'آجل', child: Text('آجل')),
-                ],
-                onChanged: (v) => status = v ?? 'مدفوعة',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          double subtotal = 0;
+          for (final l in cartLines) {
+            subtotal += (l['line_total'] as num?)?.toDouble() ?? 0.0;
+          }
+          final discount = double.tryParse(discountCtrl.text.trim()) ?? 0.0;
+          final netTotal = (subtotal - discount).clamp(0.0, double.infinity);
+
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: const Text('فاتورة مبيعات تفصيلية (خصم تلقائي من المخزن)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              content: SizedBox(
+                width: 480,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(controller: customerCtrl, decoration: const InputDecoration(labelText: 'اسم العميل', isDense: true)),
+                          ),
+                          const SizedBox(width: 10),
+                          Expanded(
+                            child: DropdownButtonFormField<String>(
+                              value: paymentMethod,
+                              decoration: const InputDecoration(labelText: 'طريقة الدفع', isDense: true),
+                              items: const [
+                                DropdownMenuItem(value: 'نقدي', child: Text('نقدي')),
+                                DropdownMenuItem(value: 'آجل', child: Text('آجل')),
+                                DropdownMenuItem(value: 'تحويل بنكي', child: Text('تحويل بنكي')),
+                              ],
+                              onChanged: (v) => setDialogState(() => paymentMethod = v ?? 'نقدي'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      const Text('اختر صنفاً لإضافته للفاتورة:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12)),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        children: _catalogItems.map((item) {
+                          final barcode = '${item['barcode']}';
+                          final name = '${item['name']}';
+                          final price = (item['price'] as num?)?.toDouble() ?? 0.0;
+                          final stock = (item['qty'] as num?)?.toInt() ?? 0;
+                          return ActionChip(
+                            label: Text('$name ($stock)', style: const TextStyle(fontSize: 11)),
+                            onPressed: () {
+                              setDialogState(() {
+                                final existing = cartLines.indexWhere((e) => e['barcode'] == barcode);
+                                if (existing >= 0) {
+                                  final newQty = (cartLines[existing]['qty'] as int) + 1;
+                                  cartLines[existing]['qty'] = newQty;
+                                  cartLines[existing]['line_total'] = newQty * price;
+                                } else {
+                                  cartLines.add({
+                                    'barcode': barcode,
+                                    'item_name': name,
+                                    'qty': 1,
+                                    'price': price,
+                                    'discount': 0.0,
+                                    'line_total': price,
+                                  });
+                                }
+                              });
+                            },
+                          );
+                        }).toList(),
+                      ),
+                      const SizedBox(height: 12),
+                      if (cartLines.isNotEmpty)
+                        Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(8)),
+                          child: Column(
+                            children: cartLines.asMap().entries.map((entry) {
+                              final idx = entry.key;
+                              final l = entry.value;
+                              return Row(
+                                children: [
+                                  Expanded(child: Text('${l['item_name']}', style: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold))),
+                                  IconButton(
+                                    icon: const Icon(Icons.remove_circle_outline, size: 18),
+                                    onPressed: () {
+                                      setDialogState(() {
+                                        final q = (l['qty'] as int) - 1;
+                                        if (q <= 0) {
+                                          cartLines.removeAt(idx);
+                                        } else {
+                                          l['qty'] = q;
+                                          l['line_total'] = q * ((l['price'] as num).toDouble());
+                                        }
+                                      });
+                                    },
+                                  ),
+                                  Text('${l['qty']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                  IconButton(
+                                    icon: const Icon(Icons.add_circle_outline, size: 18),
+                                    onPressed: () {
+                                      setDialogState(() {
+                                        final q = (l['qty'] as int) + 1;
+                                        l['qty'] = q;
+                                        l['line_total'] = q * ((l['price'] as num).toDouble());
+                                      });
+                                    },
+                                  ),
+                                  Text('\$${((l['line_total'] as num).toDouble()).toStringAsFixed(2)}', style: const TextStyle(fontSize: 11)),
+                                ],
+                              );
+                            }).toList(),
+                          ),
+                        ),
+                      const SizedBox(height: 10),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              controller: discountCtrl,
+                              keyboardType: TextInputType.number,
+                              decoration: const InputDecoration(labelText: 'خصم على الفاتورة', isDense: true),
+                              onChanged: (_) => setDialogState(() {}),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          Text('الصافي: \$${netTotal.toStringAsFixed(2)}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-              onPressed: () async {
-                final amount = double.tryParse(totalCtrl.text.trim()) ?? 0.0;
-                if (customerCtrl.text.trim().isEmpty || amount <= 0) return;
-                final now = DateTime.now();
-                final no = 'INV-${now.millisecondsSinceEpoch.toString().substring(7)}';
-                await DbHelper.instance.insertInvoice({
-                  'invoice_no': no,
-                  'kind': 'sale',
-                  'party_name': customerCtrl.text.trim(),
-                  'date': '${now.day}/${now.month}/${now.year}',
-                  'total': amount,
-                  'status': status,
-                });
-                if (ctx.mounted) Navigator.pop(ctx);
-                _loadData();
-              },
-              child: const Text('حفظ الفاتورة'),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                  onPressed: () async {
+                    if (cartLines.isEmpty || customerCtrl.text.trim().isEmpty) return;
+                    final now = DateTime.now();
+                    final no = 'INV-${now.millisecondsSinceEpoch.toString().substring(7)}';
+                    await DbHelper.instance.insertDetailedInvoice(
+                      {
+                        'invoice_no': no,
+                        'kind': 'sale',
+                        'party_name': customerCtrl.text.trim(),
+                        'date': '${now.day}/${now.month}/${now.year}',
+                        'subtotal': subtotal,
+                        'discount': discount,
+                        'total': netTotal,
+                        'payment_method': paymentMethod,
+                        'status': paymentMethod == 'آجل' ? 'آجل' : 'مدفوعة',
+                      },
+                      cartLines,
+                    );
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    _loadData();
+                  },
+                  icon: const Icon(Icons.save, size: 16),
+                  label: const Text('حفظ وترحيل'),
+                ),
+              ],
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -90,9 +223,9 @@ class _SalesScreenState extends State<SalesScreen> {
             const Text('المبيعات والفواتير', style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
             ElevatedButton.icon(
               style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-              onPressed: _showAddInvoiceDialog,
+              onPressed: _showDetailedInvoiceDialog,
               icon: const Icon(Icons.add_shopping_cart, size: 16),
-              label: const Text('فاتورة مبيعات جديدة', style: TextStyle(fontSize: 12)),
+              label: const Text('فاتورة تفصيلية جديدة', style: TextStyle(fontSize: 12)),
             ),
           ],
         ),
@@ -107,6 +240,7 @@ class _SalesScreenState extends State<SalesScreen> {
               columns: const [
                 DataColumn(label: Text('رقم الفاتورة')),
                 DataColumn(label: Text('العميل')),
+                DataColumn(label: Text('الدفع')),
                 DataColumn(label: Text('التاريخ')),
                 DataColumn(label: Text('الإجمالي')),
                 DataColumn(label: Text('الحالة')),
@@ -119,6 +253,7 @@ class _SalesScreenState extends State<SalesScreen> {
                 return DataRow(cells: [
                   DataCell(Text('${inv['invoice_no']}', style: const TextStyle(fontWeight: FontWeight.bold))),
                   DataCell(Text('${inv['party_name']}')),
+                  DataCell(Text('${inv['payment_method'] ?? 'نقدي'}')),
                   DataCell(Text('${inv['date']}')),
                   DataCell(Text('\$${total.toStringAsFixed(2)}')),
                   DataCell(Container(
@@ -129,14 +264,16 @@ class _SalesScreenState extends State<SalesScreen> {
                   DataCell(
                     IconButton(
                       icon: const Icon(Icons.print, color: AppTheme.primaryTeal),
-                      tooltip: 'طباعة حرارية 80mm',
-                      onPressed: () {
+                      tooltip: 'طباعة حرارية تفصيلية 80mm',
+                      onPressed: () async {
+                        final lines = await DbHelper.instance.getInvoiceItems('${inv['invoice_no']}');
                         ThermalPrinterService.printInvoice(
                           invoiceNo: '${inv['invoice_no']}',
                           customerName: '${inv['party_name']}',
                           date: '${inv['date']}',
                           total: total,
                           status: '${inv['status']}',
+                          lines: lines,
                         );
                       },
                     ),
