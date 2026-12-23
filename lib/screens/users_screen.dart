@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
+import '../database/db_helper.dart';
 
 class UsersScreen extends StatefulWidget {
   const UsersScreen({super.key});
@@ -11,53 +12,34 @@ class UsersScreen extends StatefulWidget {
 class _UsersScreenState extends State<UsersScreen> {
   String _searchQuery = '';
   String _roleFilter = 'الكل';
+  List _users = [];
+  bool _loading = true;
 
-  final List _users = [
-    {
-      'name': 'المدير المالي',
-      'username': 'admin',
-      'role': 'مدير نظام',
-      'active': true,
-      'last_login': 'اليوم • 09:15 ص',
-      'invoices': 42,
-      'vouchers': 18,
-      'p_sales': true,
-      'p_purchases': true,
-      'p_inventory': true,
-      'p_reports': true,
-      'p_settings': true,
-    },
-    {
-      'name': 'خالد - موزع ومندوب',
-      'username': 'khalid_agent',
-      'role': 'موزع / مندوب',
-      'active': true,
-      'last_login': 'اليوم • 11:40 ص',
-      'invoices': 27,
-      'vouchers': 9,
-      'p_sales': true,
-      'p_purchases': false,
-      'p_inventory': false,
-      'p_reports': true,
-      'p_settings': false,
-    },
-    {
-      'name': 'أمين المخزن',
-      'username': 'store_keeper',
-      'role': 'مخازن',
-      'active': true,
-      'last_login': 'أمس • 04:20 م',
-      'invoices': 11,
-      'vouchers': 0,
-      'p_sales': false,
-      'p_purchases': true,
-      'p_inventory': true,
-      'p_reports': true,
-      'p_settings': false,
-    },
-  ];
+  @override
+  void initState() {
+    super.initState();
+    _loadUsers();
+  }
+
+  Future<void> _loadUsers() async {
+    final rows = await DbHelper.instance.getUsers();
+    if (!mounted) return;
+    setState(() {
+      _users = rows;
+      _loading = false;
+    });
+  }
 
   void _showUserDetailsDialog(Map user) {
+    final int id = (user['id'] as num).toInt();
+    bool isActive = ((user['active'] as num?)?.toInt() ?? 1) == 1;
+    bool pSales = ((user['p_sales'] as num?)?.toInt() ?? 0) == 1;
+    bool pPurchases = ((user['p_purchases'] as num?)?.toInt() ?? 0) == 1;
+    bool pInventory = ((user['p_inventory'] as num?)?.toInt() ?? 0) == 1;
+    bool pReports = ((user['p_reports'] as num?)?.toInt() ?? 0) == 1;
+    bool pSettings = ((user['p_settings'] as num?)?.toInt() ?? 0) == 1;
+    final passCtrl = TextEditingController(text: '${user['password'] ?? '1234'}');
+
     showDialog(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -89,35 +71,55 @@ class _UsersScreenState extends State<UsersScreen> {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
+                    TextField(
+                      controller: passCtrl,
+                      decoration: const InputDecoration(labelText: 'كلمة المرور', prefixIcon: Icon(Icons.lock_outline_rounded)),
+                    ),
+                    const SizedBox(height: 8),
                     SwitchListTile(
                       dense: true,
                       title: const Text('حالة الحساب (نشط)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                      value: user['active'] == true,
+                      value: isActive,
                       activeColor: AppTheme.successGreen,
-                      onChanged: (v) {
-                        setDialogState(() => user['active'] = v);
-                        setState(() {});
-                      },
+                      onChanged: (v) => setDialogState(() => isActive = v),
                     ),
                     const Divider(),
                     const Align(
                       alignment: Alignment.centerRight,
                       child: Text('الصلاحيات التفصيلية:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: AppTheme.primaryTeal)),
                     ),
-                    _permSwitch(user, 'p_sales', 'المبيعات ونقطة البيع', setDialogState),
-                    _permSwitch(user, 'p_purchases', 'المشتريات والموردين', setDialogState),
-                    _permSwitch(user, 'p_inventory', 'المخازن والباركود', setDialogState),
-                    _permSwitch(user, 'p_reports', 'التقارير والتحليل المالي', setDialogState),
-                    _permSwitch(user, 'p_settings', 'الإعدادات والنسخ الاحتياطي', setDialogState),
+                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 12.5)), value: pSales, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pSales = v)),
+                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المشتريات والموردين', style: TextStyle(fontSize: 12.5)), value: pPurchases, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pPurchases = v)),
+                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المخازن والباركود', style: TextStyle(fontSize: 12.5)), value: pInventory, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pInventory = v)),
+                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('التقارير والتحليل المالي', style: TextStyle(fontSize: 12.5)), value: pReports, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pReports = v)),
+                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('الإعدادات والنسخ الاحتياطي', style: TextStyle(fontSize: 12.5)), value: pSettings, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pSettings = v)),
                   ],
                 ),
               ),
             ),
             actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
               ElevatedButton(
                 style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('تم'),
+                onPressed: () async {
+                  await DbHelper.instance.updateUser(id, {
+                    'password': passCtrl.text.trim().isEmpty ? '1234' : passCtrl.text.trim(),
+                    'active': isActive ? 1 : 0,
+                    'p_sales': pSales ? 1 : 0,
+                    'p_purchases': pPurchases ? 1 : 0,
+                    'p_inventory': pInventory ? 1 : 0,
+                    'p_reports': pReports ? 1 : 0,
+                    'p_settings': pSettings ? 1 : 0,
+                  });
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _loadUsers();
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(backgroundColor: AppTheme.successGreen, content: Text('تم تحديث صلاحيات المستخدم في SQLite')),
+                    );
+                  }
+                },
+                child: const Text('حفظ التغييرات'),
               ),
             ],
           ),
@@ -126,23 +128,10 @@ class _UsersScreenState extends State<UsersScreen> {
     );
   }
 
-  Widget _permSwitch(Map user, String key, String label, StateSetter setDialogState) {
-    return SwitchListTile(
-      dense: true,
-      contentPadding: EdgeInsets.zero,
-      title: Text(label, style: const TextStyle(fontSize: 12.5)),
-      value: user[key] == true,
-      activeColor: AppTheme.primaryTeal,
-      onChanged: (v) {
-        setDialogState(() => user[key] = v);
-        setState(() {});
-      },
-    );
-  }
-
   void _showAddUserDialog() {
     final nameCtrl = TextEditingController();
     final userCtrl = TextEditingController();
+    final passCtrl = TextEditingController(text: '1234');
     String role = 'كاشير / مبيعات';
 
     showDialog(
@@ -158,6 +147,8 @@ class _UsersScreenState extends State<UsersScreen> {
               TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'الاسم الكامل')),
               const SizedBox(height: 10),
               TextField(controller: userCtrl, decoration: const InputDecoration(labelText: 'اسم المستخدم (Login)')),
+              const SizedBox(height: 10),
+              TextField(controller: passCtrl, decoration: const InputDecoration(labelText: 'كلمة المرور')),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
                 value: role,
@@ -176,25 +167,23 @@ class _UsersScreenState extends State<UsersScreen> {
             TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
             ElevatedButton(
               style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-              onPressed: () {
+              onPressed: () async {
                 if (nameCtrl.text.trim().isEmpty || userCtrl.text.trim().isEmpty) return;
-                setState(() {
-                  _users.add({
-                    'name': nameCtrl.text.trim(),
-                    'username': userCtrl.text.trim(),
-                    'role': role,
-                    'active': true,
-                    'last_login': 'لم يسجل دخول بعد',
-                    'invoices': 0,
-                    'vouchers': 0,
-                    'p_sales': role != 'مخازن',
-                    'p_purchases': role == 'مدير نظام' || role == 'مخازن',
-                    'p_inventory': role == 'مدير نظام' || role == 'مخازن',
-                    'p_reports': role == 'مدير نظام',
-                    'p_settings': role == 'مدير نظام',
-                  });
+                await DbHelper.instance.insertUser({
+                  'name': nameCtrl.text.trim(),
+                  'username': userCtrl.text.trim(),
+                  'password': passCtrl.text.trim().isEmpty ? '1234' : passCtrl.text.trim(),
+                  'role': role,
+                  'active': 1,
+                  'last_login': 'لم يسجل دخول بعد',
+                  'p_sales': role != 'مخازن' ? 1 : 0,
+                  'p_purchases': (role == 'مدير نظام' || role == 'مخازن') ? 1 : 0,
+                  'p_inventory': (role == 'مدير نظام' || role == 'مخازن') ? 1 : 0,
+                  'p_reports': role == 'مدير نظام' ? 1 : 0,
+                  'p_settings': role == 'مدير نظام' ? 1 : 0,
                 });
-                Navigator.pop(ctx);
+                if (ctx.mounted) Navigator.pop(ctx);
+                await _loadUsers();
               },
               child: const Text('حفظ المستخدم'),
             ),
@@ -206,6 +195,15 @@ class _UsersScreenState extends State<UsersScreen> {
 
   @override
   Widget build(BuildContext context) {
+    if (_loading) {
+      return const Center(
+        child: Padding(
+          padding: EdgeInsets.all(40),
+          child: CircularProgressIndicator(color: AppTheme.primaryTeal),
+        ),
+      );
+    }
+
     final isWide = MediaQuery.of(context).size.width >= 950;
     final filtered = _users.where((u) {
       if (_roleFilter != 'الكل' && u['role'] != _roleFilter) return false;
@@ -224,7 +222,7 @@ class _UsersScreenState extends State<UsersScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text('إدارة المستخدمين والصلاحيات', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('التحكم في الأدوار، تفعيل/إيقاف الحسابات، وصلاحيات كل شاشة', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text('محفوظة فعلياً في SQLite مع تحكم كامل بالدخول والصلاحيات', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
               ],
             ),
             ElevatedButton.icon(
@@ -289,7 +287,7 @@ class _UsersScreenState extends State<UsersScreen> {
           itemCount: filtered.length,
           itemBuilder: (context, index) {
             final u = filtered[index] as Map;
-            final isActive = u['active'] == true;
+            final isActive = ((u['active'] as num?)?.toInt() ?? 1) == 1;
             return InkWell(
               onTap: () => _showUserDetailsDialog(u),
               borderRadius: BorderRadius.circular(16),
@@ -334,7 +332,9 @@ class _UsersScreenState extends State<UsersScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text('فواتير: ${u['invoices']}  |  سندات: ${u['vouchers']}', style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+                        Expanded(
+                          child: Text('آخر دخول: ${u['last_login'] ?? '-'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                        ),
                         const Row(
                           children: [
                             Text('الصلاحيات', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
