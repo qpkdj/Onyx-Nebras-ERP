@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 
@@ -12,6 +15,7 @@ class AccountsScreen extends StatefulWidget {
 class _AccountsScreenState extends State<AccountsScreen> {
   List _accounts = [];
   String _filterType = 'الكل';
+  String _sortBy = 'code'; // code | balance_desc | balance_asc
   String _searchQuery = '';
   final _searchCtrl = TextEditingController();
 
@@ -41,16 +45,443 @@ class _AccountsScreenState extends State<AccountsScreen> {
     }
   }
 
+  IconData _typeIcon(String type) {
+    switch (type) {
+      case 'أصول':
+        return Icons.account_balance_rounded;
+      case 'خصوم':
+        return Icons.credit_card_rounded;
+      case 'إيرادات':
+        return Icons.trending_up_rounded;
+      case 'مصروفات':
+        return Icons.trending_down_rounded;
+      default:
+        return Icons.account_balance_wallet_rounded;
+    }
+  }
+
+  Future<void> _printAccountStatementPdf({
+    required String code,
+    required String name,
+    required String type,
+    required double totalDebit,
+    required double totalCredit,
+    required double balance,
+    required List rows,
+  }) async {
+    final doc = pw.Document();
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(24),
+        build: (pw.Context context) => [
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('ONYX NEBRAS ULTRA ERP', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+                  pw.Text('Account Statement / كشف حساب تفصيلي', style: const pw.TextStyle(fontSize: 11)),
+                ],
+              ),
+              pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.end,
+                children: [
+                  pw.Text('Account: $code', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
+                  pw.Text('Type: $type', style: const pw.TextStyle(fontSize: 10)),
+                ],
+              ),
+            ],
+          ),
+          pw.Divider(),
+          pw.SizedBox(height: 6),
+          pw.Text('Name: $name', style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold)),
+          pw.SizedBox(height: 8),
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text('Total Debit: \$${totalDebit.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 10)),
+              pw.Text('Total Credit: \$${totalCredit.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 10)),
+              pw.Text('Current Balance: \$${balance.toStringAsFixed(2)}', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold)),
+            ],
+          ),
+          pw.SizedBox(height: 12),
+          pw.TableHelper.fromTextArray(
+            headers: ['Date', 'Ref', 'Debit', 'Credit', 'Note'],
+            data: rows.map((r) {
+              final d = (r['debit'] as num?)?.toDouble() ?? 0.0;
+              final c = (r['credit'] as num?)?.toDouble() ?? 0.0;
+              return [
+                '${r['date']}',
+                '${r['ref_no']}',
+                d > 0 ? '\$${d.toStringAsFixed(2)}' : '-',
+                c > 0 ? '\$${c.toStringAsFixed(2)}' : '-',
+                '${r['note']}',
+              ];
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => doc.save(),
+      name: 'statement_$code.pdf',
+    );
+  }
+
   void _showStatementDialog(String code, String name, String type, double balance) async {
-    final rows = await DbHelper.instance.getAccountStatement(code);
+    final allRows = await DbHelper.instance.getAccountStatement(code);
     if (!mounted) return;
 
-    double totalDebit = 0;
-    double totalCredit = 0;
-    for (final r in rows) {
-      totalDebit += (r['debit'] as num?)?.toDouble() ?? 0.0;
-      totalCredit += (r['credit'] as num?)?.toDouble() ?? 0.0;
-    }
+    String stFilter = 'الكل'; // الكل | مدين | دائن
+    String stSearch = '';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final rows = allRows.where((r) {
+            final d = (r['debit'] as num?)?.toDouble() ?? 0.0;
+            final c = (r['credit'] as num?)?.toDouble() ?? 0.0;
+            if (stFilter == 'مدين' && d <= 0) return false;
+            if (stFilter == 'دائن' && c <= 0) return false;
+            if (stSearch.isNotEmpty) {
+              final q = stSearch.toLowerCase();
+              if (!'${r['note']}'.toLowerCase().contains(q) && !'${r['ref_no']}'.toLowerCase().contains(q)) {
+                return false;
+              }
+            }
+            return true;
+          }).toList();
+
+          double totalDebit = 0;
+          double totalCredit = 0;
+          for (final r in allRows) {
+            totalDebit += (r['debit'] as num?)?.toDouble() ?? 0.0;
+            totalCredit += (r['credit'] as num?)?.toDouble() ?? 0.0;
+          }
+
+          double running = 0;
+          final color = _typeColor(type);
+
+          return Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+              titlePadding: const EdgeInsets.fromLTRB(20, 18, 20, 10),
+              title: Row(
+                children: [
+                  Container(
+                    width: 44,
+                    height: 44,
+                    decoration: BoxDecoration(color: color.withOpacity(0.14), borderRadius: BorderRadius.circular(12)),
+                    child: Icon(_typeIcon(type), color: color, size: 22),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('كشف حساب: $name', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+                        Text('رقم الحساب: $code  •  التصنيف: $type  •  ${allRows.length} حركة', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.print_rounded, color: AppTheme.primaryTeal),
+                    tooltip: 'طباعة / تصدير PDF',
+                    onPressed: () => _printAccountStatementPdf(
+                      code: code,
+                      name: name,
+                      type: type,
+                      totalDebit: totalDebit,
+                      totalCredit: totalCredit,
+                      balance: balance,
+                      rows: rows,
+                    ),
+                  ),
+                ],
+              ),
+              content: SizedBox(
+                width: 620,
+                child: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(child: _miniKpi('إجمالي المدين', '\$${totalDebit.toStringAsFixed(2)}', AppTheme.successGreen)),
+                          const SizedBox(width: 8),
+                          Expanded(child: _miniKpi('إجمالي الدائن', '\$${totalCredit.toStringAsFixed(2)}', AppTheme.dangerRed)),
+                          const SizedBox(width: 8),
+                          Expanded(child: _miniKpi('الرصيد الحالي', '\$${balance.toStringAsFixed(2)}', AppTheme.primaryTeal)),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: TextField(
+                              decoration: const InputDecoration(
+                                hintText: 'بحث بالمرجع أو البيان...',
+                                prefixIcon: Icon(Icons.search_rounded, size: 18),
+                                isDense: true,
+                              ),
+                              onChanged: (v) => setDialogState(() => stSearch = v.trim()),
+                            ),
+                          ),
+                          const SizedBox(width: 10),
+                          ...['الكل', 'مدين', 'دائن'].map((f) {
+                            final active = stFilter == f;
+                            return Padding(
+                              padding: const EdgeInsets.only(right: 4),
+                              child: InkWell(
+                                onTap: () => setDialogState(() => stFilter = f),
+                                borderRadius: BorderRadius.circular(8),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                                  decoration: BoxDecoration(
+                                    color: active ? AppTheme.primaryTeal : AppTheme.canvasBg,
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(color: active ? AppTheme.primaryTeal : AppTheme.borderLight),
+                                  ),
+                                  child: Text(f, style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      if (rows.isEmpty)
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(28),
+                          decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(12)),
+                          child: const Center(
+                            child: Text('لا توجد حركات مطابقة في دفتر اليومية لهذا الحساب.', style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5)),
+                          ),
+                        )
+                      else
+                        ...rows.map((r) {
+                          final d = (r['debit'] as num?)?.toDouble() ?? 0.0;
+                          final c = (r['credit'] as num?)?.toDouble() ?? 0.0;
+                          final isDebit = d > 0;
+                          running += (d - c);
+                          return Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: AppTheme.canvasBg,
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: AppTheme.borderLight),
+                            ),
+                            child: Row(
+                              children: [
+                                CircleAvatar(
+                                  radius: 16,
+                                  backgroundColor: (isDebit ? AppTheme.successGreen : AppTheme.dangerRed).withOpacity(0.14),
+                                  child: Icon(
+                                    isDebit ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+                                    size: 16,
+                                    color: isDebit ? AppTheme.successGreen : AppTheme.dangerRed,
+                                  ),
+                                ),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Column(
+                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    children: [
+                                      Text('${r['note']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
+                                      Text('المرجع: ${r['ref_no']}  •  التاريخ: ${r['date']}', style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted)),
+                                    ],
+                                  ),
+                                ),
+                                Column(
+                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                  children: [
+                                    Text(
+                                      isDebit ? '+\$${d.toStringAsFixed(2)}' : '-\$${c.toStringAsFixed(2)}',
+                                      style: TextStyle(
+                                        fontSize: 13,
+                                        fontWeight: FontWeight.w800,
+                                        color: isDebit ? AppTheme.successGreen : AppTheme.dangerRed,
+                                      ),
+                                    ),
+                                    Text(
+                                      'التراكمي: \$${running.toStringAsFixed(2)}',
+                                      style: const TextStyle(fontSize: 10, color: AppTheme.textMuted),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        }),
+                    ],
+                  ),
+                ),
+              ),
+              actions: [
+                TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق')),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                  onPressed: () => _printAccountStatementPdf(
+                    code: code,
+                    name: name,
+                    type: type,
+                    totalDebit: totalDebit,
+                    totalCredit: totalCredit,
+                    balance: balance,
+                    rows: rows,
+                  ),
+                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                  label: const Text('تصدير PDF'),
+                ),
+              ],
+            ),
+          );
+        },
+      ),
+    );
+  }
+
+  void _showManualJournalDialog() {
+    if (_accounts.length < 2) return;
+    String debitCode = '${_accounts[0]['code']}';
+    String creditCode = '${_accounts[1]['code']}';
+    final amountCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+    final refCtrl = TextEditingController(text: 'MAN-${DateTime.now().millisecondsSinceEpoch.toString().substring(8)}');
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: const Row(
+              children: [
+                Icon(Icons.compare_arrows_rounded, color: AppTheme.accentGold),
+                SizedBox(width: 8),
+                Text('إنشاء قيد يومي مزدوج يدوي', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+              ],
+            ),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    DropdownButtonFormField<String>(
+                      value: debitCode,
+                      decoration: const InputDecoration(labelText: 'الحساب المدين (من حـ/)'),
+                      items: _accounts.map((a) {
+                        return DropdownMenuItem<String>(value: '${a['code']}', child: Text('${a['code']} - ${a['name']}'));
+                      }).toList(),
+                      onChanged: (v) => setDialogState(() => debitCode = v ?? debitCode),
+                    ),
+                    const SizedBox(height: 10),
+                    DropdownButtonFormField<String>(
+                      value: creditCode,
+                      decoration: const InputDecoration(labelText: 'الحساب الدائن (إلى حـ/)'),
+                      items: _accounts.map((a) {
+                        return DropdownMenuItem<String>(value: '${a['code']}', child: Text('${a['code']} - ${a['name']}'));
+                      }).toList(),
+                      onChanged: (v) => setDialogState(() => creditCode = v ?? creditCode),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: amountCtrl,
+                            keyboardType: TextInputType.number,
+                            decoration: const InputDecoration(labelText: 'المبلغ (\$)'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: refCtrl,
+                            decoration: const InputDecoration(labelText: 'رقم المرجع'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: noteCtrl,
+                      decoration: const InputDecoration(labelText: 'البيان / شرح القيد'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg),
+                onPressed: () async {
+                  final amt = double.tryParse(amountCtrl.text.trim()) ?? 0.0;
+                  if (amt <= 0 || debitCode == creditCode) return;
+                  final db = await DbHelper.instance.database;
+                  final now = DateTime.now();
+                  final dateStr = '${now.day}/${now.month}/${now.year}';
+                  final entryNo = 'JE-${now.millisecondsSinceEpoch.toString().substring(6)}';
+                  final note = noteCtrl.text.trim().isEmpty ? 'قيد يومي يدوي' : noteCtrl.text.trim();
+                  final ref = refCtrl.text.trim();
+
+                  await db.transaction((txn) async {
+                    await txn.insert('journal_entries', {
+                      'entry_no': entryNo,
+                      'date': dateStr,
+                      'ref_no': ref,
+                      'account_code': debitCode,
+                      'debit': amt,
+                      'credit': 0.0,
+                      'note': note,
+                    });
+                    await txn.insert('journal_entries', {
+                      'entry_no': entryNo,
+                      'date': dateStr,
+                      'ref_no': ref,
+                      'account_code': creditCode,
+                      'debit': 0.0,
+                      'credit': amt,
+                      'note': note,
+                    });
+                    await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [amt, debitCode]);
+                    await txn.rawUpdate('UPDATE accounts SET balance = balance - ? WHERE code = ?', [amt, creditCode]);
+                  });
+
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  _loadData();
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(backgroundColor: AppTheme.successGreen, content: Text('تم ترحيل القيد المزدوج $entryNo بنجاح')),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.check_circle_rounded, size: 16),
+                label: const Text('ترحيل القيد'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showAddOrEditAccountDialog({Map? existing}) {
+    final isEdit = existing != null;
+    final codeCtrl = TextEditingController(text: isEdit ? '${existing['code']}' : '');
+    final nameCtrl = TextEditingController(text: isEdit ? '${existing['name']}' : '');
+    final balanceCtrl = TextEditingController(text: isEdit ? '${existing['balance']}' : '0');
+    String selectedType = isEdit ? '${existing['type']}' : 'أصول';
 
     showDialog(
       context: context,
@@ -60,119 +491,15 @@ class _AccountsScreenState extends State<AccountsScreen> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           title: Row(
             children: [
-              CircleAvatar(
-                backgroundColor: _typeColor(type).withOpacity(0.14),
-                child: Icon(Icons.receipt_long_rounded, color: _typeColor(type), size: 20),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('كشف حساب: $name', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
-                    Text('رقم الحساب: $code  •  التصنيف: $type', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          content: SizedBox(
-            width: 560,
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Expanded(child: _miniKpi('إجمالي المدين', '\$${totalDebit.toStringAsFixed(2)}', AppTheme.successGreen)),
-                      const SizedBox(width: 8),
-                      Expanded(child: _miniKpi('إجمالي الدائن', '\$${totalCredit.toStringAsFixed(2)}', AppTheme.dangerRed)),
-                      const SizedBox(width: 8),
-                      Expanded(child: _miniKpi('الرصيد الحالي', '\$${balance.toStringAsFixed(2)}', AppTheme.primaryTeal)),
-                    ],
-                  ),
-                  const SizedBox(height: 14),
-                  if (rows.isEmpty)
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(24),
-                      decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(12)),
-                      child: const Center(
-                        child: Text('لا توجد حركات مسجلة في دفتر اليومية لهذا الحساب بعد.', style: TextStyle(color: AppTheme.textMuted, fontSize: 12.5)),
-                      ),
-                    )
-                  else
-                    ...rows.map((r) {
-                      final d = (r['debit'] as num?)?.toDouble() ?? 0.0;
-                      final c = (r['credit'] as num?)?.toDouble() ?? 0.0;
-                      final isDebit = d > 0;
-                      return Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                        decoration: BoxDecoration(
-                          color: AppTheme.canvasBg,
-                          borderRadius: BorderRadius.circular(10),
-                          border: Border.all(color: AppTheme.borderLight),
-                        ),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text('${r['note']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5)),
-                                  Text('المرجع: ${r['ref_no']}  •  التاريخ: ${r['date']}', style: const TextStyle(fontSize: 10.5, color: AppTheme.textMuted)),
-                                ],
-                              ),
-                            ),
-                            Text(
-                              isDebit ? '+\$${d.toStringAsFixed(2)} (مدين)' : '-\$${c.toStringAsFixed(2)} (دائن)',
-                              style: TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w800,
-                                color: isDebit ? AppTheme.successGreen : AppTheme.dangerRed,
-                              ),
-                            ),
-                          ],
-                        ),
-                      );
-                    }),
-                ],
-              ),
-            ),
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إغلاق')),
-          ],
-        ),
-      ),
-    );
-  }
-
-  void _showAddAccountDialog() {
-    final codeCtrl = TextEditingController();
-    final nameCtrl = TextEditingController();
-    final balanceCtrl = TextEditingController(text: '0');
-    String selectedType = 'أصول';
-
-    showDialog(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: const Row(
-            children: [
-              Icon(Icons.account_balance_wallet_rounded, color: AppTheme.primaryTeal),
-              SizedBox(width: 8),
-              Text('إضافة حساب جديد لدليل الحسابات', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              Icon(isEdit ? Icons.edit_rounded : Icons.account_balance_wallet_rounded, color: AppTheme.primaryTeal),
+              const SizedBox(width: 8),
+              Text(isEdit ? 'تعديل بيانات الحساب' : 'إضافة حساب جديد لدليل الحسابات', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
             ],
           ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              TextField(controller: codeCtrl, decoration: const InputDecoration(labelText: 'رقم الحساب (مثال: 1205)')),
+              TextField(controller: codeCtrl, enabled: !isEdit, decoration: const InputDecoration(labelText: 'رقم الحساب (مثال: 1205)')),
               const SizedBox(height: 10),
               TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'اسم الحساب')),
               const SizedBox(height: 10),
@@ -188,7 +515,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
                 onChanged: (v) => selectedType = v ?? 'أصول',
               ),
               const SizedBox(height: 10),
-              TextField(controller: balanceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الرصيد الافتتاحي (\$)')),
+              TextField(controller: balanceCtrl, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'الرصيد الحالي (\$)')),
             ],
           ),
           actions: [
@@ -207,7 +534,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
                 _loadData();
               },
               icon: const Icon(Icons.save_rounded, size: 16),
-              label: const Text('حفظ الحساب'),
+              label: const Text('حفظ'),
             ),
           ],
         ),
@@ -242,6 +569,13 @@ class _AccountsScreenState extends State<AccountsScreen> {
       }
     }
 
+    final Map totalsByType = {
+      'أصول': assets,
+      'خصوم': liabilities,
+      'إيرادات': revenues,
+      'مصروفات': expenses,
+    };
+
     final filtered = _accounts.where((a) {
       if (_filterType != 'الكل' && a['type'] != _filterType) return false;
       if (_searchQuery.isEmpty) return true;
@@ -249,24 +583,51 @@ class _AccountsScreenState extends State<AccountsScreen> {
       return '${a['name']}'.toLowerCase().contains(q) || '${a['code']}'.toLowerCase().contains(q);
     }).toList();
 
+    filtered.sort((a, b) {
+      if (_sortBy == 'balance_desc') {
+        return ((b['balance'] as num?)?.toDouble() ?? 0).compareTo((a['balance'] as num?)?.toDouble() ?? 0);
+      }
+      if (_sortBy == 'balance_asc') {
+        return ((a['balance'] as num?)?.toDouble() ?? 0).compareTo((b['balance'] as num?)?.toDouble() ?? 0);
+      }
+      return '${a['code']}'.compareTo('${b['code']}');
+    });
+
+    final netPosition = assets - liabilities;
+
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 12,
           children: [
-            const Column(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('الحسابات العامة ودليل الحسابات', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('استعراض الأرصدة، إضافة الحسابات، وكشوف الحسابات التفصيلية', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                const Text('الحسابات العامة ودليل الحسابات', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+                Text('صافي المركز المالي (الأصول - الخصوم): \$${netPosition.toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, color: AppTheme.primaryTeal, fontWeight: FontWeight.bold)),
               ],
             ),
-            ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12)),
-              onPressed: _showAddAccountDialog,
-              icon: const Icon(Icons.add_rounded, size: 18),
-              label: const Text('حساب جديد', style: TextStyle(fontWeight: FontWeight.bold)),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg, padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12)),
+                  onPressed: _showManualJournalDialog,
+                  icon: const Icon(Icons.compare_arrows_rounded, size: 18),
+                  label: const Text('قيد يدوي', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                const SizedBox(width: 8),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12)),
+                  onPressed: () => _showAddOrEditAccountDialog(),
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: const Text('حساب جديد', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
             ),
           ],
         ),
@@ -291,13 +652,40 @@ class _AccountsScreenState extends State<AccountsScreen> {
           decoration: AppTheme.cardDecoration(),
           child: Column(
             children: [
-              TextField(
-                controller: _searchCtrl,
-                decoration: const InputDecoration(
-                  hintText: 'ابحث برقم الحساب أو اسمه...',
-                  prefixIcon: Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
-                ),
-                onChanged: (v) => setState(() => _searchQuery = v.trim()),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _searchCtrl,
+                      decoration: const InputDecoration(
+                        hintText: 'ابحث برقم الحساب أو اسمه...',
+                        prefixIcon: Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+                      ),
+                      onChanged: (v) => setState(() => _searchQuery = v.trim()),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  PopupMenuButton<String>(
+                    initialValue: _sortBy,
+                    onSelected: (v) => setState(() => _sortBy = v),
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(value: 'code', child: Text('ترتيب: رقم الحساب')),
+                      PopupMenuItem(value: 'balance_desc', child: Text('ترتيب: أعلى رصيد')),
+                      PopupMenuItem(value: 'balance_asc', child: Text('ترتيب: أقل رصيد')),
+                    ],
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.borderLight)),
+                      child: const Row(
+                        children: [
+                          Icon(Icons.sort_rounded, size: 18, color: AppTheme.primaryTeal),
+                          SizedBox(width: 4),
+                          Text('فرز', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
               ),
               const SizedBox(height: 12),
               SingleChildScrollView(
@@ -336,16 +724,18 @@ class _AccountsScreenState extends State<AccountsScreen> {
             crossAxisCount: isWide ? 3 : 1,
             mainAxisSpacing: 12,
             crossAxisSpacing: 12,
-            childAspectRatio: isWide ? 2.0 : 2.8,
+            childAspectRatio: isWide ? 1.85 : 2.5,
           ),
           itemCount: filtered.length,
           itemBuilder: (context, index) {
-            final a = filtered[index];
+            final a = filtered[index] as Map;
             final code = '${a['code']}';
             final name = '${a['name']}';
             final type = '${a['type']}';
             final bal = (a['balance'] as num?)?.toDouble() ?? 0.0;
             final color = _typeColor(type);
+            final typeTotal = (totalsByType[type] as num?)?.toDouble() ?? 1.0;
+            final ratio = typeTotal > 0 ? (bal.abs() / typeTotal).clamp(0.0, 1.0) : 0.0;
 
             return InkWell(
               onTap: () => _showStatementDialog(code, name, type, bal),
@@ -363,7 +753,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
                           width: 40,
                           height: 40,
                           decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(10)),
-                          child: Icon(Icons.account_balance_wallet_rounded, color: color, size: 20),
+                          child: Icon(_typeIcon(type), color: color, size: 20),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
@@ -371,26 +761,39 @@ class _AccountsScreenState extends State<AccountsScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: AppTheme.textDark)),
-                              Text('حساب رقم: $code', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                              Text('رقم: $code  •  $type', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
                             ],
                           ),
                         ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(8)),
-                          child: Text(type, style: TextStyle(color: color, fontSize: 10.5, fontWeight: FontWeight.bold)),
+                        IconButton(
+                          icon: const Icon(Icons.edit_outlined, size: 18, color: AppTheme.textMuted),
+                          tooltip: 'تعديل الحساب',
+                          onPressed: () => _showAddOrEditAccountDialog(existing: a),
                         ),
                       ],
                     ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Text('\$${bal.toStringAsFixed(2)}', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: color)),
-                        const Row(
+                        LinearProgressIndicator(
+                          value: ratio,
+                          minHeight: 5,
+                          backgroundColor: AppTheme.canvasBg,
+                          color: color,
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        const SizedBox(height: 8),
+                        Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text('كشف الحساب', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
-                            SizedBox(width: 4),
-                            Icon(Icons.arrow_back_ios_new_rounded, size: 12, color: AppTheme.primaryTeal),
+                            Text('\$${bal.toStringAsFixed(2)}', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: color)),
+                            const Row(
+                              children: [
+                                Text('كشف الحساب', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
+                                SizedBox(width: 4),
+                                Icon(Icons.arrow_back_ios_new_rounded, size: 12, color: AppTheme.primaryTeal),
+                              ],
+                            ),
                           ],
                         ),
                       ],
