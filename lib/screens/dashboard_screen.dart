@@ -10,6 +10,7 @@ import 'treasury_screen.dart';
 import 'reports_screen.dart';
 import 'users_screen.dart';
 import 'settings_screen.dart';
+import 'login_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -54,6 +55,47 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _cashTotal = (summary['cash'] as num?)?.toDouble() ?? 0;
       _recentInvoices = List.from(summary['recent'] ?? []);
     });
+  }
+
+  void _confirmLogout() {
+    showDialog(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          title: const Row(
+            children: [
+              Icon(Icons.logout_rounded, color: AppTheme.dangerRed),
+              SizedBox(width: 8),
+              Text('تسجيل الخروج', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            ],
+          ),
+          content: const Text('هل تريد تسجيل الخروج والعودة إلى شاشة الدخول؟', style: TextStyle(fontSize: 13)),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.dangerRed,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () {
+                Navigator.of(ctx).pop();
+                Navigator.of(context).pushAndRemoveUntil(
+                  MaterialPageRoute(builder: (_) => const LoginScreen()),
+                  (route) => false,
+                );
+              },
+              icon: const Icon(Icons.logout_rounded, size: 16),
+              label: const Text('خروج'),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   Widget _buildActiveScreen(bool isWide) {
@@ -226,6 +268,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ],
                   ),
                 ),
+                IconButton(
+                  icon: const Icon(Icons.logout_rounded, color: AppTheme.lightGold, size: 20),
+                  tooltip: 'تسجيل الخروج',
+                  onPressed: _confirmLogout,
+                ),
               ],
             ),
           ),
@@ -319,7 +366,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // شريط ترحيب تنفيذي فاخر
         Container(
           width: double.infinity,
           padding: const EdgeInsets.all(22),
