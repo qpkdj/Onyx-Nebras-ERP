@@ -18,7 +18,7 @@ class DbHelper {
     final path = join(dbPath, 'onyx_nebras_ultra_erp.db');
     return await openDatabase(
       path,
-      version: 2,
+      version: 3,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
     );
@@ -32,6 +32,16 @@ class DbHelper {
         name TEXT,
         type TEXT,
         balance REAL DEFAULT 0
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE currencies (
+        code TEXT PRIMARY KEY,
+        name TEXT,
+        symbol TEXT,
+        rate REAL DEFAULT 1.0,
+        is_base INTEGER DEFAULT 0
       )
     ''');
 
@@ -55,6 +65,7 @@ class DbHelper {
         subtotal REAL DEFAULT 0,
         discount REAL DEFAULT 0,
         total REAL,
+        currency TEXT DEFAULT 'USD',
         payment_method TEXT DEFAULT 'نقدي',
         status TEXT
       )
@@ -93,28 +104,12 @@ class DbHelper {
         type TEXT,
         party_name TEXT,
         amount REAL,
+        currency TEXT DEFAULT 'USD',
         date TEXT
       )
     ''');
 
-    // بيانات أولية
-    await db.insert('accounts', {'code': '1001', 'name': 'الصندوق الرئيسي', 'type': 'أصول', 'balance': 120450.0});
-    await db.insert('accounts', {'code': '1002', 'name': 'بنك الكريمي', 'type': 'أصول', 'balance': 195500.0});
-    await db.insert('accounts', {'code': '1201', 'name': 'ذمم العملاء', 'type': 'أصول', 'balance': 0.0});
-    await db.insert('accounts', {'code': '2001', 'name': 'الموردين', 'type': 'خصوم', 'balance': 42300.0});
-    await db.insert('accounts', {'code': '4001', 'name': 'إيرادات المبيعات', 'type': 'إيرادات', 'balance': 428500.0});
-    await db.insert('accounts', {'code': '5001', 'name': 'مصروفات الرواتب', 'type': 'مصروفات', 'balance': 85000.0});
-
-    await db.insert('items', {'barcode': '6281001', 'name': 'صنف رقم 1 - إلكترونيات', 'qty': 45, 'price': 120.0});
-    await db.insert('items', {'barcode': '6281002', 'name': 'صنف رقم 2 - إكسسوارات', 'qty': 180, 'price': 15.0});
-    await db.insert('items', {'barcode': '6281003', 'name': 'صنف رقم 3 - أجهزة شبكات', 'qty': 12, 'price': 85.0});
-
-    await db.insert('invoices', {'invoice_no': 'INV-1001', 'kind': 'sale', 'party_name': 'مؤسسة النور التجارية', 'date': '22/12/2026', 'subtotal': 4200.0, 'discount': 0.0, 'total': 4200.0, 'payment_method': 'نقدي', 'status': 'مدفوعة'});
-    await db.insert('invoices', {'invoice_no': 'INV-1002', 'kind': 'sale', 'party_name': 'محلات الأمل', 'date': '23/12/2026', 'subtotal': 1850.0, 'discount': 0.0, 'total': 1850.0, 'payment_method': 'آجل', 'status': 'آجل'});
-    await db.insert('invoices', {'invoice_no': 'PUR-201', 'kind': 'purchase', 'party_name': 'شركة الوفاء للاستيراد', 'date': '20/12/2026', 'subtotal': 12500.0, 'discount': 0.0, 'total': 12500.0, 'payment_method': 'نقدي', 'status': 'مكتمل'});
-
-    await db.insert('vouchers', {'voucher_no': 'RV-501', 'type': 'سند قبض', 'party_name': 'مؤسسة النور', 'amount': 2500.0, 'date': '23/12/2026'});
-    await db.insert('vouchers', {'voucher_no': 'PV-302', 'type': 'سند صرف', 'party_name': 'مصروف كهرباء', 'amount': 320.0, 'date': '23/12/2026'});
+    await _seedInitialData(db);
   }
 
   Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
@@ -153,6 +148,63 @@ class DbHelper {
         await db.execute("ALTER TABLE invoices ADD COLUMN payment_method TEXT DEFAULT 'نقدي'");
       } catch (_) {}
     }
+    if (oldVersion < 3) {
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS currencies (
+          code TEXT PRIMARY KEY,
+          name TEXT,
+          symbol TEXT,
+          rate REAL DEFAULT 1.0,
+          is_base INTEGER DEFAULT 0
+        )
+      ''');
+      try {
+        await db.execute("ALTER TABLE invoices ADD COLUMN currency TEXT DEFAULT 'USD'");
+      } catch (_) {}
+      try {
+        await db.execute("ALTER TABLE vouchers ADD COLUMN currency TEXT DEFAULT 'USD'");
+      } catch (_) {}
+      await _seedCurrencies(db);
+    }
+  }
+
+  Future<void> _seedCurrencies(Database db) async {
+    await db.insert('currencies', {'code': 'USD', 'name': 'دولار أمريكي', 'symbol': '\$', 'rate': 1.0, 'is_base': 1}, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.insert('currencies', {'code': 'YER', 'name': 'ريال يمني', 'symbol': 'ر.ي', 'rate': 535.0, 'is_base': 0}, conflictAlgorithm: ConflictAlgorithm.ignore);
+    await db.insert('currencies', {'code': 'SAR', 'name': 'ريال سعودي', 'symbol': 'ر.س', 'rate': 3.75, 'is_base': 0}, conflictAlgorithm: ConflictAlgorithm.ignore);
+  }
+
+  Future<void> _seedInitialData(Database db) async {
+    await _seedCurrencies(db);
+
+    await db.insert('accounts', {'code': '1001', 'name': 'الصندوق الرئيسي', 'type': 'أصول', 'balance': 120450.0});
+    await db.insert('accounts', {'code': '1002', 'name': 'بنك الكريمي', 'type': 'أصول', 'balance': 195500.0});
+    await db.insert('accounts', {'code': '1201', 'name': 'ذمم العملاء', 'type': 'أصول', 'balance': 0.0});
+    await db.insert('accounts', {'code': '2001', 'name': 'الموردين', 'type': 'خصوم', 'balance': 42300.0});
+    await db.insert('accounts', {'code': '4001', 'name': 'إيرادات المبيعات', 'type': 'إيرادات', 'balance': 428500.0});
+    await db.insert('accounts', {'code': '5001', 'name': 'مصروفات الرواتب', 'type': 'مصروفات', 'balance': 85000.0});
+
+    await db.insert('items', {'barcode': '6281001', 'name': 'صنف رقم 1 - إلكترونيات', 'qty': 45, 'price': 120.0});
+    await db.insert('items', {'barcode': '6281002', 'name': 'صنف رقم 2 - إكسسوارات', 'qty': 180, 'price': 15.0});
+    await db.insert('items', {'barcode': '6281003', 'name': 'صنف رقم 3 - أجهزة شبكات', 'qty': 12, 'price': 85.0});
+
+    await db.insert('invoices', {'invoice_no': 'INV-1001', 'kind': 'sale', 'party_name': 'مؤسسة النور التجارية', 'date': '22/12/2026', 'subtotal': 4200.0, 'discount': 0.0, 'total': 4200.0, 'currency': 'USD', 'payment_method': 'نقدي', 'status': 'مدفوعة'});
+    await db.insert('invoices', {'invoice_no': 'INV-1002', 'kind': 'sale', 'party_name': 'محلات الأمل', 'date': '23/12/2026', 'subtotal': 1850.0, 'discount': 0.0, 'total': 1850.0, 'currency': 'USD', 'payment_method': 'آجل', 'status': 'آجل'});
+    await db.insert('invoices', {'invoice_no': 'PUR-201', 'kind': 'purchase', 'party_name': 'شركة الوفاء للاستيراد', 'date': '20/12/2026', 'subtotal': 12500.0, 'discount': 0.0, 'total': 12500.0, 'currency': 'USD', 'payment_method': 'نقدي', 'status': 'مكتمل'});
+
+    await db.insert('vouchers', {'voucher_no': 'RV-501', 'type': 'سند قبض', 'party_name': 'مؤسسة النور', 'amount': 2500.0, 'currency': 'USD', 'date': '23/12/2026'});
+    await db.insert('vouchers', {'voucher_no': 'PV-302', 'type': 'سند صرف', 'party_name': 'مصروف كهرباء', 'amount': 320.0, 'currency': 'USD', 'date': '23/12/2026'});
+  }
+
+  // ---- العملات وأسعار الصرف ----
+  Future<List> getCurrencies() async {
+    final db = await database;
+    return await db.query('currencies', orderBy: 'is_base DESC, code ASC');
+  }
+
+  Future<void> updateCurrencyRate(String code, double rate) async {
+    final db = await database;
+    await db.update('currencies', {'rate': rate}, where: 'code = ?', whereArgs: [code]);
   }
 
   // ---- الحسابات ----
@@ -214,7 +266,6 @@ class DbHelper {
         }
       }
 
-      // قيد محاسبي مزدوج تلقائي
       if (kind == 'sale') {
         final debitAccount = paymentMethod == 'آجل'
             ? '1201'
@@ -264,6 +315,29 @@ class DbHelper {
     } else {
       await db.rawUpdate('UPDATE accounts SET balance = balance - ? WHERE code = ?', [amount, '1001']);
     }
+  }
+
+  // ---- القيود اليومية وميزان المراجعة ----
+  Future<List> getJournalEntries() async {
+    final db = await database;
+    return await db.query('journal_entries', orderBy: 'id DESC', limit: 100);
+  }
+
+  Future<List> getTrialBalance() async {
+    final db = await database;
+    return await db.rawQuery('''
+      SELECT 
+        a.code,
+        a.name,
+        a.type,
+        COALESCE(SUM(j.debit), 0) as total_debit,
+        COALESCE(SUM(j.credit), 0) as total_credit,
+        a.balance
+      FROM accounts a
+      LEFT JOIN journal_entries j ON a.code = j.account_code
+      GROUP BY a.code, a.name, a.type, a.balance
+      ORDER BY a.code ASC
+    ''');
   }
 
   // ---- ملخص الداشبورد ----
