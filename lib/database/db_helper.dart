@@ -87,36 +87,36 @@ class DbHelper {
   }
 
   // ---- الحسابات ----
-  Future<List>> getAccounts() async {
+  Future<List> getAccounts() async {
     final db = await database;
     return await db.query('accounts', orderBy: 'code ASC');
   }
 
-  Future<void> insertAccount(Map<String, dynamic> row) async {
+  Future<void> insertAccount(Map row) async {
     final db = await database;
-    await db.insert('accounts', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert('accounts', Map<String, Object?>.from(row), conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // ---- الأصناف والمخزون ----
-  Future<List>> getItems() async {
+  Future<List> getItems() async {
     final db = await database;
     return await db.query('items', orderBy: 'id DESC');
   }
 
-  Future<void> insertItem(Map<String, dynamic> row) async {
+  Future<void> insertItem(Map row) async {
     final db = await database;
-    await db.insert('items', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert('items', Map<String, Object?>.from(row), conflictAlgorithm: ConflictAlgorithm.replace);
   }
 
   // ---- الفواتير (مبيعات / مشتريات) ----
-  Future<List>> getInvoices(String kind) async {
+  Future<List> getInvoices(String kind) async {
     final db = await database;
     return await db.query('invoices', where: 'kind = ?', whereArgs: [kind], orderBy: 'id DESC');
   }
 
-  Future<void> insertInvoice(Map<String, dynamic> row) async {
+  Future<void> insertInvoice(Map row) async {
     final db = await database;
-    await db.insert('invoices', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert('invoices', Map<String, Object?>.from(row), conflictAlgorithm: ConflictAlgorithm.replace);
     final total = (row['total'] as num?)?.toDouble() ?? 0.0;
     if (row['kind'] == 'sale' && row['status'] == 'مدفوعة') {
       await db.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [total, '1001']);
@@ -125,14 +125,14 @@ class DbHelper {
   }
 
   // ---- السندات ----
-  Future<List>> getVouchers() async {
+  Future<List> getVouchers() async {
     final db = await database;
     return await db.query('vouchers', orderBy: 'id DESC');
   }
 
-  Future<void> insertVoucher(Map<String, dynamic> row) async {
+  Future<void> insertVoucher(Map row) async {
     final db = await database;
-    await db.insert('vouchers', row, conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert('vouchers', Map<String, Object?>.from(row), conflictAlgorithm: ConflictAlgorithm.replace);
     final amount = (row['amount'] as num?)?.toDouble() ?? 0.0;
     if (row['type'] == 'سند قبض') {
       await db.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [amount, '1001']);
@@ -142,7 +142,7 @@ class DbHelper {
   }
 
   // ---- ملخص الداشبورد ----
-  Future> getDashboardSummary() async {
+  Future getDashboardSummary() async {
     final db = await database;
     final salesRes = await db.rawQuery("SELECT SUM(total) as t FROM invoices WHERE kind = 'sale'");
     final purRes = await db.rawQuery("SELECT SUM(total) as t FROM invoices WHERE kind = 'purchase'");
