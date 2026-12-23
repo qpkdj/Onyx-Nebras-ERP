@@ -2,7 +2,6 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'dashboard_screen.dart';
-import 'login_screen.dart';
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -59,7 +58,7 @@ class _LoginScreenState extends State<LoginScreen> {
 
     setState(() => _loading = false);
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const DashboardScreen()),
+      MaterialPageRoute(builder: (_) => DashboardScreen(currentUser: user)),
     );
   }
 
