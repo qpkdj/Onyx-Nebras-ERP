@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:fl_chart/fl_chart.dart';
 import '../theme/app_theme.dart';
+import '../database/db_helper.dart';
 import 'accounts_screen.dart';
 import 'sales_screen.dart';
 import 'purchases_screen.dart';
@@ -19,6 +20,11 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   int _selectedIndex = 0;
+  double _salesTotal = 0;
+  double _expensesTotal = 0;
+  double _profitTotal = 0;
+  double _cashTotal = 0;
+  List> _recentInvoices = [];
 
   final _menuItems = [
     {'title': 'الرئيسية', 'icon': Icons.home_outlined},
@@ -31,6 +37,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
     {'title': 'إدارة المستخدمين', 'icon': Icons.people_outline},
     {'title': 'الإعدادات', 'icon': Icons.settings_outlined},
   ];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadDashboard();
+  }
+
+  Future<void> _loadDashboard() async {
+    final summary = await DbHelper.instance.getDashboardSummary();
+    if (!mounted) return;
+    setState(() {
+      _salesTotal = (summary['sales'] as num?)?.toDouble() ?? 0;
+      _expensesTotal = (summary['expenses'] as num?)?.toDouble() ?? 0;
+      _profitTotal = (summary['profit'] as num?)?.toDouble() ?? 0;
+      _cashTotal = (summary['cash'] as num?)?.toDouble() ?? 0;
+      _recentInvoices = List>.from(summary['recent'] ?? []);
+    });
+  }
 
   Widget _buildActiveScreen(bool isWide) {
     switch (_selectedIndex) {
@@ -188,6 +212,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                     onTap: () {
                       setState(() => _selectedIndex = index);
+                      if (index == 0) _loadDashboard();
                       if (isDrawer) Navigator.pop(context);
                     },
                   ),
@@ -296,10 +321,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Widget _buildKpiCards(bool isWide) {
     final cards = [
-      _kpiCard('إجمالي الإيرادات', '\$428,500.00', '+14.2%', AppTheme.primaryTeal, true),
-      _kpiCard('إجمالي المصروفات', '\$182,400.00', '-2.1%', AppTheme.dangerRed, false),
-      _kpiCard('صافي الأرباح', '\$246,100.00', '+18.5%', AppTheme.successGreen, true),
-      _kpiCard('رصيد الخزينة والبنوك', '\$315,950.00', 'محدث', AppTheme.accentGold, true),
+      _kpiCard('إجمالي المبيعات', '\$${_salesTotal.toStringAsFixed(2)}', 'مباشر من SQLite', AppTheme.primaryTeal, true),
+      _kpiCard('إجمالي المشتريات', '\$${_expensesTotal.toStringAsFixed(2)}', 'مباشر من SQLite', AppTheme.dangerRed, false),
+      _kpiCard('صافي الفرق', '\$${_profitTotal.toStringAsFixed(2)}', 'محدث تلقائياً', AppTheme.successGreen, _profitTotal >= 0),
+      _kpiCard('رصيد الخزينة والبنوك', '\$${_cashTotal.toStringAsFixed(2)}', '1001 + 1002', AppTheme.accentGold, true),
     ];
     if (isWide) {
       return Row(children: cards.map((c) => Expanded(child: Padding(padding: const EdgeInsets.symmetric(horizontal: 4), child: c))).toList());
@@ -349,11 +374,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Icon(Icons.circle, size: 10, color: AppTheme.primaryTeal),
                   SizedBox(width: 4),
-                  Text('الإيرادات', style: TextStyle(fontSize: 11)),
+                  Text('المبيعات', style: TextStyle(fontSize: 11)),
                   SizedBox(width: 12),
                   Icon(Icons.circle, size: 10, color: AppTheme.accentGold),
                   SizedBox(width: 4),
-                  Text('المصروفات', style: TextStyle(fontSize: 11)),
+                  Text('المشتريات', style: TextStyle(fontSize: 11)),
                 ],
               ),
             ],
@@ -380,8 +405,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 ),
                 barGroups: List.generate(6, (i) {
                   return BarChartGroupData(x: i, barRods: [
-                    BarChartRodData(toY: (12 + i * 4).toDouble(), color: AppTheme.primaryTeal, width: 10),
-                    BarChartRodData(toY: (6 + i * 2).toDouble(), color: AppTheme.accentGold, width: 10),
+                    BarChartRodData(toY: (i == 5 ? (_salesTotal / 1000).clamp(1, 50) : (10 + i * 3)).toDouble(), color: AppTheme.primaryTeal, width: 10),
+                    BarChartRodData(toY: (i == 5 ? (_expensesTotal / 1000).clamp(1, 50) : (6 + i * 2)).toDouble(), color: AppTheme.accentGold, width: 10),
                   ]);
                 }),
               ),
@@ -431,12 +456,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildRecentTransactionsCard() {
-    final rows = [
-      ['22/05/2026', '1000015', 'إجمالي الإيرادات', 'المبيعات', '\$428,500.00', 'مدفوع'],
-      ['22/05/2026', '1000016', 'مشتريات بضاعة', 'الرواتب', '\$3,750.00', 'معلق'],
-      ['22/05/2026', '1000017', 'تحصيل عميل', 'المبيعات', '\$8,000.00', 'معتمد'],
-    ];
-
     return Container(
       padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: Colors.grey.shade200)),
@@ -452,23 +471,26 @@ class _DashboardScreenState extends State<DashboardScreen> {
               columns: const [
                 DataColumn(label: Text('التاريخ')),
                 DataColumn(label: Text('رقم المستند')),
-                DataColumn(label: Text('الحساب')),
+                DataColumn(label: Text('الجهة')),
                 DataColumn(label: Text('النوع')),
                 DataColumn(label: Text('المبلغ')),
                 DataColumn(label: Text('الحالة')),
               ],
-              rows: rows.map((r) {
-                final badgeColor = r[5] == 'مدفوع' ? AppTheme.successGreen : r[5] == 'معلق' ? AppTheme.accentGold : AppTheme.primaryTeal;
+              rows: _recentInvoices.map((r) {
+                final status = '${r['status']}';
+                final isSale = r['kind'] == 'sale';
+                final total = (r['total'] as num?)?.toDouble() ?? 0.0;
+                final badgeColor = status == 'مدفوعة' || status == 'مكتمل' ? AppTheme.successGreen : AppTheme.accentGold;
                 return DataRow(cells: [
-                  DataCell(Text(r[0], style: const TextStyle(fontSize: 12))),
-                  DataCell(Text(r[1], style: const TextStyle(fontSize: 12))),
-                  DataCell(Text(r[2], style: const TextStyle(fontSize: 12))),
-                  DataCell(Text(r[3], style: const TextStyle(fontSize: 12))),
-                  DataCell(Text(r[4], style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold))),
+                  DataCell(Text('${r['date']}', style: const TextStyle(fontSize: 12))),
+                  DataCell(Text('${r['invoice_no']}', style: const TextStyle(fontSize: 12))),
+                  DataCell(Text('${r['party_name']}', style: const TextStyle(fontSize: 12))),
+                  DataCell(Text(isSale ? 'مبيعات' : 'مشتريات', style: const TextStyle(fontSize: 12))),
+                  DataCell(Text('\$${total.toStringAsFixed(2)}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold))),
                   DataCell(Container(
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                     decoration: BoxDecoration(color: badgeColor.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
-                    child: Text(r[5], style: TextStyle(color: badgeColor, fontSize: 11, fontWeight: FontWeight.bold)),
+                    child: Text(status, style: TextStyle(color: badgeColor, fontSize: 11, fontWeight: FontWeight.bold)),
                   )),
                 ]);
               }).toList(),
