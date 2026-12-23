@@ -148,12 +148,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: ListTile(
                     dense: true,
                     leading: Icon(
-                      item['icon'],
+                      item['icon'] as IconData,
                       color: isSelected ? AppTheme.accentGold : Colors.white70,
                       size: 20,
                     ),
                     title: Text(
-                      item['title'],
+                      item['title'] as String,
                       style: TextStyle(
                         color: isSelected ? AppTheme.accentGold : Colors.white,
                         fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
