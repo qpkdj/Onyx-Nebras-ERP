@@ -603,4 +603,20 @@ class DbHelper {
     _db = await _initDb();
     return true;
   }
+  // ---- توليد رقم تسلسلي / باركود بالترتيب ----
+  Future<String> generateNextSequentialCode({String prefix = 'ONX'}) async {
+    final db = await database;
+    final rows = await db.query('items', columns: ['barcode']);
+    int maxNum = 0;
+    for (final r in rows) {
+      final code = '${r['barcode']}';
+      if (code.startsWith('$prefix-')) {
+        final part = code.substring(prefix.length + 1);
+        final numVal = int.tryParse(part) ?? 0;
+        if (numVal > maxNum) maxNum = numVal;
+      }
+    }
+    final next = maxNum + 1;
+    return '$prefix-${next.toString().padLeft(5, '0')}';
+  }
 }
