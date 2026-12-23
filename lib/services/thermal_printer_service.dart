@@ -9,6 +9,7 @@ class ThermalPrinterService {
     required String date,
     required double total,
     required String status,
+    List lines = const [],
   }) async {
     final doc = pw.Document();
 
@@ -22,42 +23,65 @@ class ThermalPrinterService {
             children: [
               pw.Text(
                 'ONYX NEBRAS ULTRA ERP',
-                style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold),
+                style: pw.TextStyle(fontSize: 13, fontWeight: pw.FontWeight.bold),
               ),
-              pw.SizedBox(height: 4),
-              pw.Text('Sales Receipt / Invoice', style: const pw.TextStyle(fontSize: 10)),
+              pw.SizedBox(height: 3),
+              pw.Text('Sales Receipt / Detailed Invoice', style: const pw.TextStyle(fontSize: 9)),
               pw.Divider(),
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                 children: [
-                  pw.Text('Invoice No:', style: const pw.TextStyle(fontSize: 9)),
-                  pw.Text(invoiceNo, style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold)),
+                  pw.Text('Invoice:', style: const pw.TextStyle(fontSize: 8)),
+                  pw.Text(invoiceNo, style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold)),
                 ],
               ),
-              pw.SizedBox(height: 3),
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                 children: [
-                  pw.Text('Date:', style: const pw.TextStyle(fontSize: 9)),
-                  pw.Text(date, style: const pw.TextStyle(fontSize: 9)),
+                  pw.Text('Date:', style: const pw.TextStyle(fontSize: 8)),
+                  pw.Text(date, style: const pw.TextStyle(fontSize: 8)),
                 ],
               ),
-              pw.SizedBox(height: 3),
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                 children: [
-                  pw.Text('Customer:', style: const pw.TextStyle(fontSize: 9)),
-                  pw.Text(customerName, style: const pw.TextStyle(fontSize: 9)),
+                  pw.Text('Customer:', style: const pw.TextStyle(fontSize: 8)),
+                  pw.Text(customerName, style: const pw.TextStyle(fontSize: 8)),
                 ],
               ),
-              pw.SizedBox(height: 3),
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                 children: [
-                  pw.Text('Status:', style: const pw.TextStyle(fontSize: 9)),
-                  pw.Text(status, style: const pw.TextStyle(fontSize: 9)),
+                  pw.Text('Status:', style: const pw.TextStyle(fontSize: 8)),
+                  pw.Text(status, style: const pw.TextStyle(fontSize: 8)),
                 ],
               ),
+              if (lines.isNotEmpty) ...[
+                pw.Divider(),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Expanded(child: pw.Text('Item', style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold))),
+                    pw.Text('Qty x Price', style: pw.TextStyle(fontSize: 8, fontWeight: pw.FontWeight.bold)),
+                  ],
+                ),
+                pw.SizedBox(height: 3),
+                ...lines.map((l) {
+                  return pw.Padding(
+                    padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
+                    child: pw.Row(
+                      mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                      children: [
+                        pw.Expanded(child: pw.Text('${l['item_name']}', style: const pw.TextStyle(fontSize: 7.5))),
+                        pw.Text(
+                          '${l['qty']} x ${((l['price'] as num?)?.toDouble() ?? 0).toStringAsFixed(2)}',
+                          style: const pw.TextStyle(fontSize: 7.5),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
+              ],
               pw.Divider(),
               pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
@@ -74,11 +98,11 @@ class ThermalPrinterService {
                 barcode: pw.Barcode.code128(),
                 data: invoiceNo,
                 width: 120,
-                height: 40,
+                height: 38,
                 drawText: false,
               ),
               pw.SizedBox(height: 6),
-              pw.Text('Thank you for your business!', style: const pw.TextStyle(fontSize: 9)),
+              pw.Text('Thank you for your business!', style: const pw.TextStyle(fontSize: 8.5)),
             ],
           );
         },
