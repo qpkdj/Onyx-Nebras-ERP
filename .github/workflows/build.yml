@@ -32,6 +32,45 @@ jobs:
             flutter create . --platforms=android,windows
           fi
 
+      - name: Set compileSdk = 36 automatically
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          # 1. تحديث app/build.gradle أو app/build.gradle.kts
+          for app_gradle in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
+              if os.path.exists(app_gradle):
+                  with open(app_gradle, "r", encoding="utf-8") as f:
+                      content = f.read()
+                  content = re.sub(r"compileSdkVersion\s+\S+", "compileSdkVersion 36", content)
+                  content = re.sub(r"compileSdk\s*=\s*\S+", "compileSdk = 36", content)
+                  content = re.sub(r"compileSdk\s+flutter\.compileSdkVersion", "compileSdk 36", content)
+                  with open(app_gradle, "w", encoding="utf-8") as f:
+                      f.write(content)
+                  print(f"Updated compileSdk to 36 in {app_gradle}")
+
+          # 2. فرض compileSdk = 36 على جميع الحزم الفرعية لتفادي أخطاء AAR metadata
+          root_gradle = "android/build.gradle"
+          if os.path.exists(root_gradle):
+              with open(root_gradle, "r", encoding="utf-8") as f:
+                  rc = f.read()
+              sub_block = """
+          subprojects {
+              afterEvaluate { project ->
+                  if (project.hasProperty('android')) {
+                      project.android {
+                          compileSdkVersion 36
+                      }
+                  }
+              }
+          }
+          """
+              if "compileSdkVersion 36" not in rc:
+                  with open(root_gradle, "a", encoding="utf-8") as f:
+                      f.write("\n" + sub_block)
+                  print("Enforced compileSdk 36 across subprojects in android/build.gradle")
+          EOF
+
       - name: Inject Camera & Microphone permissions into AndroidManifest.xml
         run: |
           python3 - << 'EOF'
