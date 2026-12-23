@@ -360,4 +360,73 @@ class DbHelper {
       'recent': recent,
     };
   }
+  // ---- تنبيهات المخزون قريب النفاد ----
+  Future<List> getLowStockItems({int threshold = 15}) async {
+    final db = await database;
+    return await db.query('items', where: 'qty <= ?', whereArgs: [threshold], orderBy: 'qty ASC');
+  }
+
+  // ---- تقرير حركة صنف محدد ----
+  Future<List> getItemMovement(String barcode) async {
+    final db = await database;
+    return await db.rawQuery('''
+      SELECT 
+        i.invoice_no,
+        i.date,
+        i.kind,
+        i.party_name,
+        ii.qty,
+        ii.price,
+        ii.line_total
+      FROM invoice_items ii
+      INNER JOIN invoices i ON ii.invoice_no = i.invoice_no
+      WHERE ii.barcode = ?
+      ORDER BY i.id DESC
+    ''', [barcode]);
+  }
+
+  // ---- إقفال اليومية (Z-Report) ----
+  Future getDailyClosingReport(String dateStr) async {
+    final db = await database;
+    final salesRes = await db.rawQuery(
+      "SELECT COUNT(*) as cnt, COALESCE(SUM(total), 0) as total FROM invoices WHERE kind = 'sale' AND date = ?",
+      [dateStr],
+    );
+    final cashSalesRes = await db.rawQuery(
+      "SELECT COALESCE(SUM(total), 0) as total FROM invoices WHERE kind = 'sale' AND payment_method = 'نقدي' AND date = ?",
+      [dateStr],
+    );
+    final creditSalesRes = await db.rawQuery(
+      "SELECT COALESCE(SUM(total), 0) as total FROM invoices WHERE kind = 'sale' AND payment_method = 'آجل' AND date = ?",
+      [dateStr],
+    );
+    final bankSalesRes = await db.rawQuery(
+      "SELECT COALESCE(SUM(total), 0) as total FROM invoices WHERE kind = 'sale' AND payment_method = 'تحويل بنكي' AND date = ?",
+      [dateStr],
+    );
+    final receiptsRes = await db.rawQuery(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM vouchers WHERE type = 'سند قبض' AND date = ?",
+      [dateStr],
+    );
+    final paymentsRes = await db.rawQuery(
+      "SELECT COALESCE(SUM(amount), 0) as total FROM vouchers WHERE type = 'سند صرف' AND date = ?",
+      [dateStr],
+    );
+
+    final cashSales = (cashSalesRes.first['total'] as num?)?.toDouble() ?? 0.0;
+    final receipts = (receiptsRes.first['total'] as num?)?.toDouble() ?? 0.0;
+    final payments = (paymentsRes.first['total'] as num?)?.toDouble() ?? 0.0;
+
+    return {
+      'date': dateStr,
+      'invoice_count': (salesRes.first['cnt'] as num?)?.toInt() ?? 0,
+      'total_sales': (salesRes.first['total'] as num?)?.toDouble() ?? 0.0,
+      'cash_sales': cashSales,
+      'credit_sales': (creditSalesRes.first['total'] as num?)?.toDouble() ?? 0.0,
+      'bank_sales': (bankSalesRes.first['total'] as num?)?.toDouble() ?? 0.0,
+      'receipts': receipts,
+      'payments': payments,
+      'net_cash': cashSales + receipts - payments,
+    };
+  }
 }
