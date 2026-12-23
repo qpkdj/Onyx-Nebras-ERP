@@ -10,7 +10,7 @@ class InventoryScreen extends StatefulWidget {
 }
 
 class _InventoryScreenState extends State<InventoryScreen> {
-  List> _items = [];
+  List _items = [];
 
   @override
   void initState() {
