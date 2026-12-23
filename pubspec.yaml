@@ -9,6 +9,8 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
+  flutter_localizations:
+    sdk: flutter
   fl_chart: ^0.68.0
   google_fonts: ^6.2.1
   sqflite: ^2.3.3
