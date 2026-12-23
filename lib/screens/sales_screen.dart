@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../services/thermal_printer_service.dart';
 
 class SalesScreen extends StatefulWidget {
   const SalesScreen({super.key});
@@ -109,6 +110,7 @@ class _SalesScreenState extends State<SalesScreen> {
                 DataColumn(label: Text('التاريخ')),
                 DataColumn(label: Text('الإجمالي')),
                 DataColumn(label: Text('الحالة')),
+                DataColumn(label: Text('طباعة')),
               ],
               rows: _invoices.map((inv) {
                 final isPaid = inv['status'] == 'مدفوعة';
@@ -124,6 +126,21 @@ class _SalesScreenState extends State<SalesScreen> {
                     decoration: BoxDecoration(color: color.withOpacity(0.15), borderRadius: BorderRadius.circular(12)),
                     child: Text('${inv['status']}', style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.bold)),
                   )),
+                  DataCell(
+                    IconButton(
+                      icon: const Icon(Icons.print, color: AppTheme.primaryTeal),
+                      tooltip: 'طباعة حرارية 80mm',
+                      onPressed: () {
+                        ThermalPrinterService.printInvoice(
+                          invoiceNo: '${inv['invoice_no']}',
+                          customerName: '${inv['party_name']}',
+                          date: '${inv['date']}',
+                          total: total,
+                          status: '${inv['status']}',
+                        );
+                      },
+                    ),
+                  ),
                 ]);
               }).toList(),
             ),
