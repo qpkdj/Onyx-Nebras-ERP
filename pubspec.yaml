@@ -1,7 +1,7 @@
-name: onyx_nebras_ultra_erp
-description: Onyx Nebras Ultra ERP - Android User App
+name: onyx_nebras_erp
+description: Onyx Nebras Ultra ERP - النظام المحاسبي والإداري المتكامل
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+1
 
 environment:
   sdk: '>=3.2.0 <4.0.0'
@@ -9,30 +9,31 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  flutter_localizations:
-    sdk: flutter
-  fl_chart: ^0.68.0
-  google_fonts: ^6.2.1
-  sqflite: ^2.3.3
+  cupertino_icons: ^1.0.8
+
+  # قاعدة البيانات المحلية (Android + Windows)
+  sqflite: ^2.3.3+1
+  sqflite_common_ffi: ^2.3.3
   path: ^1.9.0
-  supabase_flutter: ^2.5.6
-  pdf: ^3.10.8
-  printing: ^5.12.0
+  path_provider: ^2.1.4
+
+  # الرسوم البيانية والواجهات
+  fl_chart: ^0.68.0
+  intl: ^0.19.0
+
+  # الباركود والطباعة الحرارية و PDF
   barcode_widget: ^2.0.4
-  crypto: ^3.0.3
+  pdf: ^3.11.1
+  printing: ^5.13.3
+
+  # الميزات الجديدة: مسح الباركود بالكاميرا والبحث الصوتي بالميكروفون
+  mobile_scanner: ^5.2.3
+  speech_to_text: ^7.0.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^3.0.0
-  flutter_launcher_icons: ^0.14.1
-
-flutter_launcher_icons:
-  android: true
-  ios: false
-  image_path: "assets/images/logo.png"
-  adaptive_icon_background: "#1A282D"
-  adaptive_icon_foreground: "assets/images/logo.png"
+  flutter_lints: ^4.0.0
 
 flutter:
   uses-material-design: true
