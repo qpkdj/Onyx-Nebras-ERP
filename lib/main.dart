@@ -7,7 +7,6 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await DbHelper.instance.database;
 
-  // استرجاع الوضع الداكن/الفاتح المحفوظ في SQLite
   final settings = await DbHelper.instance.getAllSettings();
   final savedDark = '${settings['dark_mode'] ?? '0'}' == '1';
   AppTheme.themeModeNotifier.value =
@@ -36,7 +35,7 @@ class OnyxNebrasApp extends StatelessWidget {
               data: mediaQuery.copyWith(
                 textScaler: mediaQuery.textScaler.clamp(
                   minScaleFactor: 0.85,
-                  maxScaleFactor: 1.08,
+                  maxScaleFactor: 1.05,
                 ),
               ),
               child: child ?? const SizedBox.shrink(),
