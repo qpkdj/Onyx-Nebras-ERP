@@ -104,11 +104,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
     if (_loading) {
-      return const Center(
+      return Center(
         child: Padding(
-          padding: EdgeInsets.all(40),
-          child: CircularProgressIndicator(color: AppTheme.primaryTeal),
+          padding: const EdgeInsets.all(40),
+          child: CircularProgressIndicator(
+            color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+          ),
         ),
       );
     }
@@ -118,11 +124,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Column(
+        Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('الإعدادات والترخيص والنسخ الاحتياطي', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-            Text('جميع الإعدادات والنسخ الاحتياطية محفوظة فعلياً داخل SQLite', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+            Text(
+              'الإعدادات والترخيص والنسخ الاحتياطي',
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: titleColor),
+            ),
+            Text(
+              'جميع الإعدادات والنسخ الاحتياطية محفوظة فعلياً داخل SQLite',
+              style: TextStyle(fontSize: 12, color: mutedColor),
+            ),
           ],
         ),
         const SizedBox(height: 18),
@@ -130,32 +142,39 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(flex: 3, child: _buildCompanyAndPrintCard()),
+              Expanded(flex: 3, child: _buildCompanyAndPrintCard(isDark)),
               const SizedBox(width: 18),
-              Expanded(flex: 2, child: _buildLicenseAndBackupCard()),
+              Expanded(flex: 2, child: _buildLicenseAndBackupCard(isDark)),
             ],
           )
         else ...[
-          _buildCompanyAndPrintCard(),
+          _buildCompanyAndPrintCard(isDark),
           const SizedBox(height: 16),
-          _buildLicenseAndBackupCard(),
+          _buildLicenseAndBackupCard(isDark),
         ],
       ],
     );
   }
 
-  Widget _buildCompanyAndPrintCard() {
+  Widget _buildCompanyAndPrintCard(bool isDark) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     return Container(
       padding: const EdgeInsets.all(20),
-      decoration: AppTheme.cardDecoration(),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          const Row(
+          Row(
             children: [
-              Icon(Icons.storefront_rounded, color: AppTheme.primaryTeal),
-              SizedBox(width: 8),
-              Text('بيانات المنشأة ونظام الفوترة', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+              Icon(Icons.storefront_rounded, color: accentIcon),
+              const SizedBox(width: 8),
+              Text(
+                'بيانات المنشأة ونظام الفوترة',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor),
+              ),
             ],
           ),
           const Divider(height: 24),
@@ -190,6 +209,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
             value: _sector,
+            isExpanded: true,
+            dropdownColor: surfaceColor,
             decoration: const InputDecoration(labelText: 'القطاع التجاري للنظام', prefixIcon: Icon(Icons.category_rounded)),
             items: _sectors.map((s) => DropdownMenuItem<String>(value: '$s', child: Text('$s'))).toList(),
             onChanged: (v) => setState(() => _sector = v ?? _sector),
@@ -200,6 +221,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Expanded(
                 child: DropdownButtonFormField<String>(
                   value: _printerSize,
+                  isExpanded: true,
+                  dropdownColor: surfaceColor,
                   decoration: const InputDecoration(labelText: 'مقاس الطابعة', prefixIcon: Icon(Icons.print_rounded)),
                   items: const [
                     DropdownMenuItem(value: '80mm حراري', child: Text('80mm حراري')),
@@ -213,6 +236,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Expanded(
                 child: DropdownButtonFormField<String>(
                   value: _baseCurrency,
+                  isExpanded: true,
+                  dropdownColor: surfaceColor,
                   decoration: const InputDecoration(labelText: 'العملة الأساسية', prefixIcon: Icon(Icons.currency_exchange_rounded)),
                   items: const [
                     DropdownMenuItem(value: 'USD', child: Text('دولار (USD)')),
@@ -243,7 +268,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildLicenseAndBackupCard() {
+  Widget _buildLicenseAndBackupCard(bool isDark) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     return Column(
       children: [
         Container(
@@ -296,14 +327,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         Container(
           width: double.infinity,
           padding: const EdgeInsets.all(18),
-          decoration: AppTheme.cardDecoration(),
+          decoration: AppTheme.cardDecoration(dark: isDark),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
-                  const Text('النسخ الاحتياطية (SQLite)', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+                  Text('النسخ الاحتياطية (SQLite)', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: titleColor)),
                   ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg),
                     onPressed: _createBackup,
@@ -314,9 +345,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               const SizedBox(height: 10),
               if (_backups.isEmpty)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('لا توجد نسخ احتياطية محفوظة بعد. اضغط "نسخة الآن" لإنشاء أول نسخة.', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  child: Text('لا توجد نسخ احتياطية محفوظة بعد. اضغط "نسخة الآن" لإنشاء أول نسخة.', style: TextStyle(fontSize: 12, color: mutedColor)),
                 )
               else
                 ..._backups.map((b) {
@@ -326,24 +357,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(10), border: Border.all(color: AppTheme.borderLight)),
+                    decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(10), border: Border.all(color: borderColor)),
                     child: Row(
                       children: [
-                        const Icon(Icons.storage_rounded, size: 18, color: AppTheme.primaryTeal),
+                        Icon(Icons.storage_rounded, size: 18, color: accentIcon),
                         const SizedBox(width: 8),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
-                              Text('الحجم: $size KB', style: const TextStyle(fontSize: 10, color: AppTheme.textMuted)),
+                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: titleColor)),
+                              Text('الحجم: $size KB', style: TextStyle(fontSize: 10, color: mutedColor)),
                             ],
                           ),
                         ),
                         TextButton.icon(
                           onPressed: () => _restoreFrom(path, name),
-                          icon: const Icon(Icons.restore_rounded, size: 15, color: AppTheme.primaryTeal),
-                          label: const Text('استعادة', style: TextStyle(fontSize: 11, color: AppTheme.primaryTeal, fontWeight: FontWeight.bold)),
+                          icon: Icon(Icons.restore_rounded, size: 15, color: accentIcon),
+                          label: Text('استعادة', style: TextStyle(fontSize: 11, color: accentIcon, fontWeight: FontWeight.bold)),
                         ),
                       ],
                     ),
@@ -352,17 +383,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
               const Divider(height: 24),
               InkWell(
                 onTap: () => setState(() => _showDevSupport = !_showDevSupport),
-                child: const Row(
+                child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                   children: [
-                    Text('الدعم الفني والمطور (نبراس SofT)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
-                    Icon(Icons.support_agent_rounded, color: AppTheme.primaryTeal, size: 19),
+                    Text('الدعم الفني والمطور (نبراس SofT)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: accentIcon)),
+                    Icon(Icons.support_agent_rounded, color: accentIcon, size: 19),
                   ],
                 ),
               ),
               if (_showDevSupport) ...[
                 const SizedBox(height: 8),
-                const Text('تيليجرام: @softnebras  •  واتساب: 735114406', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text('تيليجرام: @softnebras  •  واتساب: 735114406', style: TextStyle(fontSize: 12, color: mutedColor)),
               ],
             ],
           ),
