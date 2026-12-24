@@ -3,8 +3,9 @@ import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'sales_screen.dart';
 import 'inventory_screen.dart';
+import 'treasury_screen.dart';
 import 'users_screen.dart';
-import 'backup_and_settings_screen.dart';
+import 'settings_screen.dart';
 import 'login_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -25,9 +26,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _invoicesCount = 0;
   double _totalSales = 0.0;
   int _lowStockCount = 0;
-  List> _recentInvoices = [];
+  List> _recentInvoices = >[];
 
-  static const List<String> _sectionTitles = [
+  static const List<String> _sectionTitles = <String>[
     'الرئيسية › النظام المحاسبي',
     'الحسابات العامة',
     'المبيعات والفواتير',
@@ -40,7 +41,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   ];
 
   /// مفاتيح الصلاحيات المقابلة لكل تبويبة في جدول role_permissions
-  static const Map<int, String> _permissionKeys = {
+  static const Map<int, String> _permissionKeys = <int, String>{
     0: 'dashboard',
     1: 'accounts',
     2: 'sales',
@@ -71,7 +72,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     final rawPerms = widget.currentUser['permissions'];
     if (rawPerms is! Map || rawPerms.isEmpty) {
-      // غير المدير يُمنع افتراضياً إذا لم تُضبط صلاحياته بعد
       return false;
     }
 
@@ -114,7 +114,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final nextDark = AppTheme.themeModeNotifier.value != ThemeMode.dark;
     AppTheme.themeModeNotifier.value =
         nextDark ? ThemeMode.dark : ThemeMode.light;
-    await DbHelper.instance.saveSettingsMap({
+    await DbHelper.instance.saveSettingsMap(<String, String>{
       'dark_mode': nextDark ? '1' : '0',
     });
     if (mounted) setState(() {});
@@ -480,10 +480,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return const SalesScreen();
       case 4:
         return const InventoryScreen();
+      case 5:
+        return const TreasuryScreen();
       case 7:
         return UsersScreen(currentUser: widget.currentUser);
       case 8:
-        return const BackupAndSettingsScreen();
+        return const SettingsScreen();
       default:
         return Container(
           width: double.infinity,
