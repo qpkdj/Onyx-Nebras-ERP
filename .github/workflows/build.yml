@@ -79,13 +79,29 @@ jobs:
                   print("Enforced compileSdk 36 across subprojects in android/build.gradle")
           EOF
 
-      - name: Inject Camera & Microphone permissions into AndroidManifest.xml
+      - name: Set App Label & Inject Camera/Mic permissions into AndroidManifest.xml
         run: |
           python3 - << 'EOF'
+          import re
+
           path = "android/app/src/main/AndroidManifest.xml"
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
 
+          # 1. تغيير اسم التطبيق الظاهر تحت الأيقونة إلى أونكس نبراس
+          new_content, count = re.subn(
+              r'android:label="[^"]*"',
+              'android:label="أونكس نبراس"',
+              content,
+              count=1
+          )
+          if count > 0:
+              content = new_content
+              print("App label updated to: أونكس نبراس")
+          else:
+              print("Warning: android:label attribute not found!")
+
+          # 2. حقن أذونات الكاميرا والميكروفون والبلوتوث
           perms = """    <uses-permission android:name="android.permission.CAMERA" />
               <uses-feature android:name="android.hardware.camera" android:required="false" />
               <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -102,11 +118,12 @@ jobs:
 
           if "android.permission.CAMERA" not in content:
               content = content.replace("<application", perms + "\n    <application", 1)
-              with open(path, "w", encoding="utf-8") as f:
-                  f.write(content)
               print("Permissions injected successfully!")
           else:
               print("Permissions already exist.")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(content)
           EOF
 
       - name: Apply custom app icon from assets/images/logo.png
