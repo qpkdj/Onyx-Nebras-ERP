@@ -3,6 +3,7 @@ import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'sales_screen.dart';
 import 'inventory_screen.dart';
+import 'backup_and_settings_screen.dart';
 import 'login_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
@@ -23,7 +24,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _invoicesCount = 0;
   double _totalSales = 0.0;
   int _lowStockCount = 0;
-  List _recentInvoices = [];
+  List> _recentInvoices = [];
 
   static const List<String> _sectionTitles = [
     'الرئيسية › النظام المحاسبي',
@@ -34,13 +35,48 @@ class _DashboardScreenState extends State<DashboardScreen> {
     'الخزينة والبنوك',
     'القوائم والتقارير المالية',
     'إدارة المستخدمين',
-    'الإعدادات',
+    'الإعدادات والنسخ الاحتياطي',
   ];
+
+  /// مفاتيح الصلاحيات المقابلة لكل تبويبة في جدول role_permissions
+  static const Map<int, String> _permissionKeys = {
+    0: 'dashboard',
+    1: 'accounts',
+    2: 'sales',
+    3: 'purchases',
+    4: 'inventory',
+    5: 'treasury',
+    6: 'reports',
+    7: 'users',
+    8: 'settings',
+  };
 
   @override
   void initState() {
     super.initState();
     _loadDashboardStats();
+  }
+
+  /// التحقق من صلاحية المستخدم للقسم
+  bool _hasPermission(int index) {
+    if (index == 0) return true; // الرئيسية متاحة دائماً
+
+    final role = '${widget.currentUser['role'] ?? ''}'.toLowerCase();
+    // المدير العام يملك جميع الصلاحيات
+    if (role.contains('مدير') || role.contains('admin')) return true;
+
+    final rawPerms = widget.currentUser['permissions'];
+    if (rawPerms is! Map || rawPerms.isEmpty) {
+      // إذا لم تكن هناك صلاحيات محددة في الجدول بعد، نسمح بالوصول الافتراضي
+      return true;
+    }
+
+    final key = _permissionKeys[index];
+    if (key == null) return true;
+    if (!rawPerms.containsKey(key)) return true;
+
+    final val = rawPerms[key];
+    return val == true || '$val' == '1';
   }
 
   Future<void> _loadDashboardStats() async {
@@ -64,7 +100,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _invoicesCount = invoices.length;
       _totalSales = salesSum;
       _lowStockCount = lowCount;
-      _recentInvoices = invoices.take(5).toList();
+      _recentInvoices = invoices
+          .take(5)
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList();
     });
   }
 
@@ -130,6 +169,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final userName = '${widget.currentUser['username'] ?? 'admin'}';
     final userRole = '${widget.currentUser['role'] ?? 'المدير المالي'}';
 
+    final navItems = <({int index, String title, IconData icon})>[
+      (index: 0, title: 'الرئيسية', icon: Icons.home_outlined),
+      (index: 1, title: 'الحسابات العامة', icon: Icons.account_balance_wallet_outlined),
+      (index: 2, title: 'المبيعات والفواتير', icon: Icons.receipt_long_outlined),
+      (index: 3, title: 'المشتريات والموردين', icon: Icons.shopping_cart_outlined),
+      (index: 4, title: 'المخازن والمستودعات', icon: Icons.inventory_2_outlined),
+      (index: 5, title: 'الخزينة والبنوك', icon: Icons.account_balance_outlined),
+      (index: 6, title: 'القوائم والتقارير المالية', icon: Icons.analytics_outlined),
+      (index: 7, title: 'إدارة المستخدمين', icon: Icons.people_outline_rounded),
+      (index: 8, title: 'الإعدادات', icon: Icons.settings_outlined),
+    ].where((item) => _hasPermission(item.index)).toList();
+
     return Container(
       decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
       child: SafeArea(
@@ -184,17 +235,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
             Expanded(
               child: ListView(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
-                children: [
-                  _navTile(0, 'الرئيسية', Icons.home_outlined, isWide),
-                  _navTile(1, 'الحسابات العامة', Icons.account_balance_wallet_outlined, isWide),
-                  _navTile(2, 'المبيعات والفواتير', Icons.receipt_long_outlined, isWide),
-                  _navTile(3, 'المشتريات والموردين', Icons.shopping_cart_outlined, isWide),
-                  _navTile(4, 'المخازن والمستودعات', Icons.inventory_2_outlined, isWide),
-                  _navTile(5, 'الخزينة والبنوك', Icons.account_balance_outlined, isWide),
-                  _navTile(6, 'القوائم والتقارير المالية', Icons.analytics_outlined, isWide),
-                  _navTile(7, 'إدارة المستخدمين', Icons.people_outline_rounded, isWide),
-                  _navTile(8, 'الإعدادات', Icons.settings_outlined, isWide),
-                ],
+                children: navItems
+                    .map((item) =>
+                        _navTile(item.index, item.title, item.icon, isWide))
+                    .toList(),
               ),
             ),
             Container(
@@ -210,7 +254,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   const CircleAvatar(
                     radius: 17,
                     backgroundColor: AppTheme.accentGold,
-                    child: Icon(Icons.person_rounded, color: AppTheme.sidebarBg, size: 18),
+                    child: Icon(
+                      Icons.person_rounded,
+                      color: AppTheme.sidebarBg,
+                      size: 18,
+                    ),
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -243,7 +291,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     tooltip: 'تسجيل الخروج',
                     constraints: const BoxConstraints(),
                     padding: const EdgeInsets.all(6),
-                    icon: const Icon(Icons.logout_rounded, color: Colors.white70, size: 19),
+                    icon: const Icon(
+                      Icons.logout_rounded,
+                      color: Colors.white70,
+                      size: 19,
+                    ),
                     onPressed: _logout,
                   ),
                 ],
@@ -277,7 +329,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           child: Row(
             children: [
-              Icon(icon, color: active ? AppTheme.lightGold : Colors.white70, size: 19),
+              Icon(
+                icon,
+                color: active ? AppTheme.lightGold : Colors.white70,
+                size: 19,
+              ),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -359,7 +415,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
               decoration: BoxDecoration(
                 color: AppTheme.primaryTeal.withOpacity(isDark ? 0.25 : 0.1),
                 borderRadius: BorderRadius.circular(10),
-                border: Border.all(color: AppTheme.primaryTeal.withOpacity(0.4)),
+                border:
+                    Border.all(color: AppTheme.primaryTeal.withOpacity(0.4)),
               ),
               child: Text(
                 '2026',
@@ -376,6 +433,43 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildCurrentView(bool isDark, bool isWide) {
+    if (!_hasPermission(_selectedIndex)) {
+      return Container(
+        width: double.infinity,
+        padding: EdgeInsets.all(isWide ? 40 : 28),
+        decoration: AppTheme.cardDecoration(dark: isDark),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(
+              Icons.lock_person_rounded,
+              size: 46,
+              color: AppTheme.dangerRed,
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'لا تملك صلاحية الوصول إلى ${_sectionTitles[_selectedIndex]}',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+                color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'تواصل مع المدير العام لتفعيل هذه الصلاحية لدورك الحالي.',
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: isDark ? AppTheme.darkTextMuted : AppTheme.textMuted,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
     switch (_selectedIndex) {
       case 0:
         return _buildOverview(isDark, isWide);
@@ -383,6 +477,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return const SalesScreen();
       case 4:
         return const InventoryScreen();
+      case 8:
+        return const BackupAndSettingsScreen();
       default:
         return Container(
           width: double.infinity,
@@ -438,10 +534,38 @@ class _DashboardScreenState extends State<DashboardScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: isWide ? 2.0 : 1.5,
           children: [
-            _kpiCard('إجمالي المبيعات', '\$${_totalSales.toStringAsFixed(2)}', Icons.payments_rounded, AppTheme.primaryTeal, isDark, isWide),
-            _kpiCard('عدد الفواتير', '$_invoicesCount', Icons.receipt_long_rounded, AppTheme.brightTeal, isDark, isWide),
-            _kpiCard('أصناف المخزن', '$_itemsCount', Icons.inventory_2_rounded, AppTheme.accentGold, isDark, isWide),
-            _kpiCard('قريب النفاد', '$_lowStockCount', Icons.warning_amber_rounded, _lowStockCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen, isDark, isWide),
+            _kpiCard(
+              'إجمالي المبيعات',
+              '\$${_totalSales.toStringAsFixed(2)}',
+              Icons.payments_rounded,
+              AppTheme.primaryTeal,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'عدد الفواتير',
+              '$_invoicesCount',
+              Icons.receipt_long_rounded,
+              AppTheme.brightTeal,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'أصناف المخزن',
+              '$_itemsCount',
+              Icons.inventory_2_rounded,
+              AppTheme.accentGold,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'قريب النفاد',
+              '$_lowStockCount',
+              Icons.warning_amber_rounded,
+              _lowStockCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen,
+              isDark,
+              isWide,
+            ),
           ],
         ),
         const SizedBox(height: 16),
@@ -460,14 +584,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       'أحدث فواتير المبيعات',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: isWide ? 16 : 14.5, fontWeight: FontWeight.bold, color: titleColor),
+                      style: TextStyle(
+                        fontSize: isWide ? 16 : 14.5,
+                        fontWeight: FontWeight.bold,
+                        color: titleColor,
+                      ),
                     ),
                   ),
-                  TextButton.icon(
-                    onPressed: () => setState(() => _selectedIndex = 2),
-                    icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                    label: const Text('نقطة البيع', style: TextStyle(fontSize: 12)),
-                  ),
+                  if (_hasPermission(2))
+                    TextButton.icon(
+                      onPressed: () => setState(() => _selectedIndex = 2),
+                      icon: const Icon(Icons.open_in_new_rounded, size: 15),
+                      label: const Text(
+                        'نقطة البيع',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
                 ],
               ),
               const SizedBox(height: 10),
@@ -475,17 +607,24 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 26),
                   child: Center(
-                    child: Text('لا توجد فواتير مبيعات مسجلة حتى الآن', style: TextStyle(color: mutedColor, fontSize: 12.5)),
+                    child: Text(
+                      'لا توجد فواتير مبيعات مسجلة حتى الآن',
+                      style: TextStyle(color: mutedColor, fontSize: 12.5),
+                    ),
                   ),
                 )
               else
                 ..._recentInvoices.map((inv) {
                   final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
                   final isPaid = inv['status'] == 'مدفوعة';
-                  final statusColor = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
+                  final statusColor =
+                      isPaid ? AppTheme.successGreen : AppTheme.accentGold;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 10),
-                    padding: EdgeInsets.symmetric(horizontal: isWide ? 14 : 10, vertical: 10),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isWide ? 14 : 10,
+                      vertical: 10,
+                    ),
                     decoration: BoxDecoration(
                       color: rowBg,
                       borderRadius: BorderRadius.circular(12),
@@ -496,7 +635,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         CircleAvatar(
                           radius: isWide ? 19 : 16,
                           backgroundColor: statusColor.withOpacity(0.15),
-                          child: Icon(Icons.receipt_long_rounded, color: statusColor, size: 18),
+                          child: Icon(
+                            Icons.receipt_long_rounded,
+                            color: statusColor,
+                            size: 18,
+                          ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
@@ -507,13 +650,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 '${inv['party_name']}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor),
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: titleColor,
+                                ),
                               ),
                               Text(
                                 '${inv['invoice_no']}  •  ${inv['date']}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 10.5, color: mutedColor),
+                                style:
+                                    TextStyle(fontSize: 10.5, color: mutedColor),
                               ),
                             ],
                           ),
@@ -524,11 +672,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           children: [
                             Text(
                               '\$${total.toStringAsFixed(2)}',
-                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: titleColor),
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13.5,
+                                color: titleColor,
+                              ),
                             ),
                             Text(
                               '${inv['status']}',
-                              style: TextStyle(color: statusColor, fontSize: 10.5, fontWeight: FontWeight.bold),
+                              style: TextStyle(
+                                color: statusColor,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                              ),
                             ),
                           ],
                         ),
@@ -543,7 +699,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _kpiCard(String title, String value, IconData icon, Color color, bool isDark, bool isWide) {
+  Widget _kpiCard(
+    String title,
+    String value,
+    IconData icon,
+    Color color,
+    bool isDark,
+    bool isWide,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
 
@@ -570,7 +733,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: isWide ? 11 : 10, color: mutedColor, fontWeight: FontWeight.bold),
+                  style: TextStyle(
+                    fontSize: isWide ? 11 : 10,
+                    color: mutedColor,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
                 const SizedBox(height: 2),
                 FittedBox(
@@ -578,7 +745,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   alignment: Alignment.centerRight,
                   child: Text(
                     value,
-                    style: TextStyle(fontSize: isWide ? 18 : 16, fontWeight: FontWeight.w800, color: titleColor),
+                    style: TextStyle(
+                      fontSize: isWide ? 18 : 16,
+                      fontWeight: FontWeight.w800,
+                      color: titleColor,
+                    ),
                   ),
                 ),
               ],
