@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'theme/app_theme.dart';
 import 'database/db_helper.dart';
+import 'services/auto_backup_service.dart';
 import 'screens/login_screen.dart';
 
 Future<void> main() async {
@@ -15,8 +16,37 @@ Future<void> main() async {
   runApp(const OnyxNebrasApp());
 }
 
-class OnyxNebrasApp extends StatelessWidget {
+class OnyxNebrasApp extends StatefulWidget {
   const OnyxNebrasApp({super.key});
+
+  @override
+  State<OnyxNebrasApp> createState() => _OnyxNebrasAppState();
+}
+
+class _OnyxNebrasAppState extends State<OnyxNebrasApp>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    // فحص وتنفيذ النسخ الاحتياطي التلقائي (يومياً / أسبوعياً) عند فتح التطبيق
+    AutoBackupService.instance.runIfDue(onClose: false);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // تنفيذ النسخ الاحتياطي التلقائي عند تصغير أو إغلاق التطبيق
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      AutoBackupService.instance.runIfDue(onClose: true);
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
