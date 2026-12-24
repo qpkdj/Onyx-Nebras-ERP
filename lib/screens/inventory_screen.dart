@@ -73,13 +73,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   void _showBarcodeDialog(String code, String name, double price, int qty) {
+    final isDark = AppTheme.isDark;
     showDialog(
       context: context,
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
+          backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: Text(name, textAlign: TextAlign.center, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+          title: Text(
+            name,
+            textAlign: TextAlign.center,
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.bold,
+              color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
+            ),
+          ),
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -119,6 +129,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     final nextCode = await DbHelper.instance.generateNextSequentialCode(prefix: 'ONX');
     if (!mounted) return;
 
+    final isDark = AppTheme.isDark;
     final barcodeCtrl = TextEditingController(text: nextCode);
     final nameCtrl = TextEditingController();
     final qtyCtrl = TextEditingController(text: '10');
@@ -129,12 +140,20 @@ class _InventoryScreenState extends State<InventoryScreen> {
       builder: (ctx) => Directionality(
         textDirection: TextDirection.rtl,
         child: AlertDialog(
+          backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: const Row(
+          title: Row(
             children: [
-              Icon(Icons.add_box_rounded, color: AppTheme.primaryTeal),
-              SizedBox(width: 8),
-              Text('إضافة صنف جديد (تسلسلي تلقائي)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              Icon(Icons.add_box_rounded, color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal),
+              const SizedBox(width: 8),
+              Text(
+                'إضافة صنف جديد (تسلسلي تلقائي)',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
+                ),
+              ),
             ],
           ),
           content: Column(
@@ -157,7 +176,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         },
                       ),
                       IconButton(
-                        icon: const Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+                        icon: Icon(Icons.qr_code_scanner_rounded, color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal),
                         tooltip: 'مسح بالكاميرا',
                         onPressed: () async {
                           final code = await showDialog<String>(
@@ -209,6 +228,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     int totalUnits = 0;
     double totalValue = 0;
     int lowCount = 0;
@@ -227,7 +251,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
       if (_filterMode == 2 && q <= 15) return false;
       if (_searchQuery.isEmpty) return true;
       final s = _searchQuery.toLowerCase();
-      return '${it['name']}'.toLowerCase().contains(s) || '${it['barcode']}'.toLowerCase().contains(s);
+      return '${it['name']}'.toLowerCase().contains(s) \vert{}\vert{} '${it['barcode']}'.toLowerCase().contains(s);
     }).toList();
 
     final isWide = MediaQuery.of(context).size.width >= 900;
@@ -238,11 +262,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Column(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('المخازن والباركود', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('بحث صوتي • مسح بالكاميرا • توليد أرقام تسلسلية بالترتيب', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text('المخازن والباركود', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: titleColor)),
+                Text('بحث صوتي • مسح بالكاميرا • توليد أرقام تسلسلية بالترتيب', style: TextStyle(fontSize: 12, color: mutedColor)),
               ],
             ),
             ElevatedButton.icon(
@@ -262,33 +286,33 @@ class _InventoryScreenState extends State<InventoryScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: isWide ? 2.1 : 1.7,
           children: [
-            _statCard('إجمالي الأصناف', '${_items.length}', Icons.category_rounded, AppTheme.primaryTeal),
-            _statCard('إجمالي الوحدات', '$totalUnits', Icons.inventory_2_rounded, AppTheme.brightTeal),
-            _statCard('قيمة المخزون', '\$${totalValue.toStringAsFixed(0)}', Icons.monetization_on_rounded, AppTheme.accentGold),
-            _statCard('قريب النفاد', '$lowCount', Icons.warning_amber_rounded, lowCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen),
+            _statCard('إجمالي الأصناف', '${_items.length}', Icons.category_rounded, AppTheme.primaryTeal, isDark),
+            _statCard('إجمالي الوحدات', '$totalUnits', Icons.inventory_2_rounded, AppTheme.brightTeal, isDark),
+            _statCard('قيمة المخزون', '\$${totalValue.toStringAsFixed(0)}', Icons.monetization_on_rounded, AppTheme.accentGold, isDark),
+            _statCard('قريب النفاد', '$lowCount', Icons.warning_amber_rounded, lowCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen, isDark),
           ],
         ),
         const SizedBox(height: 16),
         Container(
           padding: const EdgeInsets.all(14),
-          decoration: AppTheme.cardDecoration(),
+          decoration: AppTheme.cardDecoration(dark: isDark),
           child: Column(
             children: [
               TextField(
                 controller: _searchCtrl,
                 decoration: InputDecoration(
                   hintText: 'ابحث بالاسم، بالصوت، أو امسح الباركود...',
-                  prefixIcon: const Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+                  prefixIcon: Icon(Icons.search_rounded, color: accentIcon),
                   suffixIcon: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       IconButton(
-                        icon: Icon(_isListening ? Icons.mic_rounded : Icons.mic_none_rounded, color: _isListening ? AppTheme.dangerRed : AppTheme.primaryTeal),
+                        icon: Icon(_isListening ? Icons.mic_rounded : Icons.mic_none_rounded, color: _isListening ? AppTheme.dangerRed : accentIcon),
                         tooltip: 'بحث صوتي بالميكروفون',
                         onPressed: _toggleVoiceSearch,
                       ),
                       IconButton(
-                        icon: const Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+                        icon: Icon(Icons.qr_code_scanner_rounded, color: accentIcon),
                         tooltip: 'مسح الباركود بالكاميرا',
                         onPressed: _openScannerForSearch,
                       ),
@@ -300,11 +324,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
               const SizedBox(height: 12),
               Row(
                 children: [
-                  _filterChip('الكل (${_items.length})', 0, AppTheme.primaryTeal),
+                  _filterChip('الكل (${_items.length})', 0, AppTheme.primaryTeal, isDark),
                   const SizedBox(width: 8),
-                  _filterChip('قريب النفاد ($lowCount)', 1, AppTheme.dangerRed),
+                  _filterChip('قريب النفاد ($lowCount)', 1, AppTheme.dangerRed, isDark),
                   const SizedBox(width: 8),
-                  _filterChip('متوفر (${_items.length - lowCount})', 2, AppTheme.successGreen),
+                  _filterChip('متوفر (${_items.length - lowCount})', 2, AppTheme.successGreen, isDark),
                 ],
               ),
             ],
@@ -315,8 +339,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
           Container(
             width: double.infinity,
             padding: const EdgeInsets.all(36),
-            decoration: AppTheme.cardDecoration(),
-            child: const Center(child: Text('لا توجد أصناف مطابقة للبحث الحالي', style: TextStyle(color: AppTheme.textMuted))),
+            decoration: AppTheme.cardDecoration(dark: isDark),
+            child: Center(child: Text('لا توجد أصناف مطابقة للبحث الحالي', style: TextStyle(color: mutedColor))),
           )
         else
           GridView.builder(
@@ -340,7 +364,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
               return Container(
                 padding: const EdgeInsets.all(14),
-                decoration: AppTheme.cardDecoration(),
+                decoration: AppTheme.cardDecoration(dark: isDark),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -350,21 +374,24 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         Container(
                           width: 40,
                           height: 40,
-                          decoration: BoxDecoration(color: AppTheme.primaryTeal.withOpacity(0.1), borderRadius: BorderRadius.circular(10)),
-                          child: const Icon(Icons.inventory_2_rounded, color: AppTheme.primaryTeal, size: 20),
+                          decoration: BoxDecoration(
+                            color: AppTheme.primaryTeal.withOpacity(isDark ? 0.25 : 0.1),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Icon(Icons.inventory_2_rounded, color: accentIcon, size: 20),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: AppTheme.textDark)),
-                              Text('باركود: $code', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: titleColor)),
+                              Text('باركود: $code', style: TextStyle(fontSize: 11, color: mutedColor)),
                             ],
                           ),
                         ),
                         IconButton(
-                          icon: const Icon(Icons.qr_code_2_rounded, color: AppTheme.primaryTeal),
+                          icon: Icon(Icons.qr_code_2_rounded, color: accentIcon),
                           tooltip: 'عرض ملصق الباركود',
                           onPressed: () => _showBarcodeDialog(code, name, price, qty),
                         ),
@@ -375,10 +402,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
                       children: [
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                          decoration: BoxDecoration(color: statusColor.withOpacity(0.12), borderRadius: BorderRadius.circular(8)),
+                          decoration: BoxDecoration(color: statusColor.withOpacity(isDark ? 0.22 : 0.12), borderRadius: BorderRadius.circular(8)),
                           child: Text(isLow ? 'قريب النفاد: $qty' : 'متوفر: $qty', style: TextStyle(color: statusColor, fontSize: 11, fontWeight: FontWeight.bold)),
                         ),
-                        Text('\$${price.toStringAsFixed(2)}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: AppTheme.primaryTeal)),
+                        Text('\$${price.toStringAsFixed(2)}', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800, color: accentIcon)),
                       ],
                     ),
                   ],
@@ -390,15 +417,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 
-  Widget _statCard(String title, String value, IconData icon, Color color) {
+  Widget _statCard(String title, String value, IconData icon, Color color, bool isDark) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
     return Container(
       padding: const EdgeInsets.all(14),
-      decoration: AppTheme.cardDecoration(),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Row(
         children: [
           Container(
             padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
+            decoration: BoxDecoration(color: color.withOpacity(isDark ? 0.22 : 0.12), borderRadius: BorderRadius.circular(12)),
             child: Icon(icon, color: color, size: 22),
           ),
           const SizedBox(width: 12),
@@ -407,8 +437,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(title, style: const TextStyle(fontSize: 11, color: AppTheme.textMuted, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis),
-                Text(value, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+                Text(title, style: TextStyle(fontSize: 11, color: mutedColor, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis),
+                Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: titleColor)),
               ],
             ),
           ),
@@ -417,7 +447,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 
-  Widget _filterChip(String label, int index, Color color) {
+  Widget _filterChip(String label, int index, Color color, bool isDark) {
     final active = _filterMode == index;
     return InkWell(
       onTap: () => setState(() => _filterMode = index),
@@ -425,11 +455,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
         decoration: BoxDecoration(
-          color: active ? color : AppTheme.canvasBg,
+          color: active ? color : (isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg),
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: active ? color : AppTheme.borderLight),
+          border: Border.all(color: active ? color : (isDark ? AppTheme.darkBorder : AppTheme.borderLight)),
         ),
-        child: Text(label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.bold,
+            color: active ? Colors.white : (isDark ? AppTheme.darkTextMuted : AppTheme.textMuted),
+          ),
+        ),
       ),
     );
   }
