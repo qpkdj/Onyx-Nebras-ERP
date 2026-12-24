@@ -1,9 +1,12 @@
-Name: Build Onyx Nebras Ultra ERP (Android Only)
+name: Build Onyx Nebras Ultra ERP (Android Only)
 
 on:
   push:
     branches: [ main, master ]
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build_android:
@@ -15,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up Java 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -32,6 +35,53 @@ jobs:
             flutter create . --platforms=android
           fi
 
+      - name: Repair truncated Dart generic types in lib
+        run: |
+          python3 - << 'EOF'
+          import pathlib, re
+
+          lib_dir = pathlib.Path("lib")
+          if not lib_dir.exists():
+              raise SystemExit(0)
+
+          patterns = [
+              (re.compile(r'^\s*(final\s+)?List>\s+([A-Za-z0-9_]+)\s*=\s*>?\[\];', re.M),
+               lambda m: f"  {m.group(1) or ''}List> {m.group(2)} = [];"),
+              (re.compile(r'\bList>\s+rows;'), 'List> rows;'),
+              (re.compile(r'\bList>\s+tbRows\b'), 'List> tbRows'),
+              (re.compile(r'\bList>\s+movements\b'), 'List> movements'),
+              (re.compile(r'\bList>\s+entries\b'), 'List> entries'),
+              (re.compile(r'\bstatic\s+const\s+List>\s+(_sectionTitles|_paymentMethods|_roles|_sectors)\b'),
+               r'static const List<String> \1'),
+              (re.compile(r'\bstatic\s+const\s+List>\s+_modules\b'),
+               r'static const List<({String key, String label, IconData icon})> _modules'),
+              (re.compile(r'\bfinal\s+Map>\s+_invoiceLinesMap\b'),
+               r'final Map<String, List>> _invoiceLinesMap'),
+              (re.compile(r'\bMap>\s+linesCache\b'),
+               r'Map<String, List>> linesCache'),
+              (re.compile(r'\bMap>\s+'), 'Map<String, dynamic> '),
+              (re.compile(r'\bas\s+Map>'), 'as Map<String, dynamic>'),
+              (re.compile(r'\bas\s+List>'), 'as List<dynamic>'),
+              (re.compile(r'\bList>'), 'List>'),
+              (re.compile(r'\bFuture\?>\s+(_authenticateFromErpUsers)'), r'Future?> \1'),
+              (re.compile(r'\bFuture>\s+(_loadRolePermissions)'), r'Future> \1'),
+              (re.compile(r'\bFuture>\s+([A-Za-z0-9_]+)\s*\('), r'Future<List>> \1('),
+              (re.compile(r'^\s*Future\s+([A-Za-z0-9_]+)\s*\(', re.M), r'  Future<void> \1('),
+              (re.compile(r'=\s*>\[\];'), '= [];'),
+          ]
+
+          for path in lib_dir.rglob("*.dart"):
+              text = path.read_text(encoding="utf-8")
+              orig = text
+              for pat, repl in patterns:
+                  text = pat.sub(repl, text)
+              if path.name == "dashboard_screen.dart":
+                  text = text.replace("return const SettingsScreen();", "return SettingsScreen();")
+              if text != orig:
+                  path.write_text(text, encoding="utf-8")
+                  print(f"Repaired: {path}")
+          EOF
+
       - name: Set compileSdk = 36 automatically
         run: |
           python3 - << 'EOF'
@@ -42,14 +92,11 @@ jobs:
                   with open(app_gradle, "r", encoding="utf-8") as f:
                       content = f.read()
 
-                  # إصلاح أي دمج سابق إن وُجد
                   content = re.sub(
                       r"compileSdk\s*=\s*36\s+36\s*=\s*flutter\.ndkVersion",
                       "compileSdk = 36\n    ndkVersion = flutter.ndkVersion",
                       content,
                   )
-
-                  # استبدال آمن على مستوى السطر الواحد فقط
                   content = re.sub(r"(?m)^([ \t]*)compileSdkVersion[ \t]+[^\r\n]+", r"\1compileSdkVersion 36", content)
                   content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]*=[ \t]*[^\r\n]+", r"\1compileSdk = 36", content)
                   content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]+flutter\.compileSdkVersion[^\r\n]*", r"\1compileSdk 36", content)
@@ -67,19 +114,19 @@ jobs:
               afterEvaluate { project ->
                   if (project.hasProperty('android')) {
                       project.android {
-                          compileSdkVersion 36
+                          compileSdk = 36
                       }
                   }
               }
           }
           """
-              if "compileSdkVersion 36" not in rc:
+              if "compileSdk = 36" not in rc and "compileSdkVersion 36" not in rc:
                   with open(root_gradle, "a", encoding="utf-8") as f:
                       f.write("\n" + sub_block)
                   print("Enforced compileSdk 36 across subprojects in android/build.gradle")
           EOF
 
-      - name: Set App Label & Inject Camera/Mic permissions into AndroidManifest.xml
+      - name: Set App Label & Inject Camera/Mic/Bluetooth permissions into AndroidManifest.xml
         run: |
           python3 - << 'EOF'
           import re
@@ -88,20 +135,14 @@ jobs:
           with open(path, "r", encoding="utf-8") as f:
               content = f.read()
 
-          # 1. تغيير اسم التطبيق الظاهر تحت الأيقونة إلى أونكس نبراس
-          new_content, count = re.subn(
+          content, count = re.subn(
               r'android:label="[^"]*"',
               'android:label="أونكس نبراس"',
               content,
               count=1
           )
-          if count > 0:
-              content = new_content
-              print("App label updated to: أونكس نبراس")
-          else:
-              print("Warning: android:label attribute not found!")
+          print("App label updated" if count else "Warning: android:label not found")
 
-          # 2. حقن أذونات الكاميرا والميكروفون والبلوتوث
           perms = """    <uses-permission android:name="android.permission.CAMERA" />
               <uses-feature android:name="android.hardware.camera" android:required="false" />
               <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
@@ -118,9 +159,6 @@ jobs:
 
           if "android.permission.CAMERA" not in content:
               content = content.replace("<application", perms + "\n    <application", 1)
-              print("Permissions injected successfully!")
-          else:
-              print("Permissions already exist.")
 
           with open(path, "w", encoding="utf-8") as f:
               f.write(content)
@@ -134,14 +172,16 @@ jobs:
           src = "assets/images/logo.png"
           if not os.path.exists(src):
               print("Warning: assets/images/logo.png not found!")
-              exit(0)
+              raise SystemExit(0)
 
           res_dir = "android/app/src/main/res"
-          for folder in os.listdir(res_dir):
-              if folder.startswith("mipmap-"):
-                  target = os.path.join(res_dir, folder, "ic_launcher.png")
-                  shutil.copyfile(src, target)
-                  print(f"Replaced icon: {target}")
+          if os.path.isdir(res_dir):
+              for folder in os.listdir(res_dir):
+                  if folder.startswith("mipmap-"):
+                      target = os.path.join(res_dir, folder, "ic_launcher.png")
+                      if os.path.isdir(os.path.dirname(target)):
+                          shutil.copyfile(src, target)
+                          print(f"Replaced icon: {target}")
           EOF
 
       - name: Get Flutter dependencies
