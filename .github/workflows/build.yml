@@ -1,157 +1,171 @@
-name: Build Onyx Nebras Ultra ERP (Android Only)
+name: Build Onyx Nebras ERP
 
 on:
   push:
+    branches: [ main, master, develop ]
+  pull_request:
     branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Build Windows desktop release as well'
+        required: false
+        default: 'false'
+        type: choice
+        options:
+          - 'false'
+          - 'true'
+
+permissions:
+  contents: read
 
 jobs:
-  build_android:
-    name: Build Android APK
+  build-android:
+    name: Build Android (APK & AAB)
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
+      - name: Setup Java (JDK 17)
         uses: actions/setup-java@v4
         with:
-          distribution: 'temurin'
+          distribution: temurin
           java-version: '17'
+          cache: gradle
 
-      - name: Set up Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          channel: 'stable'
+          channel: stable
           cache: true
 
-      - name: Generate Android folder if missing
+      - name: Repair truncated Dart generic types in lib/screens
         run: |
-          if [ ! -d "android" ]; then
-            flutter create . --platforms=android
-          fi
+          python3 - << 'PY'
+          import pathlib, re
 
-      - name: Set compileSdk = 36 automatically
-        run: |
-          python3 - << 'EOF'
-          import os, re
+          screens_dir = pathlib.Path("lib/screens")
+          if not screens_dir.exists():
+              raise SystemExit(0)
 
-          for app_gradle in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
-              if os.path.exists(app_gradle):
-                  with open(app_gradle, "r", encoding="utf-8") as f:
-                      content = f.read()
+          patterns = [
+              (re.compile(r'List>\s+([A-Za-z0-9_]+)\s*=\s*>\[\];'), r'List> \1 = [];'),
+              (re.compile(r'final\s+List>\s+([A-Za-z0-9_]+)\s*=\s*\[\];'), r'final List> \1 = [];'),
+              (re.compile(r'List>\s+([A-Za-z0-9_]+)\s*=\s*\[\];'), r'List> \1 = [];'),
+              (re.compile(r'\bList>\s+rows;'), r'List> rows;'),
+              (re.compile(r'_users\s*=\s*>\[\];'), r'_users = [];'),
+              (re.compile(r'Future\?>\s+(_authenticateFromErpUsers)'), r'Future?> \1'),
+              (re.compile(r'Future>\s+(_loadRolePermissions)'), r'Future> \1'),
+          ]
 
-                  # إصلاح أي دمج سابق إن وُجد
-                  content = re.sub(
-                      r"compileSdk\s*=\s*36\s+36\s*=\s*flutter\.ndkVersion",
-                      "compileSdk = 36\n    ndkVersion = flutter.ndkVersion",
-                      content,
-                  )
+          for path in screens_dir.rglob("*.dart"):
+              text = path.read_text(encoding="utf-8")
+              orig = text
+              for pat, repl in patterns:
+                  text = pat.sub(repl, text)
+              if path.name == "dashboard_screen.dart":
+                  text = text.replace("return const SettingsScreen();", "return SettingsScreen();")
+              if text != orig:
+                  path.write_text(text, encoding="utf-8")
+                  print(f"Repaired: {path}")
+          PY
 
-                  # استبدال آمن على مستوى السطر الواحد فقط
-                  content = re.sub(r"(?m)^([ \t]*)compileSdkVersion[ \t]+[^\r\n]+", r"\1compileSdkVersion 36", content)
-                  content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]*=[ \t]*[^\r\n]+", r"\1compileSdk = 36", content)
-                  content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]+flutter\.compileSdkVersion[^\r\n]*", r"\1compileSdk 36", content)
-
-                  with open(app_gradle, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print(f"Updated compileSdk to 36 in {app_gradle}")
-
-          root_gradle = "android/build.gradle"
-          if os.path.exists(root_gradle):
-              with open(root_gradle, "r", encoding="utf-8") as f:
-                  rc = f.read()
-              sub_block = """
-          subprojects {
-              afterEvaluate { project ->
-                  if (project.hasProperty('android')) {
-                      project.android {
-                          compileSdkVersion 36
-                      }
-                  }
-              }
-          }
-          """
-              if "compileSdkVersion 36" not in rc:
-                  with open(root_gradle, "a", encoding="utf-8") as f:
-                      f.write("\n" + sub_block)
-                  print("Enforced compileSdk 36 across subprojects in android/build.gradle")
-          EOF
-
-      - name: Set App Label & Inject Camera/Mic permissions into AndroidManifest.xml
-        run: |
-          python3 - << 'EOF'
-          import re
-
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, "r", encoding="utf-8") as f:
-              content = f.read()
-
-          # 1. تغيير اسم التطبيق الظاهر تحت الأيقونة إلى أونكس نبراس
-          new_content, count = re.subn(
-              r'android:label="[^"]*"',
-              'android:label="أونكس نبراس"',
-              content,
-              count=1
-          )
-          if count > 0:
-              content = new_content
-              print("App label updated to: أونكس نبراس")
-          else:
-              print("Warning: android:label attribute not found!")
-
-          # 2. حقن أذونات الكاميرا والميكروفون والبلوتوث
-          perms = """    <uses-permission android:name="android.permission.CAMERA" />
-              <uses-feature android:name="android.hardware.camera" android:required="false" />
-              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.BLUETOOTH" />
-              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
-              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-              <queries>
-                  <intent>
-                      <action android:name="android.speech.RecognitionService" />
-                  </intent>
-              </queries>"""
-
-          if "android.permission.CAMERA" not in content:
-              content = content.replace("<application", perms + "\n    <application", 1)
-              print("Permissions injected successfully!")
-          else:
-              print("Permissions already exist.")
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
-          EOF
-
-      - name: Apply custom app icon from assets/images/logo.png
-        run: |
-          python3 - << 'EOF'
-          import os, shutil
-
-          src = "assets/images/logo.png"
-          if not os.path.exists(src):
-              print("Warning: assets/images/logo.png not found!")
-              exit(0)
-
-          res_dir = "android/app/src/main/res"
-          for folder in os.listdir(res_dir):
-              if folder.startswith("mipmap-"):
-                  target = os.path.join(res_dir, folder, "ic_launcher.png")
-                  shutil.copyfile(src, target)
-                  print(f"Replaced icon: {target}")
-          EOF
-
-      - name: Get Flutter dependencies
+      - name: Resolve Flutter dependencies
         run: flutter pub get
 
-      - name: Build Android Release APK
+      - name: Analyze project
+        run: flutter analyze
+
+      - name: Build Android APK (release)
         run: flutter build apk --release
 
-      - name: Upload Android APK
+      - name: Build Android App Bundle (release)
+        run: flutter build appbundle --release
+
+      - name: Upload Android artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-erp-android-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: onyx-nebras-android-release
+          path: |
+            build/app/outputs/flutter-apk/app-release.apk
+            build/app/outputs/bundle/release/app-release.aab
+          if-no-files-found: error
+
+  build-windows:
+    name: Build Windows (Release)
+    needs: build-android
+    if: ${{ github.event_name == 'push' || github.event.inputs.build_windows == 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Repair truncated Dart generic types in lib/screens
+        run: |
+          python - << 'PY'
+          import pathlib, re
+
+          screens_dir = pathlib.Path("lib/screens")
+          if not screens_dir.exists():
+              raise SystemExit(0)
+
+          patterns = [
+              (re.compile(r'List>\s+([A-Za-z0-9_]+)\s*=\s*>\[\];'), r'List> \1 = [];'),
+              (re.compile(r'final\s+List>\s+([A-Za-z0-9_]+)\s*=\s*\[\];'), r'final List> \1 = [];'),
+              (re.compile(r'List>\s+([A-Za-z0-9_]+)\s*=\s*\[\];'), r'List> \1 = [];'),
+              (re.compile(r'\bList>\s+rows;'), r'List> rows;'),
+              (re.compile(r'_users\s*=\s*>\[\];'), r'_users = [];'),
+              (re.compile(r'Future\?>\s+(_authenticateFromErpUsers)'), r'Future?> \1'),
+              (re.compile(r'Future>\s+(_loadRolePermissions)'), r'Future> \1'),
+          ]
+
+          for path in screens_dir.rglob("*.dart"):
+              text = path.read_text(encoding="utf-8")
+              orig = text
+              for pat, repl in patterns:
+                  text = pat.sub(repl, text)
+              if path.name == "dashboard_screen.dart":
+                  text = text.replace("return const SettingsScreen();", "return SettingsScreen();")
+              if text != orig:
+                  path.write_text(text, encoding="utf-8")
+                  print(f"Repaired: {path}")
+          PY
+
+      - name: Enable Windows desktop support
+        run: flutter config --enable-windows-desktop
+
+      - name: Resolve Flutter dependencies
+        run: flutter pub get
+
+      - name: Build Windows release
+        run: flutter build windows --release
+
+      - name: Package Windows release ZIP
+        run: |
+          $outDir = "build\windows\x64\runner\Release"
+          if (-not (Test-Path $outDir)) {
+            $outDir = "build\windows\runner\Release"
+          }
+          Compress-Archive -Path "$outDir\*" -DestinationPath "onyx-nebras-windows-release.zip" -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-windows-release
+          path: onyx-nebras-windows-release.zip
+          if-no-files-found: error
