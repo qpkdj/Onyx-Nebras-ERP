@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import '../services/thermal_printer_service.dart';
@@ -11,7 +14,7 @@ class ReportsScreen extends StatefulWidget {
 }
 
 class _ReportsScreenState extends State<ReportsScreen> {
-  // 0: المبيعات, 1: كشف العملاء, 2: حركة صنف, 3: الجرد والمخزون
+  // 0: المبيعات, 1: كشف العملاء, 2: حركة صنف, 3: الجرد والمخزون, 4: الأرباح والخسائر
   int _tabIndex = 0;
   int _statusFilter = 0; // 0: الكل, 1: مدفوعة, 2: آجل
   String _searchQuery = '';
@@ -21,6 +24,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   List _invoices = [];
   List _items = [];
+  List> _purchases = [];
+  List> _purchaseLines = [];
+  List> _vouchers = [];
   final Map<String, List> _invoiceLinesMap = {};
   bool _loading = true;
 
@@ -30,9 +36,22 @@ class _ReportsScreenState extends State<ReportsScreen> {
     _loadAllData();
   }
 
+  Future<List>> _safeQuery(dynamic db, String table) async {
+    try {
+      return await db.query(table);
+    } catch (_) {
+      return [];
+    }
+  }
+
   Future<void> _loadAllData() async {
     final invs = await DbHelper.instance.getInvoices('sale');
     final items = await DbHelper.instance.getItems();
+    final db = await DbHelper.instance.database;
+
+    final purchases = await _safeQuery(db, 'purchase_invoices');
+    final purchaseLines = await _safeQuery(db, 'purchase_items');
+    final vouchers = await _safeQuery(db, 'treasury_vouchers');
 
     final Map<String, List> linesCache = {};
     for (final inv in invs) {
@@ -44,6 +63,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
     setState(() {
       _invoices = invs;
       _items = items;
+      _purchases = purchases;
+      _purchaseLines = purchaseLines;
+      _vouchers = vouchers;
       _invoiceLinesMap
         ..clear()
         ..addAll(linesCache);
@@ -58,6 +80,122 @@ class _ReportsScreenState extends State<ReportsScreen> {
   void dispose() {
     _searchCtrl.dispose();
     super.dispose();
+  }
+
+  // ─────────────────────────────────────────────
+  // تصدير PDF لتقرير المبيعات
+  // ─────────────────────────────────────────────
+  Future<void> _printSalesSummaryPdf(List filtered, double totalSales, double paidTotal, double creditTotal) async {
+    final doc = pw.Document();
+    final now = DateTime.now();
+
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(24),
+        build: (pw.Context context) => [
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Column(
+                crossAxisAlignment: pw.CrossAxisAlignment.start,
+                children: [
+                  pw.Text('ONYX NEBRAS ULTRA ERP', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+                  pw.Text('Sales Summary Report', style: const pw.TextStyle(fontSize: 11)),
+                ],
+              ),
+              pw.Text('Date: ${now.day}/${now.month}/${now.year}', style: const pw.TextStyle(fontSize: 10)),
+            ],
+          ),
+          pw.Divider(),
+          pw.SizedBox(height: 8),
+          pw.Row(
+            mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            children: [
+              pw.Text('Total: \$${totalSales.toStringAsFixed(2)}', style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11)),
+              pw.Text('Paid: \$${paidTotal.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 11)),
+              pw.Text('Credit: \$${creditTotal.toStringAsFixed(2)}', style: const pw.TextStyle(fontSize: 11)),
+            ],
+          ),
+          pw.SizedBox(height: 12),
+          pw.TableHelper.fromTextArray(
+            headers: ['Invoice No', 'Customer', 'Date', 'Method', 'Status', 'Total'],
+            data: filtered.map((inv) {
+              final t = (inv['total'] as num?)?.toDouble() ?? 0.0;
+              return [
+                '${inv['invoice_no']}',
+                '${inv['party_name']}',
+                '${inv['date']}',
+                '${inv['payment_method'] ?? 'Cash'}',
+                '${inv['status']}',
+                '\$${t.toStringAsFixed(2)}',
+              ];
+            }).toList(),
+          ),
+        ],
+      ),
+    );
+
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => doc.save(),
+      name: 'sales_report.pdf',
+    );
+  }
+
+  // ─────────────────────────────────────────────
+  // تصدير PDF للأرباح والخسائر
+  // ─────────────────────────────────────────────
+  Future<void> _printProfitLossPdf({
+    required double totalSales,
+    required double totalPurchases,
+    required double totalExpenses,
+    required double netProfit,
+    required double marginPct,
+  }) async {
+    final doc = pw.Document();
+    final now = DateTime.now();
+
+    doc.addPage(
+      pw.Page(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(24),
+        build: (pw.Context context) => pw.Column(
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text('ONYX NEBRAS ULTRA ERP', style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+                    pw.Text('Profit & Loss Statement', style: const pw.TextStyle(fontSize: 11)),
+                  ],
+                ),
+                pw.Text('Date: ${now.day}/${now.month}/${now.year}', style: const pw.TextStyle(fontSize: 10)),
+              ],
+            ),
+            pw.Divider(),
+            pw.SizedBox(height: 12),
+            pw.TableHelper.fromTextArray(
+              headers: ['Metric', 'Amount (USD)'],
+              data: [
+                ['Total Sales Revenue', '\$${totalSales.toStringAsFixed(2)}'],
+                ['Total Purchases / Cost', '-\$${totalPurchases.toStringAsFixed(2)}'],
+                ['Operating Expenses (Vouchers)', '-\$${totalExpenses.toStringAsFixed(2)}'],
+                ['Net Profit / Loss', '\$${netProfit.toStringAsFixed(2)}'],
+                ['Profit Margin %', '${marginPct.toStringAsFixed(1)}%'],
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => doc.save(),
+      name: 'profit_loss_report.pdf',
+    );
   }
 
   @override
@@ -97,7 +235,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   ),
                 ),
                 Text(
-                  'المبيعات • كشف العملاء • حركة صنف • الجرد وقيمة المخزون',
+                  'المبيعات • كشف العملاء • حركة صنف • الجرد والمخزون • الأرباح والخسائر',
                   style: TextStyle(fontSize: 11.5, color: mutedColor),
                 ),
               ],
@@ -129,6 +267,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 _tabPill('كشف العملاء', Icons.groups_rounded, 1, isDark),
                 _tabPill('حركة صنف', Icons.sync_alt_rounded, 2, isDark),
                 _tabPill('الجرد والمخزون', Icons.inventory_2_rounded, 3, isDark),
+                _tabPill('الأرباح والخسائر', Icons.show_chart_rounded, 4, isDark),
               ],
             ),
           ),
@@ -140,8 +279,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
           _buildCustomerStatementsView(isDark, isWide)
         else if (_tabIndex == 2)
           _buildItemLedgerView(isDark, isWide)
+        else if (_tabIndex == 3)
+          _buildInventoryReportView(isDark, isWide)
         else
-          _buildInventoryReportView(isDark, isWide),
+          _buildProfitLossView(isDark, isWide),
       ],
     );
   }
@@ -240,14 +381,27 @@ class _ReportsScreenState extends State<ReportsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              TextField(
-                controller: _searchCtrl,
-                decoration: InputDecoration(
-                  hintText: 'ابحث باسم العميل أو رقم الفاتورة...',
-                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                  prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
-                ),
-                onChanged: (v) => setState(() => _searchQuery = v.trim()),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _searchCtrl,
+                      decoration: InputDecoration(
+                        hintText: 'ابحث باسم العميل أو رقم الفاتورة...',
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
+                      ),
+                      onChanged: (v) => setState(() => _searchQuery = v.trim()),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                    onPressed: () => _printSalesSummaryPdf(filtered, totalSales, paidTotal, creditTotal),
+                    icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
+                    label: const Text('PDF'),
+                  ),
+                ],
               ),
               const SizedBox(height: 10),
               Wrap(
@@ -325,7 +479,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                           constraints: const BoxConstraints(),
                           padding: const EdgeInsets.only(right: 6),
                           icon: Icon(Icons.print_rounded, color: accentIcon, size: 20),
-                          tooltip: 'إعادة طباعة',
+                          tooltip: 'إعادة طباعة حرارية',
                           onPressed: () {
                             final lines = _invoiceLinesMap['${inv['invoice_no']}'] ?? [];
                             ThermalPrinterService.printInvoice(
@@ -503,7 +657,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
   }
 
   // ─────────────────────────────────────────────
-  // 3. حركة صنف (Item Ledger)
+  // 3. حركة صنف (مبيعات + مشتريات)
   // ─────────────────────────────────────────────
   Widget _buildItemLedgerView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
@@ -526,6 +680,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       (it) => '${it['barcode']}' == _selectedBarcode,
       orElse: () => _items.first,
     );
+    final selectedBarcode = '${selectedItem['barcode']}';
     final currentQty = (selectedItem['qty'] as num?)?.toInt() ?? 0;
     final currentPrice = (selectedItem['price'] as num?)?.toDouble() ?? 0.0;
 
@@ -537,20 +692,40 @@ class _ReportsScreenState extends State<ReportsScreen> {
       final no = '${inv['invoice_no']}';
       final lines = _invoiceLinesMap[no] ?? [];
       for (final line in lines) {
-        if ('${line['barcode']}' == '${selectedItem['barcode']}') {
+        if ('${line['barcode']}' == selectedBarcode) {
           final q = (line['qty'] as num?)?.toInt() ?? 0;
           final lt = (line['line_total'] as num?)?.toDouble() ?? 0.0;
           totalSoldQty += q;
           totalSoldValue += lt;
           movements.add({
+            'kind': 'sale',
             'invoice_no': no,
             'party_name': inv['party_name'],
             'date': inv['date'],
             'qty': q,
             'line_total': lt,
-            'status': inv['status'],
           });
         }
+      }
+    }
+
+    final Map<String, Map<String, dynamic>> purchaseMap = {
+      for (final p in _purchases) '${p['invoice_no']}': p,
+    };
+    for (final pl in _purchaseLines) {
+      if ('${pl['barcode']}' == selectedBarcode) {
+        final no = '${pl['invoice_no']}';
+        final header = purchaseMap[no];
+        final q = (pl['qty'] as num?)?.toInt() ?? 0;
+        final lt = (pl['line_total'] as num?)?.toDouble() ?? 0.0;
+        movements.add({
+          'kind': 'purchase',
+          'invoice_no': no,
+          'party_name': header?['supplier_name'] ?? 'مورد',
+          'date': header?['date'] ?? '-',
+          'qty': q,
+          'line_total': lt,
+        });
       }
     }
 
@@ -561,11 +736,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
           padding: const EdgeInsets.all(14),
           decoration: AppTheme.cardDecoration(dark: isDark),
           child: DropdownButtonFormField<String>(
-            value: '${selectedItem['barcode']}',
+            value: selectedBarcode,
             isExpanded: true,
             dropdownColor: isDark ? AppTheme.darkSurface : Colors.white,
             decoration: const InputDecoration(
-              labelText: 'اختر الصنف لعرض حركته التفصيلية',
+              labelText: 'اختر الصنف لعرض حركته التفصيلية (بيع + شراء)',
               prefixIcon: Icon(Icons.inventory_2_outlined),
             ),
             items: _items.map<DropdownMenuItem<String>>((it) {
@@ -600,17 +775,19 @@ class _ReportsScreenState extends State<ReportsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('سجل فواتير البيع لهذا الصنف (${movements.length})', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: titleColor)),
+              Text('سجل حركات الصنف (${movements.length})', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: titleColor)),
               const SizedBox(height: 10),
               if (movements.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 24),
                   child: Center(
-                    child: Text('لم يتم بيع هذا الصنف في أي فاتورة حتى الآن', style: TextStyle(color: mutedColor, fontSize: 12.5)),
+                    child: Text('لا توجد حركات بيع أو شراء لهذا الصنف حتى الآن', style: TextStyle(color: mutedColor, fontSize: 12.5)),
                   ),
                 )
               else
                 ...movements.map((m) {
+                  final isSale = m['kind'] == 'sale';
+                  final color = isSale ? AppTheme.dangerRed : AppTheme.successGreen;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -621,17 +798,21 @@ class _ReportsScreenState extends State<ReportsScreen> {
                     ),
                     child: Row(
                       children: [
-                        const CircleAvatar(
+                        CircleAvatar(
                           radius: 16,
-                          backgroundColor: Colors.orangeAccent,
-                          child: Icon(Icons.arrow_upward_rounded, color: Colors.white, size: 17),
+                          backgroundColor: color.withOpacity(0.18),
+                          child: Icon(
+                            isSale ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded,
+                            color: color,
+                            size: 17,
+                          ),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('${m['party_name']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+                              Text('${m['party_name']} (${isSale ? 'بيع' : 'شراء'})', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
                               Text('${m['invoice_no']}  •  ${m['date']}', style: TextStyle(fontSize: 10.5, color: mutedColor)),
                             ],
                           ),
@@ -639,7 +820,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text('منصرف: ${m['qty']}', style: const TextStyle(color: AppTheme.dangerRed, fontWeight: FontWeight.bold, fontSize: 11.5)),
+                            Text('${isSale ? 'منصرف' : 'وارد'}: ${m['qty']}', style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 11.5)),
                             Text('\$${(m['line_total'] as double).toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: titleColor)),
                           ],
                         ),
@@ -746,6 +927,114 @@ class _ReportsScreenState extends State<ReportsScreen> {
                   ],
                 ),
         ),
+      ],
+    );
+  }
+
+  // ─────────────────────────────────────────────
+  // 5. الأرباح والخسائر (P&L)
+  // ─────────────────────────────────────────────
+  Widget _buildProfitLossView(bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+
+    double totalSales = 0.0;
+    for (final s in _invoices) {
+      totalSales += (s['total'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    double totalPurchases = 0.0;
+    for (final p in _purchases) {
+      if (p['status'] == 'مرتجع') continue;
+      totalPurchases += (p['total'] as num?)?.toDouble() ?? 0.0;
+    }
+
+    double totalExpenses = 0.0;
+    for (final v in _vouchers) {
+      if (v['voucher_type'] == 'صرف') {
+        totalExpenses += (v['amount'] as num?)?.toDouble() ?? 0.0;
+      }
+    }
+
+    final netProfit = totalSales - totalPurchases - totalExpenses;
+    final marginPct = totalSales > 0 ? (netProfit / totalSales) * 100.0 : 0.0;
+    final maxVal = [totalSales, totalPurchases, totalExpenses, 1.0].reduce((a, b) => a > b ? a : b);
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 18 : 14),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 10,
+            children: [
+              Text('قائمة الدخل والأرباح والخسائر (P&L)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: titleColor)),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                onPressed: () => _printProfitLossPdf(
+                  totalSales: totalSales,
+                  totalPurchases: totalPurchases,
+                  totalExpenses: totalExpenses,
+                  netProfit: netProfit,
+                  marginPct: marginPct,
+                ),
+                icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
+                label: const Text('تصدير PDF'),
+              ),
+            ],
+          ),
+          const Divider(height: 22),
+          _barRow('إجمالي المبيعات', totalSales, maxVal, AppTheme.successGreen, innerBg, titleColor, mutedColor),
+          const SizedBox(height: 12),
+          _barRow('إجمالي المشتريات', totalPurchases, maxVal, AppTheme.accentGold, innerBg, titleColor, mutedColor),
+          const SizedBox(height: 12),
+          _barRow('المصروفات التشغيلية (سندات الصرف)', totalExpenses, maxVal, AppTheme.dangerRed, innerBg, titleColor, mutedColor),
+          const Divider(height: 24),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: (netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed).withOpacity(isDark ? 0.18 : 0.1),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  netProfit >= 0 ? 'صافي الربح المحقق' : 'صافي الخسارة',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed),
+                ),
+                Text(
+                  '\$${netProfit.toStringAsFixed(2)}  (${marginPct.toStringAsFixed(1)}%)',
+                  style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _barRow(String label, double value, double maxVal, Color color, Color trackColor, Color titleColor, Color mutedColor) {
+    final ratio = maxVal > 0 ? (value / maxVal).clamp(0.0, 1.0) : 0.0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: TextStyle(fontSize: 12.5, color: mutedColor, fontWeight: FontWeight.bold)),
+            Text('\$${value.toStringAsFixed(2)}', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: titleColor)),
+          ],
+        ),
+        const SizedBox(height: 5),
+        LinearProgressIndicator(value: ratio, minHeight: 8, backgroundColor: trackColor, color: color, borderRadius: BorderRadius.circular(8)),
       ],
     );
   }
