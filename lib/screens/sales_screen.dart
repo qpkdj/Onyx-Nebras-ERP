@@ -200,6 +200,11 @@ class _SalesScreenState extends State<SalesScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
     final isWide = MediaQuery.of(context).size.width >= 950;
 
     return Column(
@@ -208,33 +213,39 @@ class _SalesScreenState extends State<SalesScreen> {
         Row(
           mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Column(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('إضافة فورية بالصوت أو مسح الباركود بالكاميرا مع خصم تلقائي من المخزن', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: titleColor)),
+                Text('إضافة فورية بالصوت أو مسح الباركود بالكاميرا مع خصم تلقائي من المخزن', style: TextStyle(fontSize: 12, color: mutedColor)),
               ],
             ),
             Container(
               padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(12), border: Border.all(color: AppTheme.borderLight)),
+              decoration: BoxDecoration(
+                color: surfaceColor,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: borderColor),
+              ),
               child: Row(
                 children: [
-                  _modePill('نقطة البيع (POS)', Icons.point_of_sale_rounded, 0),
-                  _modePill('سجل الفواتير (${_invoices.length})', Icons.receipt_long_rounded, 1),
+                  _modePill('نقطة البيع (POS)', Icons.point_of_sale_rounded, 0, isDark),
+                  _modePill('سجل الفواتير (${_invoices.length})', Icons.receipt_long_rounded, 1, isDark),
                 ],
               ),
             ),
           ],
         ),
         const SizedBox(height: 18),
-        if (_mode == 0) _buildPosWorkspace(isWide) else _buildInvoicesHistory(),
+        if (_mode == 0) _buildPosWorkspace(isWide, isDark) else _buildInvoicesHistory(isDark),
       ],
     );
   }
 
-  Widget _modePill(String label, IconData icon, int index) {
+  Widget _modePill(String label, IconData icon, int index, bool isDark) {
     final active = _mode == index;
+    final inactiveColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
     return InkWell(
       onTap: () {
         setState(() => _mode = index);
@@ -250,16 +261,22 @@ class _SalesScreenState extends State<SalesScreen> {
         ),
         child: Row(
           children: [
-            Icon(icon, size: 16, color: active ? AppTheme.lightGold : AppTheme.textMuted),
+            Icon(icon, size: 16, color: active ? AppTheme.lightGold : inactiveColor),
             const SizedBox(width: 6),
-            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
+            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : inactiveColor)),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildPosWorkspace(bool isWide) {
+  Widget _buildPosWorkspace(bool isWide, bool isDark) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     final filtered = _catalogItems.where((it) {
       if (_searchQuery.isEmpty) return true;
       final q = _searchQuery.toLowerCase();
@@ -268,7 +285,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
     final productsPanel = Container(
       padding: const EdgeInsets.all(16),
-      decoration: AppTheme.cardDecoration(),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -276,17 +293,17 @@ class _SalesScreenState extends State<SalesScreen> {
             controller: _searchCtrl,
             decoration: InputDecoration(
               hintText: 'ابحث بالاسم، بالصوت، أو امسح الباركود لإضافة الصنف...',
-              prefixIcon: const Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+              prefixIcon: Icon(Icons.search_rounded, color: accentIcon),
               suffixIcon: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
-                    icon: Icon(_isListening ? Icons.mic_rounded : Icons.mic_none_rounded, color: _isListening ? AppTheme.dangerRed : AppTheme.primaryTeal),
+                    icon: Icon(_isListening ? Icons.mic_rounded : Icons.mic_none_rounded, color: _isListening ? AppTheme.dangerRed : accentIcon),
                     tooltip: 'بحث صوتي بالميكروفون',
                     onPressed: _toggleVoiceSearch,
                   ),
                   IconButton(
-                    icon: const Icon(Icons.qr_code_scanner_rounded, color: AppTheme.primaryTeal),
+                    icon: Icon(Icons.qr_code_scanner_rounded, color: accentIcon),
                     tooltip: 'مسح وإضافة فورية للسلة',
                     onPressed: _scanAndAddToCart,
                   ),
@@ -317,9 +334,9 @@ class _SalesScreenState extends State<SalesScreen> {
                 child: Container(
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
-                    color: AppTheme.canvasBg,
+                    color: innerBg,
                     borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: AppTheme.borderLight),
+                    border: Border.all(color: borderColor),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -331,7 +348,7 @@ class _SalesScreenState extends State<SalesScreen> {
                           Container(
                             padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                             decoration: BoxDecoration(
-                              color: (low ? AppTheme.dangerRed : AppTheme.successGreen).withOpacity(0.12),
+                              color: (low ? AppTheme.dangerRed : AppTheme.successGreen).withOpacity(isDark ? 0.22 : 0.12),
                               borderRadius: BorderRadius.circular(8),
                             ),
                             child: Text(
@@ -339,15 +356,15 @@ class _SalesScreenState extends State<SalesScreen> {
                               style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: low ? AppTheme.dangerRed : AppTheme.successGreen),
                             ),
                           ),
-                          const Icon(Icons.add_circle_rounded, color: AppTheme.primaryTeal, size: 22),
+                          Icon(Icons.add_circle_rounded, color: accentIcon, size: 22),
                         ],
                       ),
-                      Text('${item['name']}', maxLines: 2, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: AppTheme.textDark)),
+                      Text('${item['name']}', maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
                         children: [
-                          Text('\$${price.toStringAsFixed(2)}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: AppTheme.primaryTeal)),
-                          Text('${item['barcode']}', style: const TextStyle(fontSize: 9.5, color: AppTheme.textMuted)),
+                          Text('\$${price.toStringAsFixed(2)}', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w800, color: accentIcon)),
+                          Text('${item['barcode']}', style: TextStyle(fontSize: 9.5, color: mutedColor)),
                         ],
                       ),
                     ],
@@ -362,14 +379,14 @@ class _SalesScreenState extends State<SalesScreen> {
 
     final cartPanel = Container(
       padding: const EdgeInsets.all(18),
-      decoration: AppTheme.cardDecoration(),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              const Text('سلة الفاتورة الحالية', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
+              Text('سلة الفاتورة الحالية', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor)),
               if (_cart.isNotEmpty)
                 TextButton(
                   onPressed: () => setState(() => _cart = []),
@@ -382,6 +399,7 @@ class _SalesScreenState extends State<SalesScreen> {
           const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: _paymentMethod,
+            dropdownColor: isDark ? AppTheme.darkSurface : Colors.white,
             decoration: const InputDecoration(labelText: 'طريقة الدفع', prefixIcon: Icon(Icons.payments_outlined)),
             items: const [
               DropdownMenuItem(value: 'نقدي', child: Text('نقدي (الصندوق)')),
@@ -392,10 +410,10 @@ class _SalesScreenState extends State<SalesScreen> {
           ),
           const Divider(height: 22),
           if (_cart.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 28),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 28),
               child: Center(
-                child: Text('اضغط على أي صنف أو امسح باركوده لإضافته للسلة', style: TextStyle(color: AppTheme.textMuted, fontSize: 12)),
+                child: Text('اضغط على أي صنف أو امسح باركوده لإضافته للسلة', style: TextStyle(color: mutedColor, fontSize: 12)),
               ),
             )
           else
@@ -407,15 +425,19 @@ class _SalesScreenState extends State<SalesScreen> {
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(10)),
+                decoration: BoxDecoration(
+                  color: innerBg,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: borderColor),
+                ),
                 child: Row(
                   children: [
                     Expanded(
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text('${l['item_name']}', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
-                          Text('\$${price.toStringAsFixed(2)} للوحدة', style: const TextStyle(fontSize: 10, color: AppTheme.textMuted)),
+                          Text('${l['item_name']}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: titleColor)),
+                          Text('\$${price.toStringAsFixed(2)} للوحدة', style: TextStyle(fontSize: 10, color: mutedColor)),
                         ],
                       ),
                     ),
@@ -433,9 +455,9 @@ class _SalesScreenState extends State<SalesScreen> {
                         });
                       },
                     ),
-                    Text('${l['qty']}', style: const TextStyle(fontWeight: FontWeight.bold)),
+                    Text('${l['qty']}', style: TextStyle(fontWeight: FontWeight.bold, color: titleColor)),
                     IconButton(
-                      icon: const Icon(Icons.add_circle_outline, size: 18, color: AppTheme.primaryTeal),
+                      icon: Icon(Icons.add_circle_outline, size: 18, color: accentIcon),
                       onPressed: () {
                         setState(() {
                           final q = (l['qty'] as int) + 1;
@@ -446,7 +468,7 @@ class _SalesScreenState extends State<SalesScreen> {
                     ),
                     SizedBox(
                       width: 60,
-                      child: Text('\$${lineTotal.toStringAsFixed(2)}', textAlign: TextAlign.end, style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w800)),
+                      child: Text('\$${lineTotal.toStringAsFixed(2)}', textAlign: TextAlign.end, style: TextStyle(fontSize: 12, fontWeight: FontWeight.w800, color: titleColor)),
                     ),
                   ],
                 ),
@@ -516,10 +538,16 @@ class _SalesScreenState extends State<SalesScreen> {
     );
   }
 
-  Widget _buildInvoicesHistory() {
+  Widget _buildInvoicesHistory(bool isDark) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     return Container(
       padding: const EdgeInsets.all(18),
-      decoration: AppTheme.cardDecoration(),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         children: _invoices.map((inv) {
           final isPaid = inv['status'] == 'مدفوعة';
@@ -528,11 +556,15 @@ class _SalesScreenState extends State<SalesScreen> {
           return Container(
             margin: const EdgeInsets.only(bottom: 10),
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            decoration: BoxDecoration(color: AppTheme.canvasBg, borderRadius: BorderRadius.circular(14), border: Border.all(color: AppTheme.borderLight)),
+            decoration: BoxDecoration(
+              color: innerBg,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: borderColor),
+            ),
             child: Row(
               children: [
                 CircleAvatar(
-                  backgroundColor: color.withOpacity(0.14),
+                  backgroundColor: color.withOpacity(isDark ? 0.22 : 0.14),
                   child: Icon(Icons.receipt_long_rounded, color: color, size: 20),
                 ),
                 const SizedBox(width: 12),
@@ -540,21 +572,21 @@ class _SalesScreenState extends State<SalesScreen> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text('${inv['party_name']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                      Text('${inv['invoice_no']}  •  ${inv['date']}  •  ${inv['payment_method'] ?? 'نقدي'}', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+                      Text('${inv['party_name']}', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: titleColor)),
+                      Text('${inv['invoice_no']}  •  ${inv['date']}  •  ${inv['payment_method'] ?? 'نقدي'}', style: TextStyle(fontSize: 11, color: mutedColor)),
                     ],
                   ),
                 ),
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.end,
                   children: [
-                    Text('\$${total.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 15)),
+                    Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: titleColor)),
                     Text('${inv['status']}', style: TextStyle(color: color, fontSize: 11, fontWeight: FontWeight.bold)),
                   ],
                 ),
                 const SizedBox(width: 10),
                 IconButton(
-                  icon: const Icon(Icons.print_rounded, color: AppTheme.primaryTeal),
+                  icon: Icon(Icons.print_rounded, color: accentIcon),
                   tooltip: 'طباعة حرارية 80mm',
                   onPressed: () async {
                     final lines = await DbHelper.instance.getInvoiceItems('${inv['invoice_no']}');
