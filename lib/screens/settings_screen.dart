@@ -1,30 +1,41 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 
-class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+class BackupAndSettingsScreen extends StatefulWidget {
+  const BackupAndSettingsScreen({super.key});
 
   @override
-  State<SettingsScreen> createState() => _SettingsScreenState();
+  State<BackupAndSettingsScreen> createState() => _BackupAndSettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _BackupAndSettingsScreenState extends State<BackupAndSettingsScreen> {
+  // 0: إعدادات المنشأة, 1: النسخ الاحتياطي والحماية, 2: سجل النسخ والصيانة
+  int _activeTab = 0;
+  bool _loading = true;
+  bool _busy = false;
+  bool _showDevSupport = false;
+
+  // إعدادات المنشأة
   final _companyCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
   final _addressCtrl = TextEditingController();
-  final _taxCtrl = TextEditingController();
+  final _taxNoCtrl = TextEditingController();
+  final _footerCtrl = TextEditingController();
+  final _taxRateCtrl = TextEditingController(text: '0');
+  final _pinCtrl = TextEditingController();
 
   String _sector = 'إلكترونيات وهواتف';
-  String _printerSize = '80mm حراري';
-  String _baseCurrency = 'USD';
-  bool _autoBackup = true;
-  bool _offlineLock = true;
-  bool _showDevSupport = false;
-  bool _loading = true;
-  List _backups = [];
+  String _defaultCurrency = 'USD';
+  String _printerPaper = '80mm';
+  bool _autoBackupEnabled = true;
+  String _autoBackupFreq = 'يومياً';
+  int _maxBackupsKeep = 10;
+  bool _protectDbWithPin = false;
+  String _savedPin = '1234';
 
-  final List _sectors = [
+  static const List<String> _sectors = [
     'إلكترونيات وهواتف',
     'سوبرماركت ومواد غذائية',
     'ملابس وأحذية',
@@ -35,232 +46,542 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'مستشفيات وصيدليات',
   ];
 
+  // معلومات القاعدة والنسخ الاحتياطية
+  String _dbPath = '';
+  int _dbSizeBytes = 0;
+  String _integrityStatus = 'لم يتم الفحص بعد';
+  List> _backups = [];
+  Map<String, int> _tableCounts = {};
+
   @override
   void initState() {
     super.initState();
-    _loadAll();
+    _initAndLoad();
   }
 
-  Future<void> _loadAll() async {
-    final s = await DbHelper.instance.getAllSettings();
-    final backups = await DbHelper.instance.listBackups();
+  @override
+  void dispose() {
+    _companyCtrl.dispose();
+    _phoneCtrl.dispose();
+    _addressCtrl.dispose();
+    _taxNoCtrl.dispose();
+    _footerCtrl.dispose();
+    _taxRateCtrl.dispose();
+    _pinCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _ensureTables() async {
+    final db = await DbHelper.instance.database;
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS erp_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS backup_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        file_name TEXT NOT NULL,
+        file_path TEXT NOT NULL,
+        size_kb REAL NOT NULL,
+        kind TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    ''');
+  }
+
+  Future<String> _getSetting(dynamic db, String key, String fallback) async {
+    final rows = await db.query('erp_settings', where: 'key = ?', whereArgs: [key]);
+    if (rows.isEmpty) return fallback;
+    return '${rows.first['value']}';
+  }
+
+  Future<void> _setSetting(dynamic db, String key, String value) async {
+    await db.rawInsert(
+      'INSERT OR REPLACE INTO erp_settings (key, value) VALUES (?, ?)',
+      [key, value],
+    );
+  }
+
+  Future<void> _initAndLoad() async {
+    await _ensureTables();
+    final db = await DbHelper.instance.database;
+    _dbPath = db.path;
+
+    final dbFile = File(_dbPath);
+    if (await dbFile.exists()) {
+      _dbSizeBytes = await dbFile.length();
+    }
+
+    _companyCtrl.text = await _getSetting(db, 'company_name', 'أونكس نبراس Ultra ERP');
+    _phoneCtrl.text = await _getSetting(db, 'company_phone', '735114406');
+    _addressCtrl.text = await _getSetting(db, 'company_address', 'صنعاء - اليمن');
+    _taxNoCtrl.text = await _getSetting(db, 'tax_number', '');
+    _footerCtrl.text = await _getSetting(db, 'receipt_footer', 'شكراً لتعاملكم معنا');
+    _taxRateCtrl.text = await _getSetting(db, 'tax_rate', '0');
+
+    final sec = await _getSetting(db, 'sector', _sectors.first);
+    _sector = _sectors.contains(sec) ? sec : _sectors.first;
+
+    _defaultCurrency = await _getSetting(db, 'default_currency', 'USD');
+    _printerPaper = await _getSetting(db, 'printer_paper', '80mm');
+    _autoBackupEnabled = (await _getSetting(db, 'auto_backup_enabled', '1')) == '1';
+    _autoBackupFreq = await _getSetting(db, 'auto_backup_freq', 'يومياً');
+    _maxBackupsKeep = int.tryParse(await _getSetting(db, 'max_backups_keep', '10')) ?? 10;
+    _protectDbWithPin = (await _getSetting(db, 'protect_db_pin', '0')) == '1';
+    _savedPin = await _getSetting(db, 'db_admin_pin', '1234');
+
+    final backups = await db.query('backup_history', orderBy: 'id DESC', limit: 60);
+
+    final tables = [
+      'items',
+      'invoices',
+      'purchase_invoices',
+      'treasury_accounts',
+      'treasury_vouchers',
+      'erp_users',
+    ];
+    final Map<String, int> counts = {};
+    for (final t in tables) {
+      try {
+        final r = await db.rawQuery('SELECT COUNT(*) as c FROM $t');
+        counts[t] = (r.first['c'] as int?) ?? 0;
+      } catch (_) {
+        counts[t] = 0;
+      }
+    }
+
     if (!mounted) return;
     setState(() {
-      _companyCtrl.text = '${s['company_name'] ?? 'أونكس نبراس - Onyx Nebras ERP'}';
-      _phoneCtrl.text = '${s['phone'] ?? '735114406'}';
-      _addressCtrl.text = '${s['address'] ?? 'صنعاء - اليمن'}';
-      _taxCtrl.text = '${s['tax_rate'] ?? '0'}';
-      final sec = '${s['sector'] ?? _sector}';
-      _sector = _sectors.contains(sec) ? sec : _sectors.first;
-      _printerSize = '${s['printer_size'] ?? '80mm حراري'}';
-      _baseCurrency = '${s['base_currency'] ?? 'USD'}';
-      _autoBackup = '${s['auto_backup'] ?? '1'}' == '1';
-      _offlineLock = '${s['offline_lock'] ?? '1'}' == '1';
       _backups = backups;
+      _tableCounts = counts;
       _loading = false;
     });
   }
 
   Future<void> _saveSettings() async {
-    await DbHelper.instance.saveSettingsMap({
-      'company_name': _companyCtrl.text.trim(),
-      'phone': _phoneCtrl.text.trim(),
-      'address': _addressCtrl.text.trim(),
-      'tax_rate': _taxCtrl.text.trim().isEmpty ? '0' : _taxCtrl.text.trim(),
-      'sector': _sector,
-      'printer_size': _printerSize,
-      'base_currency': _baseCurrency,
-      'auto_backup': _autoBackup ? '1' : '0',
-      'offline_lock': _offlineLock ? '1' : '0',
-    });
-    _showMsg('تم حفظ الإعدادات بشكل دائم في قاعدة البيانات SQLite', AppTheme.successGreen);
+    setState(() => _busy = true);
+    final db = await DbHelper.instance.database;
+
+    await _setSetting(db, 'company_name', _companyCtrl.text.trim());
+    await _setSetting(db, 'company_phone', _phoneCtrl.text.trim());
+    await _setSetting(db, 'company_address', _addressCtrl.text.trim());
+    await _setSetting(db, 'tax_number', _taxNoCtrl.text.trim());
+    await _setSetting(db, 'receipt_footer', _footerCtrl.text.trim());
+    await _setSetting(db, 'tax_rate', _taxRateCtrl.text.trim().isEmpty ? '0' : _taxRateCtrl.text.trim());
+    await _setSetting(db, 'sector', _sector);
+    await _setSetting(db, 'default_currency', _defaultCurrency);
+    await _setSetting(db, 'printer_paper', _printerPaper);
+    await _setSetting(db, 'auto_backup_enabled', _autoBackupEnabled ? '1' : '0');
+    await _setSetting(db, 'auto_backup_freq', _autoBackupFreq);
+    await _setSetting(db, 'max_backups_keep', '$_maxBackupsKeep');
+    await _setSetting(db, 'protect_db_pin', _protectDbWithPin ? '1' : '0');
+    if (_pinCtrl.text.trim().length >= 4) {
+      _savedPin = _pinCtrl.text.trim();
+      await _setSetting(db, 'db_admin_pin', _savedPin);
+      _pinCtrl.clear();
+    }
+
+    await _pruneOldBackups(db);
+    if (!mounted) return;
+    setState(() => _busy = false);
+    _showMsg('تم حفظ جميع الإعدادات بنجاح', AppTheme.successGreen);
   }
 
-  Future<void> _createBackup() async {
-    final path = await DbHelper.instance.backupDatabase();
-    final backups = await DbHelper.instance.listBackups();
-    if (!mounted) return;
-    setState(() => _backups = backups);
-    _showMsg('تم إنشاء نسخة احتياطية فعلية بنجاح: ${path.split('/').last}', AppTheme.successGreen);
+  Future<void> _pruneOldBackups(dynamic db) async {
+    try {
+      final all = await db.query('backup_history', orderBy: 'id DESC');
+      if (all.length <= _maxBackupsKeep) return;
+      for (int i = _maxBackupsKeep; i < all.length; i++) {
+        final row = all[i];
+        final f = File('${row['file_path']}');
+        if (await f.exists()) {
+          await f.delete();
+        }
+        await db.delete('backup_history', where: 'id = ?', whereArgs: [row['id']]);
+      }
+    } catch (_) {}
   }
 
-  Future<void> _restoreFrom(String path, String name) async {
-    final ok = await DbHelper.instance.restoreDatabase(path);
-    if (!mounted) return;
-    if (ok) {
-      await _loadAll();
-      _showMsg('تمت استعادة قاعدة البيانات من $name بنجاح', AppTheme.successGreen);
-    } else {
-      _showMsg('تعذّر العثور على ملف النسخة الاحتياطية', AppTheme.dangerRed);
+  Future<bool> _verifyPinIfNeeded() async {
+    if (!_protectDbWithPin) return true;
+    final ctrl = TextEditingController();
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: AppTheme.isDark ? AppTheme.darkSurface : Colors.white,
+          title: const Text('أدخل رمز حماية قاعدة البيانات'),
+          content: TextField(
+            controller: ctrl,
+            obscureText: true,
+            keyboardType: TextInputType.number,
+            decoration: const InputDecoration(labelText: 'رمز PIN للمدير'),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, ctrl.text.trim() == _savedPin),
+              child: const Text('تأكيد'),
+            ),
+          ],
+        ),
+      ),
+    );
+    ctrl.dispose();
+    if (ok != true) {
+      _showMsg('رمز الحماية غير صحيح أو تم الإلغاء', AppTheme.dangerRed);
+      return false;
+    }
+    return true;
+  }
+
+  Future<void> _createBackup({String kind = 'يدوي'}) async {
+    setState(() => _busy = true);
+    try {
+      final src = File(_dbPath);
+      if (!await src.exists()) {
+        _showMsg('ملف قاعدة البيانات غير موجود', AppTheme.dangerRed);
+        return;
+      }
+
+      final backupDir = Directory('${src.parent.path}${Platform.pathSeparator}backups');
+      if (!await backupDir.exists()) {
+        await backupDir.create(recursive: true);
+      }
+
+      final now = DateTime.now();
+      final stamp =
+          '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}${now.second.toString().padLeft(2, '0')}';
+      final fileName = 'onyx_backup_$stamp.db';
+      final dstPath = '${backupDir.path}${Platform.pathSeparator}$fileName';
+
+      await src.copy(dstPath);
+      final sizeKb = (await File(dstPath).length()) / 1024.0;
+      final dateStr = '${now.day}/${now.month}/${now.year} ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+
+      final db = await DbHelper.instance.database;
+      await db.insert('backup_history', {
+        'file_name': fileName,
+        'file_path': dstPath,
+        'size_kb': sizeKb,
+        'kind': kind,
+        'created_at': dateStr,
+      });
+
+      await _pruneOldBackups(db);
+      await _initAndLoad();
+      _showMsg('تم إنشاء نسخة احتياطية بنجاح ($fileName)', AppTheme.successGreen);
+    } catch (e) {
+      _showMsg('فشل إنشاء النسخة الاحتياطية: $e', AppTheme.dangerRed);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _restoreBackup(Map<String, dynamic> row) async {
+    if (!await _verifyPinIfNeeded()) return;
+    final path = '${row['file_path']}';
+    final file = File(path);
+    if (!await file.exists()) {
+      _showMsg('ملف النسخة الاحتياطية غير موجود على الجهاز', AppTheme.dangerRed);
+      return;
+    }
+
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: AppTheme.isDark ? AppTheme.darkSurface : Colors.white,
+          title: const Text('تأكيد الاستعادة الآمنة'),
+          content: Text('سيتم أخذ نسخة أمان حالية أولاً ثم استعادة (${row['file_name']}). هل تريد المتابعة؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: Colors.black),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('استعادة الآن'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirm != true) return;
+
+    setState(() => _busy = true);
+    try {
+      await _createBackup(kind: 'قبل الاستعادة');
+      await file.copy(_dbPath);
+      await _initAndLoad();
+      _showMsg('تمت استعادة النسخة الاحتياطية بنجاح، يُفضل إعادة تشغيل التطبيق', AppTheme.successGreen);
+    } catch (e) {
+      _showMsg('فشل الاستعادة: $e', AppTheme.dangerRed);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _deleteBackup(Map<String, dynamic> row) async {
+    if (!await _verifyPinIfNeeded()) return;
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          backgroundColor: AppTheme.isDark ? AppTheme.darkSurface : Colors.white,
+          title: const Text('تأكيد حذف النسخة'),
+          content: Text('هل أنت متأكد من حذف (${row['file_name']}) نهائياً؟'),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx, false), child: const Text('إلغاء')),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.dangerRed, foregroundColor: Colors.white),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('حذف'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirm != true) return;
+
+    try {
+      final f = File('${row['file_path']}');
+      if (await f.exists()) await f.delete();
+      final db = await DbHelper.instance.database;
+      await db.delete('backup_history', where: 'id = ?', whereArgs: [row['id']]);
+      await _initAndLoad();
+      _showMsg('تم حذف النسخة الاحتياطية', AppTheme.primaryTeal);
+    } catch (_) {
+      _showMsg('تعذر حذف ملف النسخة', AppTheme.dangerRed);
+    }
+  }
+
+  Future<void> _checkDbIntegrity() async {
+    setState(() => _busy = true);
+    try {
+      final db = await DbHelper.instance.database;
+      final res = await db.rawQuery('PRAGMA integrity_check');
+      final val = res.isNotEmpty ? '${res.first.values.first}' : 'unknown';
+      if (!mounted) return;
+      setState(() {
+        _integrityStatus = val.toLowerCase() == 'ok' ? 'سليمة 100% (OK)' : 'تنبيه: $val';
+      });
+      _showMsg(
+        'نتيجة فحص قاعدة البيانات: $_integrityStatus',
+        val.toLowerCase() == 'ok' ? AppTheme.successGreen : AppTheme.dangerRed,
+      );
+    } catch (e) {
+      _showMsg('خطأ أثناء الفحص: $e', AppTheme.dangerRed);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _vacuumDb() async {
+    setState(() => _busy = true);
+    try {
+      final db = await DbHelper.instance.database;
+      await db.execute('VACUUM');
+      await _initAndLoad();
+      _showMsg('تم ضغط وتحسين قاعدة البيانات بنجاح', AppTheme.successGreen);
+    } catch (e) {
+      _showMsg('تعذر تحسين القاعدة: $e', AppTheme.dangerRed);
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   void _showMsg(String text, Color color) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(backgroundColor: color, content: Text(text)),
-    );
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(backgroundColor: color, content: Text(text)));
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
+    final isWide = MediaQuery.of(context).size.width >= 950;
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
     if (_loading) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(40),
-          child: CircularProgressIndicator(
-            color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
-          ),
-        ),
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 60),
+        child: Center(child: CircularProgressIndicator()),
       );
     }
 
-    final isWide = MediaQuery.of(context).size.width >= 950;
+    final sizeKb = (_dbSizeBytes / 1024.0).toStringAsFixed(1);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          runSpacing: 10,
           children: [
-            Text(
-              'الإعدادات والترخيص والنسخ الاحتياطي',
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: titleColor),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'الإعدادات والنسخ الاحتياطي',
+                  style: TextStyle(fontSize: isWide ? 20 : 17.5, fontWeight: FontWeight.w800, color: titleColor),
+                ),
+                Text(
+                  'بيانات المنشأة • النسخ الاحتياطي التلقائي • حماية قاعدة البيانات',
+                  style: TextStyle(fontSize: 11.5, color: mutedColor),
+                ),
+              ],
             ),
-            Text(
-              'جميع الإعدادات والنسخ الاحتياطية محفوظة فعلياً داخل SQLite',
-              style: TextStyle(fontSize: 12, color: mutedColor),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.successGreen, foregroundColor: Colors.white),
+              onPressed: _busy ? null : () => _createBackup(kind: 'يدوي'),
+              icon: const Icon(Icons.backup_rounded, size: 18),
+              label: const Text('نسخة احتياطية الآن', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
-        const SizedBox(height: 18),
-        if (isWide)
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Expanded(flex: 3, child: _buildCompanyAndPrintCard(isDark)),
-              const SizedBox(width: 18),
-              Expanded(flex: 2, child: _buildLicenseAndBackupCard(isDark)),
-            ],
-          )
-        else ...[
-          _buildCompanyAndPrintCard(isDark),
-          const SizedBox(height: 16),
-          _buildLicenseAndBackupCard(isDark),
-        ],
+        const SizedBox(height: 14),
+        GridView.count(
+          crossAxisCount: isWide ? 4 : 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: isWide ? 2.15 : 1.5,
+          children: [
+            _statCard('حجم القاعدة', '$sizeKb KB', Icons.storage_rounded, AppTheme.primaryTeal, isDark, isWide),
+            _statCard('النسخ المحفوظة', '${_backups.length}', Icons.save_rounded, AppTheme.successGreen, isDark, isWide),
+            _statCard('النسخ التلقائي', _autoBackupEnabled ? _autoBackupFreq : 'معطل', Icons.autorenew_rounded, AppTheme.accentGold, isDark, isWide),
+            _statCard('حماية القاعدة', _protectDbWithPin ? 'مفعّلة (PIN)' : 'غير مقفلة', Icons.lock_rounded, _protectDbWithPin ? AppTheme.brightTeal : AppTheme.dangerRed, isDark, isWide),
+          ],
+        ),
+        const SizedBox(height: 14),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Container(
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(color: surfaceColor, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _tabPill('إعدادات المنشأة', Icons.storefront_rounded, 0, isDark),
+                _tabPill('النسخ والحماية', Icons.shield_rounded, 1, isDark),
+                _tabPill('سجل النسخ والصيانة', Icons.history_rounded, 2, isDark),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 14),
+        if (_activeTab == 0)
+          _buildCompanySettingsTab(isDark, isWide)
+        else if (_activeTab == 1)
+          _buildBackupSecurityTab(isDark, isWide)
+        else
+          _buildBackupHistoryTab(isDark, isWide),
       ],
     );
   }
 
-  Widget _buildCompanyAndPrintCard(bool isDark) {
+  Widget _buildCompanySettingsTab(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
-    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
     return Container(
-      padding: const EdgeInsets.all(20),
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 18 : 14),
       decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          Text('البيانات الأساسية وإعدادات الفاتورة', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: titleColor)),
+          const Divider(height: 20),
+          TextField(controller: _companyCtrl, decoration: const InputDecoration(labelText: 'اسم المنشأة / المتجر', prefixIcon: Icon(Icons.business_rounded))),
+          const SizedBox(height: 10),
           Row(
             children: [
-              Icon(Icons.storefront_rounded, color: accentIcon),
-              const SizedBox(width: 8),
-              Text(
-                'بيانات المنشأة ونظام الفوترة',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor),
-              ),
-            ],
-          ),
-          const Divider(height: 24),
-          TextField(
-            controller: _companyCtrl,
-            decoration: const InputDecoration(labelText: 'اسم المنشأة / المتجر', prefixIcon: Icon(Icons.business_rounded)),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _phoneCtrl,
-                  decoration: const InputDecoration(labelText: 'رقم التواصل', prefixIcon: Icon(Icons.phone_rounded)),
-                ),
-              ),
+              Expanded(child: TextField(controller: _phoneCtrl, decoration: const InputDecoration(labelText: 'رقم الهاتف', prefixIcon: Icon(Icons.phone_rounded)))),
               const SizedBox(width: 10),
-              Expanded(
-                child: TextField(
-                  controller: _taxCtrl,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(labelText: 'نسبة الضريبة %', prefixIcon: Icon(Icons.percent_rounded)),
-                ),
-              ),
+              Expanded(child: TextField(controller: _taxNoCtrl, decoration: const InputDecoration(labelText: 'الرقم الضريبي (اختياري)'))),
             ],
           ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _addressCtrl,
-            decoration: const InputDecoration(labelText: 'العنوان', prefixIcon: Icon(Icons.location_on_outlined)),
-          ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
+          TextField(controller: _addressCtrl, decoration: const InputDecoration(labelText: 'العنوان', prefixIcon: Icon(Icons.location_on_outlined))),
+          const SizedBox(height: 10),
           DropdownButtonFormField<String>(
             value: _sector,
             isExpanded: true,
             dropdownColor: surfaceColor,
             decoration: const InputDecoration(labelText: 'القطاع التجاري للنظام', prefixIcon: Icon(Icons.category_rounded)),
-            items: _sectors.map((s) => DropdownMenuItem<String>(value: '$s', child: Text('$s'))).toList(),
+            items: _sectors.map((s) => DropdownMenuItem<String>(value: s, child: Text(s))).toList(),
             onChanged: (v) => setState(() => _sector = v ?? _sector),
           ),
-          const SizedBox(height: 12),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
                 child: DropdownButtonFormField<String>(
-                  value: _printerSize,
-                  isExpanded: true,
+                  value: _defaultCurrency,
                   dropdownColor: surfaceColor,
-                  decoration: const InputDecoration(labelText: 'مقاس الطابعة', prefixIcon: Icon(Icons.print_rounded)),
+                  decoration: const InputDecoration(labelText: 'العملة الافتراضية'),
                   items: const [
-                    DropdownMenuItem(value: '80mm حراري', child: Text('80mm حراري')),
-                    DropdownMenuItem(value: '58mm حراري', child: Text('58mm حراري')),
-                    DropdownMenuItem(value: 'A4 مكتبي', child: Text('A4 مكتبي')),
+                    DropdownMenuItem(value: 'USD', child: Text('دولار USD')),
+                    DropdownMenuItem(value: 'YER', child: Text('ريال يمني YER')),
+                    DropdownMenuItem(value: 'SAR', child: Text('ريال سعودي SAR')),
                   ],
-                  onChanged: (v) => setState(() => _printerSize = v ?? _printerSize),
+                  onChanged: (v) => setState(() => _defaultCurrency = v ?? 'USD'),
                 ),
               ),
               const SizedBox(width: 10),
               Expanded(
                 child: DropdownButtonFormField<String>(
-                  value: _baseCurrency,
-                  isExpanded: true,
+                  value: _printerPaper,
                   dropdownColor: surfaceColor,
-                  decoration: const InputDecoration(labelText: 'العملة الأساسية', prefixIcon: Icon(Icons.currency_exchange_rounded)),
+                  decoration: const InputDecoration(labelText: 'مقاس الطباعة الحرارية'),
                   items: const [
-                    DropdownMenuItem(value: 'USD', child: Text('دولار (USD)')),
-                    DropdownMenuItem(value: 'YER', child: Text('ريال يمني (YER)')),
-                    DropdownMenuItem(value: 'SAR', child: Text('ريال سعودي (SAR)')),
+                    DropdownMenuItem(value: '80mm', child: Text('حراري 80mm')),
+                    DropdownMenuItem(value: '58mm', child: Text('حراري 58mm')),
+                    DropdownMenuItem(value: 'A4', child: Text('رسمي A4')),
                   ],
-                  onChanged: (v) => setState(() => _baseCurrency = v ?? _baseCurrency),
+                  onChanged: (v) => setState(() => _printerPaper = v ?? '80mm'),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 18),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _taxRateCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(labelText: 'نسبة الضريبة (%)'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                flex: 2,
+                child: TextField(controller: _footerCtrl, decoration: const InputDecoration(labelText: 'رسالة تذييل الفاتورة')),
+              ),
+            ],
+          ),
+          const SizedBox(height: 16),
           SizedBox(
             width: double.infinity,
             child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: AppTheme.primaryTeal,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saveSettings,
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 12)),
+              onPressed: _busy ? null : _saveSettings,
               icon: const Icon(Icons.save_rounded, size: 18),
-              label: const Text('حفظ جميع الإعدادات في SQLite', style: TextStyle(fontWeight: FontWeight.bold)),
+              label: const Text('حفظ إعدادات المنشأة', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ),
         ],
@@ -268,7 +589,107 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _buildLicenseAndBackupCard(bool isDark) {
+  Widget _buildBackupSecurityTab(bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 18 : 14),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('النسخ الاحتياطي التلقائي وحماية قاعدة البيانات', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: titleColor)),
+          const Divider(height: 20),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              activeColor: AppTheme.successGreen,
+              title: Text('تفعيل النسخ الاحتياطي التلقائي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+              subtitle: Text('حفظ نسخة تلقائية من SQLite لتفادي فقدان البيانات', style: TextStyle(fontSize: 11, color: mutedColor)),
+              value: _autoBackupEnabled,
+              onChanged: (v) => setState(() => _autoBackupEnabled = v),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<String>(
+                  value: _autoBackupFreq,
+                  dropdownColor: surfaceColor,
+                  decoration: const InputDecoration(labelText: 'تكرار النسخ التلقائي'),
+                  items: const [
+                    DropdownMenuItem(value: 'يومياً', child: Text('يومياً')),
+                    DropdownMenuItem(value: 'أسبوعياً', child: Text('أسبوعياً')),
+                    DropdownMenuItem(value: 'عند الإغلاق', child: Text('عند الإغلاق')),
+                  ],
+                  onChanged: (v) => setState(() => _autoBackupFreq = v ?? 'يومياً'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: DropdownButtonFormField<int>(
+                  value: _maxBackupsKeep,
+                  dropdownColor: surfaceColor,
+                  decoration: const InputDecoration(labelText: 'الاحتفاظ بآخر (نسخ)'),
+                  items: const [
+                    DropdownMenuItem(value: 5, child: Text('5 نسخ')),
+                    DropdownMenuItem(value: 10, child: Text('10 نسخ')),
+                    DropdownMenuItem(value: 30, child: Text('30 نسخة')),
+                  ],
+                  onChanged: (v) => setState(() => _maxBackupsKeep = v ?? 10),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
+            child: SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              activeColor: AppTheme.accentGold,
+              title: Text('قفل عمليات الاستعادة والحذف برمز PIN', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+              subtitle: Text('حماية إضافية تمنع استبدال أو حذف قاعدة البيانات بدون رمز المدير', style: TextStyle(fontSize: 11, color: mutedColor)),
+              value: _protectDbWithPin,
+              onChanged: (v) => setState(() => _protectDbWithPin = v),
+            ),
+          ),
+          if (_protectDbWithPin) ...[
+            const SizedBox(height: 10),
+            TextField(
+              controller: _pinCtrl,
+              obscureText: true,
+              keyboardType: TextInputType.number,
+              decoration: const InputDecoration(
+                labelText: 'تغيير رمز الحماية (4 أرقام على الأقل)',
+                prefixIcon: Icon(Icons.pin_rounded),
+              ),
+            ),
+          ],
+          const SizedBox(height: 16),
+          SizedBox(
+            width: double.infinity,
+            child: ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(vertical: 12)),
+              onPressed: _busy ? null : _saveSettings,
+              icon: const Icon(Icons.verified_user_rounded, size: 18),
+              label: const Text('حفظ إعدادات الحماية والنسخ التلقائي', style: TextStyle(fontWeight: FontWeight.bold)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildBackupHistoryTab(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -279,102 +700,98 @@ class _SettingsScreenState extends State<SettingsScreen> {
       children: [
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.all(20),
-          decoration: BoxDecoration(
-            gradient: AppTheme.darkExecutiveGradient,
-            borderRadius: BorderRadius.circular(18),
-            boxShadow: AppTheme.softShadow,
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(
-                children: [
-                  Icon(Icons.verified_user_rounded, color: AppTheme.lightGold, size: 22),
-                  SizedBox(width: 8),
-                  Text('حالة الترخيص والحماية', style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.bold)),
-                ],
-              ),
-              const SizedBox(height: 12),
-              _licenseRow('الإصدار', 'Onyx Nebras Ultra ERP v2.0'),
-              _licenseRow('الحماية', 'HWID Device-Locked • Offline'),
-              _licenseRow('الحالة', 'مفعّل • نشط'),
-              const Divider(color: Colors.white24, height: 22),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                activeColor: AppTheme.lightGold,
-                title: const Text('النسخ الاحتياطي التلقائي عند الإغلاق', style: TextStyle(color: Colors.white, fontSize: 12.5)),
-                value: _autoBackup,
-                onChanged: (v) {
-                  setState(() => _autoBackup = v);
-                  DbHelper.instance.saveSettingsMap({'auto_backup': v ? '1' : '0'});
-                },
-              ),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                activeColor: AppTheme.lightGold,
-                title: const Text('تشغيل Offline-First وتشفير محلي', style: TextStyle(color: Colors.white, fontSize: 12.5)),
-                value: _offlineLock,
-                onChanged: (v) {
-                  setState(() => _offlineLock = v);
-                  DbHelper.instance.saveSettingsMap({'offline_lock': v ? '1' : '0'});
-                },
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(18),
+          padding: EdgeInsets.all(isWide ? 16 : 12),
           decoration: AppTheme.cardDecoration(dark: isDark),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              Text('أدوات صيانة وفحص سلامة قاعدة البيانات', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: titleColor)),
+              const SizedBox(height: 6),
+              Text('الحالة: $_integrityStatus  •  المسار: $_dbPath', style: TextStyle(fontSize: 10.5, color: mutedColor)),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
                 children: [
-                  Text('النسخ الاحتياطية (SQLite)', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: titleColor)),
                   ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.accentGold, foregroundColor: AppTheme.sidebarBg),
-                    onPressed: _createBackup,
-                    icon: const Icon(Icons.backup_rounded, size: 16),
-                    label: const Text('نسخة الآن', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold)),
+                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                    onPressed: _busy ? null : _checkDbIntegrity,
+                    icon: const Icon(Icons.health_and_safety_rounded, size: 17),
+                    label: const Text('فحص سلامة القاعدة'),
+                  ),
+                  OutlinedButton.icon(
+                    style: OutlinedButton.styleFrom(foregroundColor: accentIcon),
+                    onPressed: _busy ? null : _vacuumDb,
+                    icon: const Icon(Icons.cleaning_services_rounded, size: 17),
+                    label: const Text('تحسين وضغط المساحة (VACUUM)'),
                   ),
                 ],
               ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: _tableCounts.entries
+                    .map(
+                      (e) => Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                        decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(8), border: Border.all(color: borderColor)),
+                        child: Text('${e.key}: ${e.value}', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: mutedColor)),
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 14),
+        Container(
+          width: double.infinity,
+          padding: EdgeInsets.all(isWide ? 16 : 12),
+          decoration: AppTheme.cardDecoration(dark: isDark),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('سجل النسخ الاحتياطية (${_backups.length})', style: TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold, color: titleColor)),
               const SizedBox(height: 10),
               if (_backups.isEmpty)
                 Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  child: Text('لا توجد نسخ احتياطية محفوظة بعد. اضغط "نسخة الآن" لإنشاء أول نسخة.', style: TextStyle(fontSize: 12, color: mutedColor)),
+                  padding: const EdgeInsets.symmetric(vertical: 26),
+                  child: Center(child: Text('لا توجد نسخ احتياطية محفوظة بعد', style: TextStyle(color: mutedColor))),
                 )
               else
                 ..._backups.map((b) {
-                  final name = '${b['name']}';
-                  final path = '${b['path']}';
-                  final size = '${b['size_kb']}';
+                  final kb = (b['size_kb'] as num?)?.toDouble() ?? 0.0;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                    decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(10), border: Border.all(color: borderColor)),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
                     child: Row(
                       children: [
-                        Icon(Icons.storage_rounded, size: 18, color: accentIcon),
-                        const SizedBox(width: 8),
+                        const CircleAvatar(
+                          radius: 17,
+                          backgroundColor: Colors.teal,
+                          child: Icon(Icons.storage_rounded, color: Colors.white, size: 17),
+                        ),
+                        const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: titleColor)),
-                              Text('الحجم: $size KB', style: TextStyle(fontSize: 10, color: mutedColor)),
+                              Text('${b['file_name']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: titleColor)),
+                              Text('${b['kind']} • ${kb.toStringAsFixed(1)} KB • ${b['created_at']}', style: TextStyle(fontSize: 10.5, color: mutedColor)),
                             ],
                           ),
                         ),
-                        TextButton.icon(
-                          onPressed: () => _restoreFrom(path, name),
-                          icon: Icon(Icons.restore_rounded, size: 15, color: accentIcon),
-                          label: Text('استعادة', style: TextStyle(fontSize: 11, color: accentIcon, fontWeight: FontWeight.bold)),
+                        IconButton(
+                          tooltip: 'استعادة آمنة',
+                          icon: const Icon(Icons.restore_rounded, color: AppTheme.accentGold),
+                          onPressed: _busy ? null : () => _restoreBackup(b),
+                        ),
+                        IconButton(
+                          tooltip: 'حذف النسخة',
+                          icon: const Icon(Icons.delete_outline_rounded, color: AppTheme.dangerRed),
+                          onPressed: _busy ? null : () => _deleteBackup(b),
                         ),
                       ],
                     ),
@@ -402,15 +819,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
     );
   }
 
-  Widget _licenseRow(String label, String value) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
+  Widget _statCard(String title, String value, IconData icon, Color color, bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
+    return Container(
+      padding: EdgeInsets.all(isWide ? 14 : 10),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: const TextStyle(color: Colors.white60, fontSize: 12)),
-          Text(value, style: const TextStyle(color: AppTheme.lightGold, fontSize: 12, fontWeight: FontWeight.bold)),
+          Container(
+            padding: EdgeInsets.all(isWide ? 10 : 8),
+            decoration: BoxDecoration(color: color.withOpacity(isDark ? 0.22 : 0.12), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: color, size: isWide ? 22 : 19),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: isWide ? 11 : 10, color: mutedColor, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(value, style: TextStyle(fontSize: isWide ? 17 : 15, fontWeight: FontWeight.w800, color: titleColor)),
+                ),
+              ],
+            ),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _tabPill(String label, IconData icon, int index, bool isDark) {
+    final active = _activeTab == index;
+    final inactiveColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
+    return InkWell(
+      onTap: () => setState(() => _activeTab = index),
+      borderRadius: BorderRadius.circular(10),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        decoration: BoxDecoration(gradient: active ? AppTheme.tealGradient : null, borderRadius: BorderRadius.circular(10)),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 15, color: active ? AppTheme.lightGold : inactiveColor),
+            const SizedBox(width: 5),
+            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : inactiveColor)),
+          ],
+        ),
       ),
     );
   }
