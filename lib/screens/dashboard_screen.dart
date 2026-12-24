@@ -25,6 +25,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _lowStockCount = 0;
   List _recentInvoices = [];
 
+  static const List<String> _sectionTitles = [
+    'الرئيسية › النظام المحاسبي',
+    'الحسابات العامة',
+    'المبيعات والفواتير',
+    'المشتريات والموردين',
+    'المخازن والمستودعات',
+    'الخزينة والبنوك',
+    'القوائم والتقارير المالية',
+    'إدارة المستخدمين',
+    'الإعدادات',
+  ];
+
   @override
   void initState() {
     super.initState();
@@ -107,7 +119,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Widget _buildSidebarContent(bool isWide) {
     final userName = '${widget.currentUser['username'] ?? 'admin'}';
-    final userRole = '${widget.currentUser['role'] ?? 'مدير النظام'}';
+    final userRole = '${widget.currentUser['role'] ?? 'المدير المالي'}';
 
     return Container(
       decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
@@ -145,14 +157,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
             'ULTRA ERP',
             style: TextStyle(color: AppTheme.lightGold, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1.8),
           ),
-          const SizedBox(height: 24),
+          const SizedBox(height: 20),
           Expanded(
             child: ListView(
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: [
-                _navTile(0, 'لوحة القيادة', Icons.dashboard_rounded, isWide),
-                _navTile(1, 'المبيعات (POS)', Icons.point_of_sale_rounded, isWide),
-                _navTile(2, 'المخازن والباركود', Icons.inventory_2_rounded, isWide),
+                _navTile(0, 'الرئيسية', Icons.home_outlined, isWide),
+                _navTile(1, 'الحسابات العامة', Icons.account_balance_wallet_outlined, isWide),
+                _navTile(2, 'المبيعات والفواتير', Icons.receipt_long_outlined, isWide),
+                _navTile(3, 'المشتريات والموردين', Icons.shopping_cart_outlined, isWide),
+                _navTile(4, 'المخازن والمستودعات', Icons.inventory_2_outlined, isWide),
+                _navTile(5, 'الخزينة والبنوك', Icons.account_balance_outlined, isWide),
+                _navTile(6, 'القوائم والتقارير المالية', Icons.analytics_outlined, isWide),
+                _navTile(7, 'إدارة المستخدمين', Icons.people_outline_rounded, isWide),
+                _navTile(8, 'الإعدادات', Icons.settings_outlined, isWide),
               ],
             ),
           ),
@@ -197,7 +215,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _navTile(int index, String title, IconData icon, bool isWide) {
     final active = _selectedIndex == index;
     return Container(
-      margin: const EdgeInsets.only(bottom: 6),
+      margin: const EdgeInsets.only(bottom: 4),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: () {
@@ -206,7 +224,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           if (!isWide) Navigator.of(context).pop();
         },
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
           decoration: BoxDecoration(
             gradient: active ? AppTheme.tealGradient : null,
             borderRadius: BorderRadius.circular(12),
@@ -216,12 +234,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
             children: [
               Icon(icon, color: active ? AppTheme.lightGold : Colors.white70, size: 20),
               const SizedBox(width: 12),
-              Text(
-                title,
-                style: TextStyle(
-                  color: active ? Colors.white : Colors.white70,
-                  fontWeight: active ? FontWeight.bold : FontWeight.w500,
-                  fontSize: 13.5,
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: active ? Colors.white : Colors.white70,
+                    fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                    fontSize: 13,
+                  ),
                 ),
               ),
             ],
@@ -236,8 +258,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final barBg = isDark ? AppTheme.darkSurface : Colors.white;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-
-    final titles = ['لوحة القيادة التنفيذية', 'المبيعات ونقطة البيع (POS)', 'المخازن والباركود'];
 
     return Container(
       height: 68,
@@ -260,7 +280,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(titles[_selectedIndex], style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: titleColor)),
+                Text(
+                  _sectionTitles[_selectedIndex],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: titleColor),
+                ),
                 Text('النظام يعمل محلياً (Offline-First) • SQLite', style: TextStyle(fontSize: 11, color: mutedColor)),
               ],
             ),
@@ -296,9 +321,46 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildCurrentView(bool isDark, bool isWide) {
-    if (_selectedIndex == 1) return const SalesScreen();
-    if (_selectedIndex == 2) return const InventoryScreen();
-    return _buildOverview(isDark, isWide);
+    switch (_selectedIndex) {
+      case 0:
+        return _buildOverview(isDark, isWide);
+      case 2:
+        return const SalesScreen();
+      case 4:
+        return const InventoryScreen();
+      default:
+        return Container(
+          width: double.infinity,
+          padding: const EdgeInsets.all(40),
+          decoration: AppTheme.cardDecoration(dark: isDark),
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                Icons.construction_rounded,
+                size: 48,
+                color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                'قسم ${_sectionTitles[_selectedIndex]}',
+                style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'جاهز للبرمجة والربط بقاعدة البيانات SQLite',
+                style: TextStyle(
+                  color: isDark ? AppTheme.darkTextMuted : AppTheme.textMuted,
+                ),
+              ),
+            ],
+          ),
+        );
+    }
   }
 
   Widget _buildOverview(bool isDark, bool isWide) {
@@ -337,7 +399,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: [
                   Text('أحدث فواتير المبيعات', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor)),
                   TextButton.icon(
-                    onPressed: () => setState(() => _selectedIndex = 1),
+                    onPressed: () => setState(() => _selectedIndex = 2),
                     icon: const Icon(Icons.open_in_new_rounded, size: 16),
                     label: const Text('فتح نقطة البيع'),
                   ),
