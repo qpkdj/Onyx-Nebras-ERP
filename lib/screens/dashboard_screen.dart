@@ -3,6 +3,7 @@ import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'sales_screen.dart';
 import 'inventory_screen.dart';
+import 'users_screen.dart';
 import 'backup_and_settings_screen.dart';
 import 'login_screen.dart';
 
@@ -57,23 +58,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _loadDashboardStats();
   }
 
-  /// التحقق من صلاحية المستخدم للقسم
+  /// التحقق الصارم من صلاحية المستخدم للقسم (الافتراضي: منع لغير المدير)
   bool _hasPermission(int index) {
     if (index == 0) return true; // الرئيسية متاحة دائماً
 
     final role = '${widget.currentUser['role'] ?? ''}'.toLowerCase();
-    // المدير العام يملك جميع الصلاحيات
-    if (role.contains('مدير') || role.contains('admin')) return true;
-
-    final rawPerms = widget.currentUser['permissions'];
-    if (rawPerms is! Map || rawPerms.isEmpty) {
-      // إذا لم تكن هناك صلاحيات محددة في الجدول بعد، نسمح بالوصول الافتراضي
+    final uname = '${widget.currentUser['username'] ?? ''}'.toLowerCase();
+    // المدير العام فقط يملك جميع الصلاحيات تلقائياً
+    if (role.contains('مدير') || role.contains('admin') || uname == 'admin') {
       return true;
     }
 
+    final rawPerms = widget.currentUser['permissions'];
+    if (rawPerms is! Map || rawPerms.isEmpty) {
+      // غير المدير يُمنع افتراضياً إذا لم تُضبط صلاحياته بعد
+      return false;
+    }
+
     final key = _permissionKeys[index];
-    if (key == null) return true;
-    if (!rawPerms.containsKey(key)) return true;
+    if (key == null || !rawPerms.containsKey(key)) return false;
 
     final val = rawPerms[key];
     return val == true || '$val' == '1';
@@ -477,6 +480,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return const SalesScreen();
       case 4:
         return const InventoryScreen();
+      case 7:
+        return UsersScreen(currentUser: widget.currentUser);
       case 8:
         return const BackupAndSettingsScreen();
       default:
