@@ -10,19 +10,56 @@ class UsersScreen extends StatefulWidget {
 }
 
 class _UsersScreenState extends State<UsersScreen> {
+  List> _users = [];
   String _searchQuery = '';
-  String _roleFilter = 'الكل';
-  List _users = [];
+  final _searchCtrl = TextEditingController();
   bool _loading = true;
+
+  static const List<String> _roles = [
+    'مدير النظام',
+    'محاسب مالي',
+    'كاشير / مبيعات',
+    'أمين مخزن',
+  ];
 
   @override
   void initState() {
     super.initState();
-    _loadUsers();
+    _initAndLoad();
   }
 
-  Future<void> _loadUsers() async {
-    final rows = await DbHelper.instance.getUsers();
+  Future<void> _ensureTable() async {
+    final db = await DbHelper.instance.database;
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS app_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        full_name TEXT NOT NULL,
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        role TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    final rows = await db.query('app_users');
+    if (rows.isEmpty) {
+      final now = DateTime.now();
+      await db.insert('app_users', {
+        'full_name': 'المدير العام',
+        'username': 'admin',
+        'password': '123',
+        'role': 'مدير النظام',
+        'is_active': 1,
+        'created_at': '${now.day}/${now.month}/${now.year}',
+      });
+    }
+  }
+
+  Future<void> _initAndLoad() async {
+    await _ensureTable();
+    final db = await DbHelper.instance.database;
+    final rows = await db.query('app_users', orderBy: 'id ASC');
     if (!mounted) return;
     setState(() {
       _users = rows;
@@ -30,15 +67,38 @@ class _UsersScreenState extends State<UsersScreen> {
     });
   }
 
-  void _showUserDetailsDialog(Map user) {
-    final int id = (user['id'] as num).toInt();
-    bool isActive = ((user['active'] as num?)?.toInt() ?? 1) == 1;
-    bool pSales = ((user['p_sales'] as num?)?.toInt() ?? 0) == 1;
-    bool pPurchases = ((user['p_purchases'] as num?)?.toInt() ?? 0) == 1;
-    bool pInventory = ((user['p_inventory'] as num?)?.toInt() ?? 0) == 1;
-    bool pReports = ((user['p_reports'] as num?)?.toInt() ?? 0) == 1;
-    bool pSettings = ((user['p_settings'] as num?)?.toInt() ?? 0) == 1;
-    final passCtrl = TextEditingController(text: '${user['password'] ?? '1234'}');
+  Future<void> _toggleActive(Map<String, dynamic> user) async {
+    final id = user['id'] as int;
+    final current = (user['is_active'] as num?)?.toInt() ?? 1;
+    final next = current == 1 ? 0 : 1;
+
+    final db = await DbHelper.instance.database;
+    await db.update('app_users', {'is_active': next}, where: 'id = ?', whereArgs: [id]);
+    await _initAndLoad();
+  }
+
+  Future<void> _deleteUser(int id, String username) async {
+    if (username.toLowerCase() == 'admin') {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('لا يمكن حذف حساب المدير الرئيسي (admin)')),
+      );
+      return;
+    }
+    final db = await DbHelper.instance.database;
+    await db.delete('app_users', where: 'id = ?', whereArgs: [id]);
+    await _initAndLoad();
+  }
+
+  void _showAddOrEditUserDialog({Map<String, dynamic>? existing}) {
+    final isEdit = existing != null;
+    final isDark = AppTheme.isDark;
+    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+
+    final nameCtrl = TextEditingController(text: isEdit ? '${existing['full_name']}' : '');
+    final userCtrl = TextEditingController(text: isEdit ? '${existing['username']}' : '');
+    final passCtrl = TextEditingController(text: isEdit ? '${existing['password']}' : '');
+    String selectedRole = isEdit ? '${existing['role']}' : 'كاشير / مبيعات';
 
     showDialog(
       context: context,
@@ -46,80 +106,119 @@ class _UsersScreenState extends State<UsersScreen> {
         builder: (ctx, setDialogState) => Directionality(
           textDirection: TextDirection.rtl,
           child: AlertDialog(
+            backgroundColor: surfaceColor,
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
             title: Row(
               children: [
-                CircleAvatar(
-                  backgroundColor: AppTheme.primaryTeal.withOpacity(0.14),
-                  child: const Icon(Icons.person_rounded, color: AppTheme.primaryTeal),
+                Icon(
+                  isEdit ? Icons.manage_accounts_rounded : Icons.person_add_alt_1_rounded,
+                  color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
                 ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('${user['name']}', style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-                      Text('@${user['username']}  •  ${user['role']}', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
-                    ],
-                  ),
+                const SizedBox(width: 8),
+                Text(
+                  isEdit ? 'تعديل بيانات المستخدم' : 'إضافة مستخدم جديد',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor),
                 ),
               ],
             ),
-            content: SizedBox(
-              width: 420,
-              child: SingleChildScrollView(
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    TextField(
-                      controller: passCtrl,
-                      decoration: const InputDecoration(labelText: 'كلمة المرور', prefixIcon: Icon(Icons.lock_outline_rounded)),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: nameCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'الاسم الكامل',
+                      prefixIcon: Icon(Icons.badge_outlined),
                     ),
-                    const SizedBox(height: 8),
-                    SwitchListTile(
-                      dense: true,
-                      title: const Text('حالة الحساب (نشط)', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-                      value: isActive,
-                      activeColor: AppTheme.successGreen,
-                      onChanged: (v) => setDialogState(() => isActive = v),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: userCtrl,
+                    enabled: !isEdit,
+                    decoration: const InputDecoration(
+                      labelText: 'اسم الدخول (Username)',
+                      prefixIcon: Icon(Icons.person_outline_rounded),
                     ),
-                    const Divider(),
-                    const Align(
-                      alignment: Alignment.centerRight,
-                      child: Text('الصلاحيات التفصيلية:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: AppTheme.primaryTeal)),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: passCtrl,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'كلمة المرور',
+                      prefixIcon: Icon(Icons.lock_outline_rounded),
                     ),
-                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المبيعات ونقطة البيع', style: TextStyle(fontSize: 12.5)), value: pSales, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pSales = v)),
-                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المشتريات والموردين', style: TextStyle(fontSize: 12.5)), value: pPurchases, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pPurchases = v)),
-                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('المخازن والباركود', style: TextStyle(fontSize: 12.5)), value: pInventory, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pInventory = v)),
-                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('التقارير والتحليل المالي', style: TextStyle(fontSize: 12.5)), value: pReports, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pReports = v)),
-                    SwitchListTile(dense: true, contentPadding: EdgeInsets.zero, title: const Text('الإعدادات والنسخ الاحتياطي', style: TextStyle(fontSize: 12.5)), value: pSettings, activeColor: AppTheme.primaryTeal, onChanged: (v) => setDialogState(() => pSettings = v)),
-                  ],
-                ),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: _roles.contains(selectedRole) ? selectedRole : _roles.first,
+                    isExpanded: true,
+                    dropdownColor: surfaceColor,
+                    decoration: const InputDecoration(
+                      labelText: 'الصلاحية / الدور الوظيفي',
+                      prefixIcon: Icon(Icons.admin_panel_settings_outlined),
+                    ),
+                    items: _roles.map((r) => DropdownMenuItem(value: r, child: Text(r))).toList(),
+                    onChanged: (v) => setDialogState(() => selectedRole = v ?? _roles.first),
+                  ),
+                ],
               ),
             ),
             actions: [
               TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                ),
                 onPressed: () async {
-                  await DbHelper.instance.updateUser(id, {
-                    'password': passCtrl.text.trim().isEmpty ? '1234' : passCtrl.text.trim(),
-                    'active': isActive ? 1 : 0,
-                    'p_sales': pSales ? 1 : 0,
-                    'p_purchases': pPurchases ? 1 : 0,
-                    'p_inventory': pInventory ? 1 : 0,
-                    'p_reports': pReports ? 1 : 0,
-                    'p_settings': pSettings ? 1 : 0,
-                  });
-                  if (ctx.mounted) Navigator.pop(ctx);
-                  await _loadUsers();
-                  if (mounted) {
+                  final fullName = nameCtrl.text.trim();
+                  final username = userCtrl.text.trim();
+                  final password = passCtrl.text.trim();
+                  if (fullName.isEmpty || username.isEmpty || password.isEmpty) {
                     ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(backgroundColor: AppTheme.successGreen, content: Text('تم تحديث صلاحيات المستخدم في SQLite')),
+                      const SnackBar(content: Text('أدخل جميع الحقول المطلوبة')),
                     );
+                    return;
+                  }
+
+                  final db = await DbHelper.instance.database;
+                  try {
+                    if (isEdit) {
+                      await db.update(
+                        'app_users',
+                        {
+                          'full_name': fullName,
+                          'password': password,
+                          'role': selectedRole,
+                        },
+                        where: 'id = ?',
+                        whereArgs: [existing['id']],
+                      );
+                    } else {
+                      final now = DateTime.now();
+                      await db.insert('app_users', {
+                        'full_name': fullName,
+                        'username': username,
+                        'password': password,
+                        'role': selectedRole,
+                        'is_active': 1,
+                        'created_at': '${now.day}/${now.month}/${now.year}',
+                      });
+                    }
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    await _initAndLoad();
+                  } catch (_) {
+                    if (mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('اسم الدخول مستخدم مسبقاً')),
+                      );
+                    }
                   }
                 },
-                child: const Text('حفظ التغييرات'),
+                icon: const Icon(Icons.save_rounded, size: 16),
+                label: Text(isEdit ? 'تحديث' : 'حفظ'),
               ),
             ],
           ),
@@ -128,229 +227,230 @@ class _UsersScreenState extends State<UsersScreen> {
     );
   }
 
-  void _showAddUserDialog() {
-    final nameCtrl = TextEditingController();
-    final userCtrl = TextEditingController();
-    final passCtrl = TextEditingController(text: '1234');
-    String role = 'كاشير / مبيعات';
+  Color _roleColor(String role) {
+    switch (role) {
+      case 'مدير النظام':
+        return AppTheme.accentGold;
+      case 'محاسب مالي':
+        return AppTheme.primaryTeal;
+      case 'كاشير / مبيعات':
+        return AppTheme.successGreen;
+      default:
+        return AppTheme.brightTeal;
+    }
+  }
 
-    showDialog(
-      context: context,
-      builder: (ctx) => Directionality(
-        textDirection: TextDirection.rtl,
-        child: AlertDialog(
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-          title: const Text('إضافة مستخدم جديد', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(controller: nameCtrl, decoration: const InputDecoration(labelText: 'الاسم الكامل')),
-              const SizedBox(height: 10),
-              TextField(controller: userCtrl, decoration: const InputDecoration(labelText: 'اسم المستخدم (Login)')),
-              const SizedBox(height: 10),
-              TextField(controller: passCtrl, decoration: const InputDecoration(labelText: 'كلمة المرور')),
-              const SizedBox(height: 10),
-              DropdownButtonFormField<String>(
-                value: role,
-                decoration: const InputDecoration(labelText: 'الدور الوظيفي'),
-                items: const [
-                  DropdownMenuItem(value: 'مدير نظام', child: Text('مدير نظام')),
-                  DropdownMenuItem(value: 'كاشير / مبيعات', child: Text('كاشير / مبيعات')),
-                  DropdownMenuItem(value: 'موزع / مندوب', child: Text('موزع / مندوب')),
-                  DropdownMenuItem(value: 'مخازن', child: Text('مخازن')),
-                ],
-                onChanged: (v) => role = v ?? 'كاشير / مبيعات',
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('إلغاء')),
-            ElevatedButton(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-              onPressed: () async {
-                if (nameCtrl.text.trim().isEmpty || userCtrl.text.trim().isEmpty) return;
-                await DbHelper.instance.insertUser({
-                  'name': nameCtrl.text.trim(),
-                  'username': userCtrl.text.trim(),
-                  'password': passCtrl.text.trim().isEmpty ? '1234' : passCtrl.text.trim(),
-                  'role': role,
-                  'active': 1,
-                  'last_login': 'لم يسجل دخول بعد',
-                  'p_sales': role != 'مخازن' ? 1 : 0,
-                  'p_purchases': (role == 'مدير نظام' || role == 'مخازن') ? 1 : 0,
-                  'p_inventory': (role == 'مدير نظام' || role == 'مخازن') ? 1 : 0,
-                  'p_reports': role == 'مدير نظام' ? 1 : 0,
-                  'p_settings': role == 'مدير نظام' ? 1 : 0,
-                });
-                if (ctx.mounted) Navigator.pop(ctx);
-                await _loadUsers();
-              },
-              child: const Text('حفظ المستخدم'),
-            ),
-          ],
-        ),
-      ),
-    );
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final isWide = MediaQuery.of(context).size.width >= 900;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+
     if (_loading) {
-      return const Center(
-        child: Padding(
-          padding: EdgeInsets.all(40),
-          child: CircularProgressIndicator(color: AppTheme.primaryTeal),
-        ),
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 60),
+        child: Center(child: CircularProgressIndicator()),
       );
     }
 
-    final isWide = MediaQuery.of(context).size.width >= 950;
+    final activeCount = _users.where((u) => ((u['is_active'] as num?)?.toInt() ?? 1) == 1).length;
     final filtered = _users.where((u) {
-      if (_roleFilter != 'الكل' && u['role'] != _roleFilter) return false;
       if (_searchQuery.isEmpty) return true;
       final q = _searchQuery.toLowerCase();
-      return '${u['name']}'.toLowerCase().contains(q) || '${u['username']}'.toLowerCase().contains(q);
+      return '${u['full_name']}'.toLowerCase().contains(q) ||
+          '${u['username']}'.toLowerCase().contains(q) ||
+          '${u['role']}'.toLowerCase().contains(q);
     }).toList();
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          runSpacing: 10,
           children: [
-            const Column(
+            Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text('إدارة المستخدمين والصلاحيات', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-                Text('محفوظة فعلياً في SQLite مع تحكم كامل بالدخول والصلاحيات', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+                Text(
+                  'إدارة المستخدمين والصلاحيات',
+                  style: TextStyle(fontSize: isWide ? 20 : 17.5, fontWeight: FontWeight.w800, color: titleColor),
+                ),
+                Text(
+                  'التحكم في حسابات المحاسبين، الكاشير، وأمناء المخازن',
+                  style: TextStyle(fontSize: 11.5, color: mutedColor),
+                ),
               ],
             ),
             ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12)),
-              onPressed: _showAddUserDialog,
-              icon: const Icon(Icons.person_add_rounded, size: 18),
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryTeal,
+                foregroundColor: Colors.white,
+                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              ),
+              onPressed: () => _showAddOrEditUserDialog(),
+              icon: const Icon(Icons.person_add_alt_1_rounded, size: 18),
               label: const Text('مستخدم جديد', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
+        GridView.count(
+          crossAxisCount: isWide ? 3 : 2,
+          shrinkWrap: true,
+          physics: const NeverScrollableScrollPhysics(),
+          mainAxisSpacing: 12,
+          crossAxisSpacing: 12,
+          childAspectRatio: isWide ? 2.4 : 1.6,
+          children: [
+            _statCard('إجمالي المستخدمين', '${_users.length}', Icons.people_alt_rounded, AppTheme.primaryTeal, isDark, isWide),
+            _statCard('الحسابات النشطة', '$activeCount', Icons.verified_user_rounded, AppTheme.successGreen, isDark, isWide),
+            _statCard('الحسابات الموقوفة', '${_users.length - activeCount}', Icons.block_rounded, AppTheme.dangerRed, isDark, isWide),
+          ],
+        ),
+        const SizedBox(height: 14),
         Container(
-          padding: const EdgeInsets.all(14),
-          decoration: AppTheme.cardDecoration(),
+          padding: EdgeInsets.all(isWide ? 16 : 12),
+          decoration: AppTheme.cardDecoration(dark: isDark),
           child: Column(
             children: [
               TextField(
-                decoration: const InputDecoration(
-                  hintText: 'ابحث بالاسم أو اسم المستخدم...',
-                  prefixIcon: Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
+                controller: _searchCtrl,
+                decoration: InputDecoration(
+                  hintText: 'ابحث بالاسم، اسم الدخول، أو الصلاحية...',
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
                 ),
                 onChanged: (v) => setState(() => _searchQuery = v.trim()),
               ),
-              const SizedBox(height: 10),
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: ['الكل', 'مدير نظام', 'موزع / مندوب', 'كاشير / مبيعات', 'مخازن'].map((r) {
-                    final active = _roleFilter == r;
-                    return Padding(
-                      padding: const EdgeInsets.only(left: 8),
-                      child: InkWell(
-                        onTap: () => setState(() => _roleFilter = r),
-                        borderRadius: BorderRadius.circular(10),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                          decoration: BoxDecoration(
-                            color: active ? AppTheme.primaryTeal : AppTheme.canvasBg,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: active ? AppTheme.primaryTeal : AppTheme.borderLight),
-                          ),
-                          child: Text(r, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
+              const SizedBox(height: 14),
+              ...filtered.map((u) {
+                final isActive = ((u['is_active'] as num?)?.toInt() ?? 1) == 1;
+                final role = '${u['role']}';
+                final roleColor = _roleColor(role);
+                final username = '${u['username']}';
+
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 10),
+                  padding: EdgeInsets.symmetric(horizontal: isWide ? 14 : 10, vertical: 10),
+                  decoration: BoxDecoration(
+                    color: innerBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Row(
+                    children: [
+                      CircleAvatar(
+                        radius: isWide ? 20 : 17,
+                        backgroundColor: roleColor.withOpacity(isDark ? 0.22 : 0.14),
+                        child: Icon(Icons.person_rounded, color: roleColor, size: 20),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${u['full_name']}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: titleColor),
+                            ),
+                            Text(
+                              '@$username  •  $role',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            ),
+                          ],
                         ),
                       ),
-                    );
-                  }).toList(),
-                ),
-              ),
+                      Switch(
+                        value: isActive,
+                        activeColor: AppTheme.successGreen,
+                        onChanged: username == 'admin' ? null : (_) => _toggleActive(u),
+                      ),
+                      IconButton(
+                        constraints: const BoxConstraints(),
+                        padding: const EdgeInsets.all(6),
+                        icon: Icon(Icons.edit_outlined, color: accentIcon, size: 19),
+                        tooltip: 'تعديل',
+                        onPressed: () => _showAddOrEditUserDialog(existing: u),
+                      ),
+                      if (username != 'admin')
+                        IconButton(
+                          constraints: const BoxConstraints(),
+                          padding: const EdgeInsets.all(6),
+                          icon: const Icon(Icons.delete_outline_rounded, color: AppTheme.dangerRed, size: 19),
+                          tooltip: 'حذف',
+                          onPressed: () => _deleteUser(u['id'] as int, username),
+                        ),
+                    ],
+                  ),
+                );
+              }),
             ],
           ),
         ),
-        const SizedBox(height: 16),
-        GridView.builder(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: isWide ? 3 : 1,
-            mainAxisSpacing: 12,
-            crossAxisSpacing: 12,
-            childAspectRatio: isWide ? 1.85 : 2.5,
-          ),
-          itemCount: filtered.length,
-          itemBuilder: (context, index) {
-            final u = filtered[index] as Map;
-            final isActive = ((u['active'] as num?)?.toInt() ?? 1) == 1;
-            return InkWell(
-              onTap: () => _showUserDetailsDialog(u),
-              borderRadius: BorderRadius.circular(16),
-              child: Container(
-                padding: const EdgeInsets.all(16),
-                decoration: AppTheme.cardDecoration(),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    Row(
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(gradient: AppTheme.tealGradient, borderRadius: BorderRadius.circular(12)),
-                          child: const Icon(Icons.person_rounded, color: AppTheme.lightGold, size: 24),
-                        ),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('${u['name']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
-                              Text('${u['role']}  •  @${u['username']}', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
-                            ],
-                          ),
-                        ),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                          decoration: BoxDecoration(
-                            color: (isActive ? AppTheme.successGreen : AppTheme.dangerRed).withOpacity(0.14),
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Text(
-                            isActive ? 'نشط' : 'موقوف',
-                            style: TextStyle(color: isActive ? AppTheme.successGreen : AppTheme.dangerRed, fontSize: 10.5, fontWeight: FontWeight.bold),
-                          ),
-                        ),
-                      ],
-                    ),
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Expanded(
-                          child: Text('آخر دخول: ${u['last_login'] ?? '-'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
-                        ),
-                        const Row(
-                          children: [
-                            Text('الصلاحيات', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: AppTheme.primaryTeal)),
-                            SizedBox(width: 4),
-                            Icon(Icons.tune_rounded, size: 13, color: AppTheme.primaryTeal),
-                          ],
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            );
-          },
-        ),
       ],
+    );
+  }
+
+  Widget _statCard(String title, String value, IconData icon, Color color, bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
+    return Container(
+      padding: EdgeInsets.all(isWide ? 14 : 10),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Row(
+        children: [
+          Container(
+            padding: EdgeInsets.all(isWide ? 10 : 8),
+            decoration: BoxDecoration(
+              color: color.withOpacity(isDark ? 0.22 : 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: color, size: isWide ? 22 : 19),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: isWide ? 11 : 10, color: mutedColor, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    value,
+                    style: TextStyle(fontSize: isWide ? 18 : 16, fontWeight: FontWeight.w800, color: titleColor),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }
