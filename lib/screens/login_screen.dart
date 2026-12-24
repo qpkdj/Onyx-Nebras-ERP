@@ -16,7 +16,7 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _obscure = true;
   bool _loading = false;
   String? _errorText;
-  List _users = [];
+  List> _users = [];
 
   @override
   void initState() {
@@ -24,12 +24,90 @@ class _LoginScreenState extends State<LoginScreen> {
     _loadUsers();
   }
 
+  @override
+  void dispose() {
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _loadUsers() async {
-    final rows = await DbHelper.instance.getUsers();
-    if (!mounted) return;
-    setState(() {
-      _users = rows;
-    });
+    try {
+      final db = await DbHelper.instance.database;
+      final erpRows = await db.query(
+        'erp_users',
+        where: 'is_active = 1',
+        orderBy: 'id ASC',
+      );
+      if (erpRows.isNotEmpty) {
+        if (!mounted) return;
+        setState(() {
+          _users = erpRows.map((e) => Map<String, dynamic>.from(e)).toList();
+          if (_userCtrl.text.trim().isEmpty) {
+            _userCtrl.text = '${_users.first['username']}';
+          }
+        });
+        return;
+      }
+    } catch (_) {
+      // في حال لم يكن جدول erp_users مُنشأ بعد، نعتمد على DbHelper.getUsers()
+    }
+
+    try {
+      final rows = await DbHelper.instance.getUsers();
+      if (!mounted) return;
+      setState(() {
+        _users = rows
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .where((u) => '${u['is_active'] ?? 1}' != '0')
+            .toList();
+      });
+    } catch (_) {}
+  }
+
+  Future?> _authenticateFromErpUsers(
+    String username,
+    String password,
+  ) async {
+    try {
+      final db = await DbHelper.instance.database;
+      final rows = await db.query(
+        'erp_users',
+        where: 'username = ? AND (password = ? OR pin = ?)',
+        whereArgs: [username, password, password],
+        limit: 1,
+      );
+      if (rows.isEmpty) return null;
+
+      final user = Map<String, dynamic>.from(rows.first);
+      if ('${user['is_active'] ?? 1}' == '0') {
+        return {'__blocked__': true};
+      }
+      return user;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future> _loadRolePermissions(String role) async {
+    final Map<String, bool> perms = {};
+    try {
+      final db = await DbHelper.instance.database;
+      final rows = await db.query(
+        'role_permissions',
+        where: 'role = ?',
+        whereArgs: [role],
+      );
+      for (final r in rows) {
+        final key = '${r['permission_key'] ?? r['module'] ?? r['screen'] ?? ''}';
+        if (key.isEmpty) continue;
+        final allowedVal = r['allowed'] ?? r['is_allowed'] ?? r['can_view'] ?? 1;
+        perms[key] = '$allowedVal' == '1' || allowedVal == true;
+      }
+    } catch (_) {
+      // إذا لم يوجد جدول role_permissions، تُمرَّر خريطة فارغة ويتعامل DashboardScreen بالصلاحيات الافتراضية
+    }
+    return perms;
   }
 
   Future<void> _login() async {
@@ -45,7 +123,27 @@ class _LoginScreenState extends State<LoginScreen> {
       _errorText = null;
     });
 
-    final user = await DbHelper.instance.authenticateUser(username, password);
+    Map<String, dynamic>? user =
+        await _authenticateFromErpUsers(username, password);
+
+    if (user != null && user['__blocked__'] == true) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _errorText = 'هذا الحساب موقوف حالياً، تواصل مع المدير العام';
+      });
+      return;
+    }
+
+    // الرجوع التلقائي إلى الدالة الأصلية في DbHelper إذا لم يوجد تطابق في erp_users
+    if (user == null) {
+      final fallback =
+          await DbHelper.instance.authenticateUser(username, password);
+      if (fallback != null) {
+        user = Map<String, dynamic>.from(fallback);
+      }
+    }
+
     if (!mounted) return;
 
     if (user == null) {
@@ -56,9 +154,18 @@ class _LoginScreenState extends State<LoginScreen> {
       return;
     }
 
+    final role = '${user['role'] ?? 'مدير عام'}';
+    final permissions = await _loadRolePermissions(role);
+
+    final userWithPerms = Map<String, dynamic>.from(user)
+      ..['permissions'] = permissions;
+
+    if (!mounted) return;
     setState(() => _loading = false);
     Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => DashboardScreen(currentUser: user)),
+      MaterialPageRoute(
+        builder: (_) => DashboardScreen(currentUser: userWithPerms),
+      ),
     );
   }
 
@@ -72,7 +179,8 @@ class _LoginScreenState extends State<LoginScreen> {
         body: Container(
           width: double.infinity,
           height: double.infinity,
-          decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
+          decoration:
+              const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
           child: Center(
             child: SingleChildScrollView(
               padding: const EdgeInsets.all(20),
@@ -140,7 +248,11 @@ class _LoginScreenState extends State<LoginScreen> {
                   width: 68,
                   height: 68,
                   color: AppTheme.sidebarBg,
-                  child: const Icon(Icons.layers_rounded, color: AppTheme.lightGold, size: 36),
+                  child: const Icon(
+                    Icons.layers_rounded,
+                    color: AppTheme.lightGold,
+                    size: 36,
+                  ),
                 ),
               ),
             ),
@@ -148,23 +260,46 @@ class _LoginScreenState extends State<LoginScreen> {
           const SizedBox(height: 22),
           const Text(
             'ONYX NEBRAS',
-            style: TextStyle(color: Colors.white, fontSize: 26, fontWeight: FontWeight.w900, letterSpacing: 1),
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 26,
+              fontWeight: FontWeight.w900,
+              letterSpacing: 1,
+            ),
           ),
           const Text(
             'ULTRA ERP',
-            style: TextStyle(color: AppTheme.lightGold, fontSize: 18, fontWeight: FontWeight.bold, letterSpacing: 2),
+            style: TextStyle(
+              color: AppTheme.lightGold,
+              fontSize: 18,
+              fontWeight: FontWeight.bold,
+              letterSpacing: 2,
+            ),
           ),
           const SizedBox(height: 12),
           Text(
             'نظام محاسبي وإداري متكامل يعمل محلياً بسرعة فائقة بدون إنترنت، مع قيود مزدوجة تلقائية، نقطة بيع، باركود، ونسخ احتياطي مشفر.',
-            style: TextStyle(color: Colors.white.withOpacity(0.85), fontSize: 13, height: 1.6),
+            style: TextStyle(
+              color: Colors.white.withOpacity(0.85),
+              fontSize: 13,
+              height: 1.6,
+            ),
           ),
           const SizedBox(height: 24),
-          _featureBadge(Icons.offline_bolt_rounded, 'Offline-First • قاعدة بيانات SQLite محلية'),
+          _featureBadge(
+            Icons.offline_bolt_rounded,
+            'Offline-First • قاعدة بيانات SQLite محلية',
+          ),
           const SizedBox(height: 8),
-          _featureBadge(Icons.verified_user_rounded, 'حماية HWID • صلاحيات مستخدمين دقيقة'),
+          _featureBadge(
+            Icons.verified_user_rounded,
+            'حماية HWID • صلاحيات مستخدمين دقيقة',
+          ),
           const SizedBox(height: 8),
-          _featureBadge(Icons.analytics_rounded, 'تقارير ذكية فورية • طباعة حرارية و PDF'),
+          _featureBadge(
+            Icons.analytics_rounded,
+            'تقارير ذكية فورية • طباعة حرارية و PDF',
+          ),
         ],
       ),
     );
@@ -176,7 +311,14 @@ class _LoginScreenState extends State<LoginScreen> {
         Icon(icon, color: AppTheme.lightGold, size: 17),
         const SizedBox(width: 8),
         Expanded(
-          child: Text(text, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600)),
+          child: Text(
+            text,
+            style: const TextStyle(
+              color: Colors.white,
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
         ),
       ],
     );
@@ -189,32 +331,62 @@ class _LoginScreenState extends State<LoginScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const Text('تسجيل الدخول', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
+          const Text(
+            'تسجيل الدخول',
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.w800,
+              color: AppTheme.textDark,
+            ),
+          ),
           const SizedBox(height: 4),
-          const Text('اختر حسابك وأدخل كلمة المرور للمتابعة', style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted)),
+          const Text(
+            'اختر حسابك وأدخل كلمة المرور للمتابعة',
+            style: TextStyle(fontSize: 12.5, color: AppTheme.textMuted),
+          ),
           const SizedBox(height: 18),
           if (_users.isNotEmpty) ...[
-            const Text('اختيار سريع:', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: AppTheme.textMuted)),
+            const Text(
+              'اختيار سريع:',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.bold,
+                color: AppTheme.textMuted,
+              ),
+            ),
             const SizedBox(height: 6),
             Wrap(
               spacing: 6,
               runSpacing: 6,
               children: _users.map((u) {
                 final uname = '${u['username']}';
+                final role = '${u['role'] ?? uname}';
                 final selected = _userCtrl.text.trim() == uname;
                 return InkWell(
-                  onTap: () => setState(() => _userCtrl.text = uname),
+                  onTap: () => setState(() {
+                    _userCtrl.text = uname;
+                    _errorText = null;
+                  }),
                   borderRadius: BorderRadius.circular(8),
                   child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                     decoration: BoxDecoration(
                       color: selected ? AppTheme.primaryTeal : AppTheme.canvasBg,
                       borderRadius: BorderRadius.circular(8),
-                      border: Border.all(color: selected ? AppTheme.primaryTeal : AppTheme.borderLight),
+                      border: Border.all(
+                        color: selected
+                            ? AppTheme.primaryTeal
+                            : AppTheme.borderLight,
+                      ),
                     ),
                     child: Text(
-                      '${u['role']}',
-                      style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: selected ? Colors.white : AppTheme.textDark),
+                      role,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.bold,
+                        color: selected ? Colors.white : AppTheme.textDark,
+                      ),
                     ),
                   ),
                 );
@@ -226,7 +398,8 @@ class _LoginScreenState extends State<LoginScreen> {
             controller: _userCtrl,
             decoration: const InputDecoration(
               labelText: 'اسم المستخدم',
-              prefixIcon: Icon(Icons.person_outline_rounded, color: AppTheme.primaryTeal),
+              prefixIcon:
+                  Icon(Icons.person_outline_rounded, color: AppTheme.primaryTeal),
             ),
           ),
           const SizedBox(height: 14),
@@ -236,9 +409,16 @@ class _LoginScreenState extends State<LoginScreen> {
             onSubmitted: (_) => _login(),
             decoration: InputDecoration(
               labelText: 'كلمة المرور (الافتراضية: 1234)',
-              prefixIcon: const Icon(Icons.lock_outline_rounded, color: AppTheme.primaryTeal),
+              prefixIcon: const Icon(
+                Icons.lock_outline_rounded,
+                color: AppTheme.primaryTeal,
+              ),
               suffixIcon: IconButton(
-                icon: Icon(_obscure ? Icons.visibility_off_outlined : Icons.visibility_outlined),
+                icon: Icon(
+                  _obscure
+                      ? Icons.visibility_off_outlined
+                      : Icons.visibility_outlined,
+                ),
                 onPressed: () => setState(() => _obscure = !_obscure),
               ),
             ),
@@ -253,7 +433,14 @@ class _LoginScreenState extends State<LoginScreen> {
                 borderRadius: BorderRadius.circular(10),
                 border: Border.all(color: AppTheme.dangerRed.withOpacity(0.3)),
               ),
-              child: Text(_errorText!, style: const TextStyle(color: AppTheme.dangerRed, fontSize: 12, fontWeight: FontWeight.bold)),
+              child: Text(
+                _errorText!,
+                style: const TextStyle(
+                  color: AppTheme.dangerRed,
+                  fontSize: 12,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
             ),
           ],
           const SizedBox(height: 20),
@@ -267,14 +454,28 @@ class _LoginScreenState extends State<LoginScreen> {
               ),
               onPressed: _loading ? null : _login,
               icon: _loading
-                  ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
                   : const Icon(Icons.login_rounded, size: 19),
-              label: Text(_loading ? 'جاري التحقق...' : 'دخول إلى النظام', style: const TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold)),
+              label: Text(
+                _loading ? 'جاري التحقق...' : 'دخول إلى النظام',
+                style:
+                    const TextStyle(fontSize: 14.5, fontWeight: FontWeight.bold),
+              ),
             ),
           ),
           const SizedBox(height: 16),
           const Center(
-            child: Text('نبراس SofT  •  الإصدار التنفيذي 2026', style: TextStyle(fontSize: 11, color: AppTheme.textMuted)),
+            child: Text(
+              'نبراس SofT  •  الإصدار التنفيذي 2026',
+              style: TextStyle(fontSize: 11, color: AppTheme.textMuted),
+            ),
           ),
         ],
       ),
