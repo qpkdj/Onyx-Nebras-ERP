@@ -75,7 +75,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
-    final isWide = MediaQuery.of(context).size.width >= 950;
+    final width = MediaQuery.of(context).size.width;
+    final isWide = width >= 950;
     final bgColor = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
     return Directionality(
@@ -83,23 +84,26 @@ class _DashboardScreenState extends State<DashboardScreen> {
       child: Scaffold(
         backgroundColor: bgColor,
         drawer: isWide ? null : Drawer(child: _buildSidebarContent(isWide)),
-        body: Row(
-          children: [
-            if (isWide) SizedBox(width: 250, child: _buildSidebarContent(isWide)),
-            Expanded(
-              child: Column(
-                children: [
-                  _buildTopBar(isDark, isWide),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      padding: const EdgeInsets.all(20),
-                      child: _buildCurrentView(isDark, isWide),
+        body: SafeArea(
+          child: Row(
+            children: [
+              if (isWide)
+                SizedBox(width: 250, child: _buildSidebarContent(isWide)),
+              Expanded(
+                child: Column(
+                  children: [
+                    _buildTopBar(isDark, isWide, width),
+                    Expanded(
+                      child: SingleChildScrollView(
+                        padding: EdgeInsets.all(isWide ? 20 : 12),
+                        child: _buildCurrentView(isDark, isWide),
+                      ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -111,85 +115,125 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     return Container(
       decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
-      child: Column(
-        children: [
-          const SizedBox(height: 28),
-          Container(
-            padding: const EdgeInsets.all(3),
-            decoration: BoxDecoration(
-              gradient: AppTheme.goldGradient,
-              borderRadius: BorderRadius.circular(16),
-            ),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(13),
-              child: Image.asset(
-                'assets/images/logo.png',
-                width: 56,
-                height: 56,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => Container(
+      child: SafeArea(
+        child: Column(
+          children: [
+            const SizedBox(height: 24),
+            Container(
+              padding: const EdgeInsets.all(3),
+              decoration: BoxDecoration(
+                gradient: AppTheme.goldGradient,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(13),
+                child: Image.asset(
+                  'assets/images/logo.png',
                   width: 56,
                   height: 56,
-                  color: AppTheme.sidebarBg,
-                  child: const Icon(Icons.layers_rounded, color: AppTheme.lightGold, size: 30),
+                  fit: BoxFit.cover,
+                  errorBuilder: (_, __, ___) => Container(
+                    width: 56,
+                    height: 56,
+                    color: AppTheme.sidebarBg,
+                    child: const Icon(
+                      Icons.layers_rounded,
+                      color: AppTheme.lightGold,
+                      size: 30,
+                    ),
+                  ),
                 ),
               ),
             ),
-          ),
-          const SizedBox(height: 12),
-          const Text(
-            'أونكس نبراس',
-            style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w900),
-          ),
-          const Text(
-            'ULTRA ERP',
-            style: TextStyle(color: AppTheme.lightGold, fontSize: 11, fontWeight: FontWeight.bold, letterSpacing: 1.8),
-          ),
-          const SizedBox(height: 24),
-          Expanded(
-            child: ListView(
-              padding: const EdgeInsets.symmetric(horizontal: 12),
-              children: [
-                _navTile(0, 'لوحة القيادة', Icons.dashboard_rounded, isWide),
-                _navTile(1, 'المبيعات (POS)', Icons.point_of_sale_rounded, isWide),
-                _navTile(2, 'المخازن والباركود', Icons.inventory_2_rounded, isWide),
-              ],
+            const SizedBox(height: 12),
+            const Text(
+              'أونكس نبراس',
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.w900,
+              ),
             ),
-          ),
-          Container(
-            margin: const EdgeInsets.all(12),
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.06),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: Colors.white.withOpacity(0.1)),
+            const Text(
+              'ULTRA ERP',
+              style: TextStyle(
+                color: AppTheme.lightGold,
+                fontSize: 11,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 1.8,
+              ),
             ),
-            child: Row(
-              children: [
-                const CircleAvatar(
-                  radius: 18,
-                  backgroundColor: AppTheme.accentGold,
-                  child: Icon(Icons.person_rounded, color: AppTheme.sidebarBg, size: 20),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(userName, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 12.5)),
-                      Text(userRole, style: const TextStyle(color: AppTheme.lightGold, fontSize: 10.5)),
-                    ],
+            const SizedBox(height: 24),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                children: [
+                  _navTile(0, 'لوحة القيادة', Icons.dashboard_rounded, isWide),
+                  _navTile(1, 'المبيعات (POS)', Icons.point_of_sale_rounded, isWide),
+                  _navTile(2, 'المخازن والباركود', Icons.inventory_2_rounded, isWide),
+                ],
+              ),
+            ),
+            Container(
+              margin: const EdgeInsets.all(12),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: Colors.white.withOpacity(0.06),
+                borderRadius: BorderRadius.circular(14),
+                border: Border.all(color: Colors.white.withOpacity(0.1)),
+              ),
+              child: Row(
+                children: [
+                  const CircleAvatar(
+                    radius: 18,
+                    backgroundColor: AppTheme.accentGold,
+                    child: Icon(
+                      Icons.person_rounded,
+                      color: AppTheme.sidebarBg,
+                      size: 20,
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: 'تسجيل الخروج',
-                  icon: const Icon(Icons.logout_rounded, color: Colors.white70, size: 20),
-                  onPressed: _logout,
-                ),
-              ],
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          userName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 12.5,
+                          ),
+                        ),
+                        Text(
+                          userRole,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: AppTheme.lightGold,
+                            fontSize: 10.5,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    tooltip: 'تسجيل الخروج',
+                    icon: const Icon(
+                      Icons.logout_rounded,
+                      color: Colors.white70,
+                      size: 20,
+                    ),
+                    onPressed: _logout,
+                  ),
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -210,18 +254,28 @@ class _DashboardScreenState extends State<DashboardScreen> {
           decoration: BoxDecoration(
             gradient: active ? AppTheme.tealGradient : null,
             borderRadius: BorderRadius.circular(12),
-            border: active ? Border.all(color: AppTheme.lightGold.withOpacity(0.4)) : null,
+            border: active
+                ? Border.all(color: AppTheme.lightGold.withOpacity(0.4))
+                : null,
           ),
           child: Row(
             children: [
-              Icon(icon, color: active ? AppTheme.lightGold : Colors.white70, size: 20),
+              Icon(
+                icon,
+                color: active ? AppTheme.lightGold : Colors.white70,
+                size: 20,
+              ),
               const SizedBox(width: 12),
-              Text(
-                title,
-                style: TextStyle(
-                  color: active ? Colors.white : Colors.white70,
-                  fontWeight: active ? FontWeight.bold : FontWeight.w500,
-                  fontSize: 13.5,
+              Expanded(
+                child: Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: active ? Colors.white : Colors.white70,
+                    fontWeight: active ? FontWeight.bold : FontWeight.w500,
+                    fontSize: 13.5,
+                  ),
                 ),
               ),
             ],
@@ -231,17 +285,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildTopBar(bool isDark, bool isWide) {
+  Widget _buildTopBar(bool isDark, bool isWide, double width) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final barBg = isDark ? AppTheme.darkSurface : Colors.white;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-
-    final titles = ['لوحة القيادة التنفيذية', 'المبيعات ونقطة البيع (POS)', 'المخازن والباركود'];
+    final titles = [
+      'لوحة القيادة',
+      'المبيعات (POS)',
+      'المخازن والباركود',
+    ];
 
     return Container(
-      height: 68,
-      padding: const EdgeInsets.symmetric(horizontal: 18),
+      height: isWide ? 68 : 60,
+      padding: EdgeInsets.symmetric(horizontal: isWide ? 18 : 8),
       decoration: BoxDecoration(
         color: barBg,
         border: Border(bottom: BorderSide(color: borderColor)),
@@ -260,36 +317,53 @@ class _DashboardScreenState extends State<DashboardScreen> {
               mainAxisAlignment: MainAxisAlignment.center,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(titles[_selectedIndex], style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800, color: titleColor)),
-                Text('النظام يعمل محلياً (Offline-First) • SQLite', style: TextStyle(fontSize: 11, color: mutedColor)),
+                Text(
+                  titles[_selectedIndex],
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: isWide ? 17 : 15,
+                    fontWeight: FontWeight.w800,
+                    color: titleColor,
+                  ),
+                ),
+                Text(
+                  'Offline-First • SQLite',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 10, color: mutedColor),
+                ),
               ],
             ),
           ),
           IconButton(
-            tooltip: isDark ? 'التبديل إلى الوضع الفاتح' : 'التبديل إلى الوضع الداكن',
+            tooltip: isDark ? 'الوضع الفاتح' : 'الوضع الداكن',
             onPressed: _toggleThemeMode,
             icon: Icon(
               isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
               color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+              size: 22,
             ),
           ),
-          const SizedBox(width: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            decoration: BoxDecoration(
-              color: AppTheme.primaryTeal.withOpacity(isDark ? 0.25 : 0.1),
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: AppTheme.primaryTeal.withOpacity(0.4)),
-            ),
-            child: Text(
-              '2026 / 2027',
-              style: TextStyle(
-                fontSize: 11.5,
-                fontWeight: FontWeight.bold,
-                color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+          if (width >= 420)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+              decoration: BoxDecoration(
+                color: AppTheme.primaryTeal.withOpacity(isDark ? 0.25 : 0.1),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: AppTheme.primaryTeal.withOpacity(0.4),
+                ),
+              ),
+              child: Text(
+                '2026',
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.bold,
+                  color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                ),
               ),
             ),
-          ),
         ],
       ),
     );
@@ -314,51 +388,96 @@ class _DashboardScreenState extends State<DashboardScreen> {
           crossAxisCount: isWide ? 4 : 2,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          mainAxisSpacing: 14,
-          crossAxisSpacing: 14,
-          childAspectRatio: isWide ? 2.0 : 1.55,
+          mainAxisSpacing: 10,
+          crossAxisSpacing: 10,
+          childAspectRatio: isWide ? 2.0 : 1.35,
           children: [
-            _kpiCard('إجمالي المبيعات', '\$${_totalSales.toStringAsFixed(2)}', Icons.payments_rounded, AppTheme.primaryTeal, isDark),
-            _kpiCard('عدد الفواتير', '$_invoicesCount', Icons.receipt_long_rounded, AppTheme.brightTeal, isDark),
-            _kpiCard('أصناف المخزن', '$_itemsCount', Icons.inventory_2_rounded, AppTheme.accentGold, isDark),
-            _kpiCard('قريب النفاد', '$_lowStockCount', Icons.warning_amber_rounded, _lowStockCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen, isDark),
+            _kpiCard(
+              'إجمالي المبيعات',
+              '\$${_totalSales.toStringAsFixed(2)}',
+              Icons.payments_rounded,
+              AppTheme.primaryTeal,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'عدد الفواتير',
+              '$_invoicesCount',
+              Icons.receipt_long_rounded,
+              AppTheme.brightTeal,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'أصناف المخزن',
+              '$_itemsCount',
+              Icons.inventory_2_rounded,
+              AppTheme.accentGold,
+              isDark,
+              isWide,
+            ),
+            _kpiCard(
+              'قريب النفاد',
+              '$_lowStockCount',
+              Icons.warning_amber_rounded,
+              _lowStockCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen,
+              isDark,
+              isWide,
+            ),
           ],
         ),
-        const SizedBox(height: 20),
+        const SizedBox(height: 16),
         Container(
           width: double.infinity,
-          padding: const EdgeInsets.all(18),
+          padding: EdgeInsets.all(isWide ? 18 : 14),
           decoration: AppTheme.cardDecoration(dark: isDark),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 6,
                 children: [
-                  Text('أحدث فواتير المبيعات', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: titleColor)),
+                  Text(
+                    'أحدث فواتير المبيعات',
+                    style: TextStyle(
+                      fontSize: isWide ? 16 : 14.5,
+                      fontWeight: FontWeight.bold,
+                      color: titleColor,
+                    ),
+                  ),
                   TextButton.icon(
                     onPressed: () => setState(() => _selectedIndex = 1),
                     icon: const Icon(Icons.open_in_new_rounded, size: 16),
-                    label: const Text('فتح نقطة البيع'),
+                    label: const Text('فتح نقطة البيع', style: TextStyle(fontSize: 12.5)),
                   ),
                 ],
               ),
-              const SizedBox(height: 12),
+              const SizedBox(height: 10),
               if (_recentInvoices.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 28),
                   child: Center(
-                    child: Text('لا توجد فواتير مبيعات مسجلة حتى الآن', style: TextStyle(color: mutedColor)),
+                    child: Text(
+                      'لا توجد فواتير مبيعات مسجلة حتى الآن',
+                      style: TextStyle(color: mutedColor, fontSize: 12.5),
+                    ),
                   ),
                 )
               else
                 ..._recentInvoices.map((inv) {
                   final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
                   final isPaid = inv['status'] == 'مدفوعة';
-                  final statusColor = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
+                  final statusColor =
+                      isPaid ? AppTheme.successGreen : AppTheme.accentGold;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 10),
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                    padding: EdgeInsets.symmetric(
+                      horizontal: isWide ? 14 : 10,
+                      vertical: 10,
+                    ),
                     decoration: BoxDecoration(
                       color: rowBg,
                       borderRadius: BorderRadius.circular(12),
@@ -367,24 +486,61 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     child: Row(
                       children: [
                         CircleAvatar(
+                          radius: isWide ? 20 : 17,
                           backgroundColor: statusColor.withOpacity(0.15),
-                          child: Icon(Icons.receipt_long_rounded, color: statusColor, size: 19),
+                          child: Icon(
+                            Icons.receipt_long_rounded,
+                            color: statusColor,
+                            size: isWide ? 19 : 17,
+                          ),
                         ),
-                        const SizedBox(width: 12),
+                        const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text('${inv['party_name']}', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: titleColor)),
-                              Text('${inv['invoice_no']}  •  ${inv['date']}', style: TextStyle(fontSize: 11, color: mutedColor)),
+                              Text(
+                                '${inv['party_name']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                  color: titleColor,
+                                ),
+                              ),
+                              Text(
+                                '${inv['invoice_no']}  •  ${inv['date']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  color: mutedColor,
+                                ),
+                              ),
                             ],
                           ),
                         ),
+                        const SizedBox(width: 8),
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 14.5, color: titleColor)),
-                            Text('${inv['status']}', style: TextStyle(color: statusColor, fontSize: 11, fontWeight: FontWeight.bold)),
+                            Text(
+                              '\$${total.toStringAsFixed(2)}',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13.5,
+                                color: titleColor,
+                              ),
+                            ),
+                            Text(
+                              '${inv['status']}',
+                              style: TextStyle(
+                                color: statusColor,
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
                           ],
                         ),
                       ],
@@ -398,32 +554,59 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _kpiCard(String title, String value, IconData icon, Color color, bool isDark) {
+  Widget _kpiCard(
+    String title,
+    String value,
+    IconData icon,
+    Color color,
+    bool isDark,
+    bool isWide,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
 
     return Container(
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(isWide ? 14 : 10),
       decoration: AppTheme.cardDecoration(dark: isDark),
       child: Row(
         children: [
           Container(
-            padding: const EdgeInsets.all(10),
+            padding: EdgeInsets.all(isWide ? 10 : 8),
             decoration: BoxDecoration(
               color: color.withOpacity(isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(12),
             ),
-            child: Icon(icon, color: color, size: 22),
+            child: Icon(icon, color: color, size: isWide ? 22 : 19),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(title, style: TextStyle(fontSize: 11, color: mutedColor, fontWeight: FontWeight.bold), overflow: TextOverflow.ellipsis),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: isWide ? 11 : 10,
+                    color: mutedColor,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
                 const SizedBox(height: 2),
-                Text(value, style: TextStyle(fontSize: 18, fontWeight: FontWeight.w800, color: titleColor)),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    value,
+                    style: TextStyle(
+                      fontSize: isWide ? 18 : 16,
+                      fontWeight: FontWeight.w800,
+                      color: titleColor,
+                    ),
+                  ),
+                ),
               ],
             ),
           ),
