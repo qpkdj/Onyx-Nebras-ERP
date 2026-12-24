@@ -10,325 +10,543 @@ class TreasuryScreen extends StatefulWidget {
 }
 
 class _TreasuryScreenState extends State<TreasuryScreen> {
-  List _vouchers = [];
-  String _voucherType = 'سند قبض';
-  String _filterType = 'الكل';
+  // 0: الكل, 1: سند قبض, 2: سند صرف
+  int _filterType = 0;
   String _searchQuery = '';
-
-  final _partyCtrl = TextEditingController();
-  final _amountCtrl = TextEditingController();
   final _searchCtrl = TextEditingController();
+
+  List> _vouchers = [];
+  double _paidSalesTotal = 0.0;
+  double _totalReceipts = 0.0; // سندات قبض
+  double _totalPayments = 0.0; // سندات صرف
+  bool _loading = true;
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _initAndLoad();
   }
 
-  Future<void> _loadData() async {
-    final data = await DbHelper.instance.getVouchers();
-    if (mounted) setState(() => _vouchers = data);
+  Future<void> _ensureTable() async {
+    final db = await DbHelper.instance.database;
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS vouchers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        voucher_no TEXT NOT NULL,
+        type TEXT NOT NULL,
+        party_name TEXT NOT NULL,
+        amount REAL NOT NULL,
+        method TEXT NOT NULL,
+        note TEXT,
+        date TEXT NOT NULL
+      )
+    ''');
   }
 
-  Future<void> _saveVoucher() async {
-    final party = _partyCtrl.text.trim();
-    final amount = double.tryParse(_amountCtrl.text.trim()) ?? 0.0;
-    if (party.isEmpty || amount <= 0) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('أدخل اسم الجهة ومبلغاً صحيحاً أكبر من صفر')),
-      );
-      return;
+  Future<void> _initAndLoad() async {
+    await _ensureTable();
+    final db = await DbHelper.instance.database;
+
+    final rows = await db.query('vouchers', orderBy: 'id DESC');
+    final salesInvoices = await DbHelper.instance.getInvoices('sale');
+
+    double salesCash = 0.0;
+    for (final inv in salesInvoices) {
+      if (inv['status'] == 'مدفوعة') {
+        salesCash += (inv['total'] as num?)?.toDouble() ?? 0.0;
+      }
     }
 
-    final now = DateTime.now();
-    final prefix = _voucherType == 'سند قبض' ? 'RV' : 'PV';
-    final no = '$prefix-${now.millisecondsSinceEpoch.toString().substring(7)}';
-    final dateStr = '${now.day}/${now.month}/${now.year}';
+    double receipts = 0.0;
+    double payments = 0.0;
+    for (final v in rows) {
+      final amt = (v['amount'] as num?)?.toDouble() ?? 0.0;
+      if (v['type'] == 'receipt') {
+        receipts += amt;
+      } else {
+        payments += amt;
+      }
+    }
 
-    await DbHelper.instance.insertVoucher({
-      'voucher_no': no,
-      'type': _voucherType,
-      'party_name': party,
-      'amount': amount,
-      'currency': 'USD',
-      'date': dateStr,
+    if (!mounted) return;
+    setState(() {
+      _vouchers = rows;
+      _paidSalesTotal = salesCash;
+      _totalReceipts = receipts;
+      _totalPayments = payments;
+      _loading = false;
     });
+  }
 
-    if (mounted) {
-      _partyCtrl.clear();
-      _amountCtrl.clear();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          backgroundColor: _voucherType == 'سند قبض' ? AppTheme.successGreen : AppTheme.dangerRed,
-          content: Text('تم حفظ $_voucherType رقم $no وتحديث رصيد الصندوق بنجاح'),
+  double get _currentBalance => _paidSalesTotal + _totalReceipts - _totalPayments;
+
+  Future<void> _deleteVoucher(int id) async {
+    final db = await DbHelper.instance.database;
+    await db.delete('vouchers', where: 'id = ?', whereArgs: [id]);
+    await _initAndLoad();
+  }
+
+  void _showAddVoucherDialog(String type) {
+    final isReceipt = type == 'receipt';
+    final isDark = AppTheme.isDark;
+    final partyCtrl = TextEditingController();
+    final amountCtrl = TextEditingController();
+    final noteCtrl = TextEditingController();
+    String method = 'نقدي (الصندوق)';
+
+    showDialog(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: Row(
+              children: [
+                Icon(
+                  isReceipt ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+                  color: isReceipt ? AppTheme.successGreen : AppTheme.dangerRed,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    isReceipt ? 'سند قبض جديد' : 'سند صرف جديد',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  TextField(
+                    controller: partyCtrl,
+                    decoration: InputDecoration(
+                      labelText: isReceipt ? 'استلمنا من (العميل / الجهة)' : 'صرفنا إلى (المورد / المصروف)',
+                      prefixIcon: const Icon(Icons.person_outline_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: amountCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    decoration: const InputDecoration(
+                      labelText: 'المبلغ (\$)',
+                      prefixIcon: Icon(Icons.attach_money_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    value: method,
+                    isExpanded: true,
+                    dropdownColor: isDark ? AppTheme.darkSurface : Colors.white,
+                    decoration: const InputDecoration(
+                      labelText: 'الحساب / طريقة الدفع',
+                      prefixIcon: Icon(Icons.account_balance_outlined),
+                    ),
+                    items: const [
+                      DropdownMenuItem(value: 'نقدي (الصندوق)', child: Text('نقدي (الصندوق)')),
+                      DropdownMenuItem(value: 'تحويل بنكي', child: Text('تحويل بنكي')),
+                      DropdownMenuItem(value: 'بطاقة / فيزا / ماستركارد', child: Text('بطاقة / فيزا / ماستركارد')),
+                    ],
+                    onChanged: (v) => setDialogState(() => method = v ?? 'نقدي (الصندوق)'),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: noteCtrl,
+                    maxLines: 2,
+                    decoration: const InputDecoration(
+                      labelText: 'البيان / ملاحظة (اختياري)',
+                      prefixIcon: Icon(Icons.notes_rounded),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('إلغاء'),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: isReceipt ? AppTheme.successGreen : AppTheme.dangerRed,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () async {
+                  final amt = double.tryParse(amountCtrl.text.trim()) ?? 0.0;
+                  final party = partyCtrl.text.trim();
+                  if (party.isEmpty || amt <= 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('أدخل الاسم ومبلغاً صحيحاً أكبر من صفر')),
+                    );
+                    return;
+                  }
+
+                  final now = DateTime.now();
+                  final prefix = isReceipt ? 'RCV' : 'PAY';
+                  final no = '$prefix-${now.millisecondsSinceEpoch.toString().substring(7)}';
+                  final dateStr = '${now.day}/${now.month}/${now.year}';
+
+                  final db = await DbHelper.instance.database;
+                  await db.insert('vouchers', {
+                    'voucher_no': no,
+                    'type': type,
+                    'party_name': party,
+                    'amount': amt,
+                    'method': method,
+                    'note': noteCtrl.text.trim(),
+                    'date': dateStr,
+                  });
+
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  await _initAndLoad();
+
+                  if (mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        backgroundColor: isReceipt ? AppTheme.successGreen : AppTheme.primaryTeal,
+                        content: Text('تم حفظ السند $no بنجاح'),
+                      ),
+                    );
+                  }
+                },
+                icon: const Icon(Icons.save_rounded, size: 16),
+                label: const Text('حفظ السند'),
+              ),
+            ],
+          ),
         ),
-      );
-    }
-    await _loadData();
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final isWide = MediaQuery.of(context).size.width >= 950;
+    final isDark = AppTheme.isDark;
+    final isWide = MediaQuery.of(context).size.width >= 900;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
-    double totalReceipts = 0;
-    double totalPayments = 0;
-    for (final v in _vouchers) {
-      final amt = (v['amount'] as num?)?.toDouble() ?? 0.0;
-      if (v['type'] == 'سند قبض') {
-        totalReceipts += amt;
-      } else {
-        totalPayments += amt;
-      }
+    if (_loading) {
+      return const Padding(
+        padding: EdgeInsets.symmetric(vertical: 60),
+        child: Center(child: CircularProgressIndicator()),
+      );
     }
-    final netCash = totalReceipts - totalPayments;
 
     final filtered = _vouchers.where((v) {
-      if (_filterType != 'الكل' && v['type'] != _filterType) return false;
+      if (_filterType == 1 && v['type'] != 'receipt') return false;
+      if (_filterType == 2 && v['type'] != 'payment') return false;
       if (_searchQuery.isEmpty) return true;
       final q = _searchQuery.toLowerCase();
-      return '${v['party_name']}'.toLowerCase().contains(q) || '${v['voucher_no']}'.toLowerCase().contains(q);
+      return '${v['party_name']}'.toLowerCase().contains(q) ||
+          '${v['voucher_no']}'.toLowerCase().contains(q) ||
+          '${v['note'] ?? ''}'.toLowerCase().contains(q);
     }).toList();
-
-    final formPanel = Container(
-      padding: const EdgeInsets.all(18),
-      decoration: AppTheme.cardDecoration(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('إصدار سند جديد', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: AppTheme.textDark)),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: _typeSelector('سند قبض', Icons.arrow_downward_rounded, AppTheme.successGreen),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _typeSelector('سند صرف', Icons.arrow_upward_rounded, AppTheme.dangerRed),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          TextField(
-            controller: _partyCtrl,
-            decoration: InputDecoration(
-              labelText: _voucherType == 'سند قبض' ? 'استلمنا من (العميل / الجهة)' : 'صرف إلى (المورد / المصروف)',
-              prefixIcon: const Icon(Icons.person_outline_rounded),
-            ),
-          ),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _amountCtrl,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: 'المبلغ (\$)',
-              prefixIcon: Icon(Icons.attach_money_rounded),
-            ),
-          ),
-          const SizedBox(height: 16),
-          SizedBox(
-            width: double.infinity,
-            child: ElevatedButton.icon(
-              style: ElevatedButton.styleFrom(
-                backgroundColor: _voucherType == 'سند قبض' ? AppTheme.successGreen : AppTheme.dangerRed,
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(vertical: 14),
-              ),
-              onPressed: _saveVoucher,
-              icon: const Icon(Icons.check_circle_rounded, size: 18),
-              label: Text('حفظ وترحيل $_voucherType', style: const TextStyle(fontWeight: FontWeight.bold)),
-            ),
-          ),
-        ],
-      ),
-    );
-
-    final historyPanel = Container(
-      padding: const EdgeInsets.all(18),
-      decoration: AppTheme.cardDecoration(),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          TextField(
-            controller: _searchCtrl,
-            decoration: const InputDecoration(
-              hintText: 'ابحث برقم السند أو اسم الجهة...',
-              prefixIcon: Icon(Icons.search_rounded, color: AppTheme.primaryTeal),
-            ),
-            onChanged: (v) => setState(() => _searchQuery = v.trim()),
-          ),
-          const SizedBox(height: 12),
-          Row(
-            children: [
-              _filterChip('الكل'),
-              const SizedBox(width: 8),
-              _filterChip('سند قبض'),
-              const SizedBox(width: 8),
-              _filterChip('سند صرف'),
-            ],
-          ),
-          const SizedBox(height: 14),
-          if (filtered.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Text('لا توجد سندات مطابقة للبحث', style: TextStyle(color: AppTheme.textMuted)),
-              ),
-            )
-          else
-            ...filtered.map((v) {
-              final isReceipt = v['type'] == 'سند قبض';
-              final color = isReceipt ? AppTheme.successGreen : AppTheme.dangerRed;
-              final amount = (v['amount'] as num?)?.toDouble() ?? 0.0;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                decoration: BoxDecoration(
-                  color: AppTheme.canvasBg,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: AppTheme.borderLight),
-                ),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      backgroundColor: color.withOpacity(0.14),
-                      child: Icon(
-                        isReceipt ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
-                        color: color,
-                        size: 20,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('${v['party_name']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5)),
-                          Text('${v['voucher_no']}  •  ${v['date']}  •  ${v['type']}', style: const TextStyle(fontSize: 11, color: AppTheme.textMuted)),
-                        ],
-                      ),
-                    ),
-                    Text(
-                      '${isReceipt ? '+' : '-'}\$${amount.toStringAsFixed(2)}',
-                      style: TextStyle(fontWeight: FontWeight.w800, fontSize: 15, color: color),
-                    ),
-                  ],
-                ),
-              );
-            }),
-        ],
-      ),
-    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 10,
+          runSpacing: 10,
           children: [
-            Text('الخزينة والبنوك', style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800, color: AppTheme.textDark)),
-            Text('إدارة سندات القبض والصرف والتدفق النقدي اليومي', style: TextStyle(fontSize: 12, color: AppTheme.textMuted)),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'الخزينة والبنوك',
+                  style: TextStyle(
+                    fontSize: isWide ? 20 : 17.5,
+                    fontWeight: FontWeight.w800,
+                    color: titleColor,
+                  ),
+                ),
+                Text(
+                  'سندات القبض والصرف • مطابقة رصيد الصندوق التلقائية',
+                  style: TextStyle(fontSize: 11.5, color: mutedColor),
+                ),
+              ],
+            ),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.successGreen,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  ),
+                  onPressed: () => _showAddVoucherDialog('receipt'),
+                  icon: const Icon(Icons.arrow_downward_rounded, size: 17),
+                  label: const Text('سند قبض', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.dangerRed,
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                  ),
+                  onPressed: () => _showAddVoucherDialog('payment'),
+                  icon: const Icon(Icons.arrow_upward_rounded, size: 17),
+                  label: const Text('سند صرف', style: TextStyle(fontWeight: FontWeight.bold)),
+                ),
+              ],
+            ),
           ],
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 14),
         GridView.count(
-          crossAxisCount: isWide ? 3 : 1,
+          crossAxisCount: isWide ? 4 : 2,
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
           mainAxisSpacing: 12,
           crossAxisSpacing: 12,
-          childAspectRatio: isWide ? 2.4 : 3.2,
+          childAspectRatio: isWide ? 2.1 : 1.5,
           children: [
-            _statCard('إجمالي المقبوضات', '+\$${totalReceipts.toStringAsFixed(2)}', Icons.arrow_downward_rounded, AppTheme.successGreen),
-            _statCard('إجمالي المدفوعات', '-\$${totalPayments.toStringAsFixed(2)}', Icons.arrow_upward_rounded, AppTheme.dangerRed),
-            _statCard('صافي حركة الخزينة', '\$${netCash.toStringAsFixed(2)}', Icons.account_balance_wallet_rounded, AppTheme.primaryTeal),
+            _statCard(
+              'رصيد الصندوق الحالي',
+              '\$${_currentBalance.toStringAsFixed(2)}',
+              Icons.account_balance_wallet_rounded,
+              _currentBalance >= 0 ? AppTheme.primaryTeal : AppTheme.dangerRed,
+              isDark,
+              isWide,
+            ),
+            _statCard(
+              'مبيعات مدفوعة',
+              '\$${_paidSalesTotal.toStringAsFixed(2)}',
+              Icons.point_of_sale_rounded,
+              AppTheme.brightTeal,
+              isDark,
+              isWide,
+            ),
+            _statCard(
+              'إجمالي سندات القبض',
+              '\$${_totalReceipts.toStringAsFixed(2)}',
+              Icons.arrow_downward_rounded,
+              AppTheme.successGreen,
+              isDark,
+              isWide,
+            ),
+            _statCard(
+              'إجمالي سندات الصرف',
+              '\$${_totalPayments.toStringAsFixed(2)}',
+              Icons.arrow_upward_rounded,
+              AppTheme.dangerRed,
+              isDark,
+              isWide,
+            ),
           ],
         ),
-        const SizedBox(height: 18),
-        if (isWide)
-          Row(
+        const SizedBox(height: 14),
+        Container(
+          padding: EdgeInsets.all(isWide ? 16 : 12),
+          decoration: AppTheme.cardDecoration(dark: isDark),
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Expanded(flex: 2, child: formPanel),
-              const SizedBox(width: 18),
-              Expanded(flex: 3, child: historyPanel),
+              TextField(
+                controller: _searchCtrl,
+                decoration: InputDecoration(
+                  hintText: 'ابحث برقم السند أو الاسم أو البيان...',
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                  prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
+                ),
+                onChanged: (v) => setState(() => _searchQuery = v.trim()),
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  _filterChip('الكل (${_vouchers.length})', 0, AppTheme.primaryTeal, isDark),
+                  _filterChip('سندات القبض', 1, AppTheme.successGreen, isDark),
+                  _filterChip('سندات الصرف', 2, AppTheme.dangerRed, isDark),
+                ],
+              ),
+              const SizedBox(height: 14),
+              if (filtered.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: Center(
+                    child: Text(
+                      'لا توجد سندات مسجلة حتى الآن',
+                      style: TextStyle(color: mutedColor, fontSize: 12.5),
+                    ),
+                  ),
+                )
+              else
+                ...filtered.map((v) {
+                  final isReceipt = v['type'] == 'receipt';
+                  final color = isReceipt ? AppTheme.successGreen : AppTheme.dangerRed;
+                  final amt = (v['amount'] as num?)?.toDouble() ?? 0.0;
+                  final note = '${v['note'] ?? ''}'.trim();
+
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 10),
+                    padding: EdgeInsets.symmetric(horizontal: isWide ? 14 : 10, vertical: 10),
+                    decoration: BoxDecoration(
+                      color: innerBg,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: borderColor),
+                    ),
+                    child: Row(
+                      children: [
+                        CircleAvatar(
+                          radius: isWide ? 19 : 16,
+                          backgroundColor: color.withOpacity(isDark ? 0.22 : 0.14),
+                          child: Icon(
+                            isReceipt ? Icons.arrow_downward_rounded : Icons.arrow_upward_rounded,
+                            color: color,
+                            size: 18,
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${v['party_name']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: titleColor),
+                              ),
+                              Text(
+                                '${v['voucher_no']}  •  ${v['date']}  •  ${v['method']}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              ),
+                              if (note.isNotEmpty)
+                                Text(
+                                  note,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 10.5, color: mutedColor.withOpacity(0.85)),
+                                ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            Text(
+                              '${isReceipt ? '+' : '-'}\$${amt.toStringAsFixed(2)}',
+                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: color),
+                            ),
+                            Text(
+                              isReceipt ? 'سند قبض' : 'سند صرف',
+                              style: TextStyle(color: mutedColor, fontSize: 10, fontWeight: FontWeight.bold),
+                            ),
+                          ],
+                        ),
+                        IconButton(
+                          constraints: const BoxConstraints(),
+                          padding: const EdgeInsets.only(right: 6),
+                          icon: Icon(Icons.delete_outline_rounded, color: mutedColor, size: 19),
+                          tooltip: 'حذف السند',
+                          onPressed: () => _deleteVoucher(v['id'] as int),
+                        ),
+                      ],
+                    ),
+                  );
+                }),
             ],
-          )
-        else ...[
-          formPanel,
-          const SizedBox(height: 16),
-          historyPanel,
-        ],
+          ),
+        ),
       ],
     );
   }
 
-  Widget _typeSelector(String type, IconData icon, Color color) {
-    final active = _voucherType == type;
-    return InkWell(
-      onTap: () => setState(() => _voucherType = type),
-      borderRadius: BorderRadius.circular(12),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(vertical: 12),
-        decoration: BoxDecoration(
-          color: active ? color : AppTheme.canvasBg,
-          borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: active ? color : AppTheme.borderLight),
-        ),
-        child: Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Icon(icon, size: 17, color: active ? Colors.white : color),
-            const SizedBox(width: 6),
-            Text(type, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: active ? Colors.white : AppTheme.textDark)),
-          ],
-        ),
-      ),
-    );
-  }
+  Widget _statCard(String title, String value, IconData icon, Color color, bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
 
-  Widget _filterChip(String label) {
-    final active = _filterType == label;
-    return InkWell(
-      onTap: () => setState(() => _filterType = label),
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-        decoration: BoxDecoration(
-          color: active ? AppTheme.primaryTeal : AppTheme.canvasBg,
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: active ? AppTheme.primaryTeal : AppTheme.borderLight),
-        ),
-        child: Text(label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : AppTheme.textMuted)),
-      ),
-    );
-  }
-
-  Widget _statCard(String title, String value, IconData icon, Color color) {
     return Container(
-      padding: const EdgeInsets.all(16),
-      decoration: AppTheme.cardDecoration(),
+      padding: EdgeInsets.all(isWide ? 14 : 10),
+      decoration: AppTheme.cardDecoration(dark: isDark),
       child: Row(
         children: [
           Container(
-            padding: const EdgeInsets.all(10),
-            decoration: BoxDecoration(color: color.withOpacity(0.12), borderRadius: BorderRadius.circular(12)),
-            child: Icon(icon, color: color, size: 22),
+            padding: EdgeInsets.all(isWide ? 10 : 8),
+            decoration: BoxDecoration(
+              color: color.withOpacity(isDark ? 0.22 : 0.12),
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: Icon(icon, color: color, size: isWide ? 22 : 19),
           ),
-          const SizedBox(width: 12),
+          const SizedBox(width: 8),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Text(title, style: const TextStyle(fontSize: 11.5, color: AppTheme.textMuted, fontWeight: FontWeight.bold)),
-                Text(value, style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: color)),
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: isWide ? 11 : 10, color: mutedColor, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    value,
+                    style: TextStyle(fontSize: isWide ? 18 : 16, fontWeight: FontWeight.w800, color: titleColor),
+                  ),
+                ),
               ],
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _filterChip(String label, int index, Color color, bool isDark) {
+    final active = _filterType == index;
+    return InkWell(
+      onTap: () => setState(() => _filterType = index),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? color : (isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(
+            color: active ? color : (isDark ? AppTheme.darkBorder : AppTheme.borderLight),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 11.5,
+            fontWeight: FontWeight.bold,
+            color: active ? Colors.white : (isDark ? AppTheme.darkTextMuted : AppTheme.textMuted),
+          ),
+        ),
       ),
     );
   }
