@@ -64,6 +64,31 @@ jobs:
           echo "Using project directory: $APP_DIR"
           echo "dir=$APP_DIR" >> "$GITHUB_OUTPUT"
 
+      - name: Ensure Android platform folder exists
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
+            echo "android/app/build.gradle not found — generating Android files..."
+            PKG_NAME=$(grep -E '^name:' pubspec.yaml | head -n1 | sed -E 's/^name:[[:space:]]*//' | tr -d "\"' \r\n")
+            if [ -z "$PKG_NAME" ]; then
+              PKG_NAME="onyx_nebras_erp"
+            fi
+            rm -rf /tmp/tpl_android
+            flutter create --org com.nebrassoft --project-name "$PKG_NAME" --platforms=android /tmp/tpl_android
+            mkdir -p android
+            rsync -a --ignore-existing /tmp/tpl_android/android/ android/
+            rm -rf /tmp/tpl_android
+          fi
+
+          if [ -f "android/app/build.gradle.kts" ]; then
+            sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*(flutter\.compileSdkVersion|[0-9]+)/compileSdk = 36/g' android/app/build.gradle.kts
+          elif [ -f "android/app/build.gradle" ]; then
+            sed -i -E 's/(compileSdk|compileSdkVersion)[[:space:]]*=?[[:space:]]*(flutter\.compileSdkVersion|[0-9]+)/compileSdk = 36/g' android/app/build.gradle
+          fi
+
+          ls -la android/app
+
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
@@ -117,6 +142,25 @@ jobs:
 
       - name: Enable Windows desktop
         run: flutter config --enable-windows-desktop
+
+      - name: Ensure Windows platform folder exists
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "windows/CMakeLists.txt")) {
+            Write-Host "windows/ folder missing — generating Windows runner files..."
+            $nameLine = Get-Content "pubspec.yaml" | Where-Object { $_ -match '^name:' } | Select-Object -First 1
+            $pkgName = if ($nameLine) { ($nameLine -replace '^name:\s*', '').Trim(" `"'`r`n") } else { "onyx_nebras_erp" }
+            $tpl = Join-Path $env:RUNNER_TEMP "tpl_windows"
+            if (Test-Path $tpl) { Remove-Item -Recurse -Force $tpl }
+            flutter create --org com.nebrassoft --project-name $pkgName --platforms=windows $tpl
+            if (-not (Test-Path "windows")) {
+              Move-Item -Path (Join-Path $tpl "windows") -Destination "windows"
+            } else {
+              Copy-Item -Path (Join-Path $tpl "windows\*") -Destination "windows" -Recurse -Force
+            }
+            Remove-Item -Recurse -Force $tpl
+          }
 
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
