@@ -108,14 +108,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _loadDashboardStats();
   }
 
-  /// التحقق الصارم من صلاحية المستخدم للقسم (الافتراضي: منع لغير المدير)
+  /// التحقق الصارم من صلاحية المستخدم للقسم (الافتراضي: منع لغير المدير العام)
   bool _hasPermission(int index) {
     if (index == 0) return true; // الرئيسية متاحة دائماً
 
-    final role = '${widget.currentUser['role'] ?? ''}'.toLowerCase();
-    final uname = '${widget.currentUser['username'] ?? ''}'.toLowerCase();
-    // المدير العام فقط يملك جميع الصلاحيات تلقائياً
-    if (role.contains('مدير') || role.contains('admin') || uname == 'admin') {
+    final role = '${widget.currentUser['role'] ?? ''}'.trim().toLowerCase();
+    final uname = '${widget.currentUser['username'] ?? ''}'.trim().toLowerCase();
+    // المدير العام فقط (أو حساب admin الرئيسي) يملك جميع الصلاحيات تلقائياً
+    if (role == 'مدير عام' || role == 'admin' || uname == 'admin') {
       return true;
     }
 
