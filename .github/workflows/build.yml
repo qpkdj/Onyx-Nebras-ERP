@@ -10,9 +10,14 @@ on:
         required: false
         default: ''
       target:
-        description: 'هدف البناء: all أو android أو windows'
+        description: 'هدف البناء'
         required: false
+        type: choice
         default: 'all'
+        options:
+          - all
+          - android
+          - windows
 
 permissions:
   contents: read
@@ -49,8 +54,9 @@ jobs:
       - name: Resolve project directory
         id: proj
         shell: bash
+        env:
+          CUSTOM_DIR: ${{ github.event.inputs.app_dir }}
         run: |
-          CUSTOM_DIR="${{ github.event.inputs.app_dir }}"
           if [ -n "$CUSTOM_DIR" ] && [ -f "$CUSTOM_DIR/pubspec.yaml" ]; then
             APP_DIR="$CUSTOM_DIR"
           elif [ -f "pubspec.yaml" ]; then
@@ -109,9 +115,12 @@ jobs:
           echo "Applying Android icon from: $ICON_SRC"
           PY_BIN="python3"
           if ! python3 -c "import PIL" >/dev/null 2>&1; then
-            python3 -m venv /tmp/icon_venv
-            /tmp/icon_venv/bin/pip install --quiet pillow
-            PY_BIN="/tmp/icon_venv/bin/python"
+            if python3 -m venv /tmp/icon_venv && /tmp/icon_venv/bin/pip install --quiet pillow; then
+              PY_BIN="/tmp/icon_venv/bin/python"
+            else
+              echo "::warning::Could not install Pillow to resize Android icon. Keeping default icon."
+              exit 0
+            fi
           fi
 
           ICON_SRC="$ICON_SRC" "$PY_BIN" - <<'PY'
@@ -178,10 +187,11 @@ jobs:
       - name: Resolve project directory
         id: proj
         shell: pwsh
+        env:
+          CUSTOM_DIR: ${{ github.event.inputs.app_dir }}
         run: |
-          $customDir = "${{ github.event.inputs.app_dir }}"
-          if (-not [string]::IsNullOrWhiteSpace($customDir) -and (Test-Path "$customDir/pubspec.yaml")) {
-            $appDir = $customDir
+          if (-not [string]::IsNullOrWhiteSpace($env:CUSTOM_DIR) -and (Test-Path "$env:CUSTOM_DIR/pubspec.yaml")) {
+            $appDir = $env:CUSTOM_DIR
           } elseif (Test-Path "pubspec.yaml") {
             $appDir = "."
           } elseif (Test-Path "apps/1_onyx_nebras_erp/pubspec.yaml") {
@@ -208,10 +218,9 @@ jobs:
             if (Test-Path $tpl) { Remove-Item -Recurse -Force $tpl }
             flutter create --org com.nebrassoft --project-name $pkgName --platforms=windows $tpl
             if (-not (Test-Path "windows")) {
-              Move-Item -Path (Join-Path $tpl "windows") -Destination "windows"
-            } else {
-              Copy-Item -Path (Join-Path $tpl "windows\*") -Destination "windows" -Recurse -Force
+              New-Item -ItemType Directory -Force -Path "windows" | Out-Null
             }
+            Copy-Item -Path (Join-Path $tpl "windows\*") -Destination "windows" -Recurse -Force
             Remove-Item -Recurse -Force $tpl
           }
 
@@ -233,13 +242,28 @@ jobs:
             exit 0
           }
 
-          Write-Host "Applying Windows icon from: $iconSrc"
           $outIco = "windows/runner/resources/app_icon.ico"
           New-Item -ItemType Directory -Force -Path (Split-Path $outIco) | Out-Null
+
+          if ($iconSrc.ToLower().EndsWith(".ico")) {
+            Copy-Item -Path $iconSrc -Destination $outIco -Force
+            Write-Host "Copied existing ICO directly to $outIco"
+            exit 0
+          }
+
+          Write-Host "Applying Windows icon from: $iconSrc"
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            Write-Warning "Python not found. Keeping default Windows icon."
+            exit 0
+          }
 
           python -c "import PIL" 2>$null
           if ($LASTEXITCODE -ne 0) {
             python -m pip install --quiet pillow
+            if ($LASTEXITCODE -ne 0) {
+              Write-Warning "Could not install Pillow. Keeping default Windows icon."
+              exit 0
+            }
           }
 
           $env:ICON_SRC = $iconSrc
@@ -275,16 +299,18 @@ jobs:
 
       - name: Package Windows Release ZIP
         shell: pwsh
+        env:
+          APP_DIR: ${{ steps.proj.outputs.dir }}
         run: |
-          $outDir = "${{ steps.proj.outputs.dir }}/build/windows/x64/runner/Release"
+          $outDir = Join-Path $env:APP_DIR "build\windows\x64\runner\Release"
           if (-not (Test-Path $outDir)) {
-            $outDir = "${{ steps.proj.outputs.dir }}/build/windows/runner/Release"
+            $outDir = Join-Path $env:APP_DIR "build\windows\runner\Release"
           }
           if (-not (Test-Path $outDir)) {
             Write-Error "Windows Release output folder not found."
             exit 1
           }
-          Compress-Archive -Path "$outDir\*" -DestinationPath "onyx-nebras-windows-release.zip" -Force
+          Compress-Archive -Path (Join-Path $outDir "*") -DestinationPath "onyx-nebras-windows-release.zip" -Force
 
       - name: Upload Windows ZIP artifact
         uses: actions/upload-artifact@v4
