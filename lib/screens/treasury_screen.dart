@@ -1,13 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import '../theme/app_theme.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 import '../database/db_helper.dart';
+import '../theme/app_theme.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
 
 class TreasuryScreen extends StatefulWidget {
   const TreasuryScreen({super.key});
@@ -19,6 +26,11 @@ class TreasuryScreen extends StatefulWidget {
 class _TreasuryScreenState extends State<TreasuryScreen> {
   final _voucherSearchCtrl = TextEditingController();
   final _checkSearchCtrl = TextEditingController();
+
+  static pw.Font? _pdfRegularFont;
+  static pw.Font? _pdfBoldFont;
+  static bool _pdfFontsChecked = false;
+  static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
 
   int _activeTab = 0; // 0: الحسابات، 1: السندات، 2: الشيكات، 3: إقفال الصندوق
   bool _loading = true;
@@ -62,6 +74,35 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
     super.dispose();
   }
 
+  static Future<void> _loadPdfFontsIfAvailable() async {
+    if (_pdfFontsChecked) return;
+    _pdfFontsChecked = true;
+
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      _pdfRegularFont = pw.Font.ttf(regData);
+    } catch (_) {
+      _pdfRegularFont = null;
+    }
+
+    try {
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      _pdfBoldFont = pw.Font.ttf(boldData);
+    } catch (_) {
+      _pdfBoldFont = _pdfRegularFont;
+    }
+  }
+
+  static pw.TextDirection _textDir(
+    String text, {
+    required bool hasArabicFont,
+  }) {
+    if (hasArabicFont && _arabicRegex.hasMatch(text)) {
+      return pw.TextDirection.rtl;
+    }
+    return pw.TextDirection.ltr;
+  }
+
   _JsonMap _toMap(dynamic raw) {
     if (raw is Map) {
       return _JsonMap.from(raw);
@@ -99,13 +140,26 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
     final now = DateTime.now();
     final m = now.month.toString().padLeft(2, '0');
     final d = now.day.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
+    final suffix =
+        (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
     return '$prefix-${now.year}$m$d-$suffix';
   }
 
   String _pdfSafeText(String raw, String fallback) {
     final cleaned = raw.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
     return cleaned.isEmpty ? fallback : cleaned;
+  }
+
+  String _pdfDisplayText(
+    String raw,
+    String fallback, {
+    required bool hasArabicFont,
+  }) {
+    final trimmed = raw.trim();
+    if (hasArabicFont) {
+      return trimmed.isEmpty ? fallback : trimmed;
+    }
+    return _pdfSafeText(trimmed, fallback);
   }
 
   String _safeBarcode(String raw, String fallback) {
@@ -116,7 +170,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
   }
 
   Future<void> _ensureColumn(
-    dynamic db,
+    DatabaseExecutor db,
     String table,
     String colName,
     String definition,
@@ -136,7 +190,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
     }
   }
 
-  Future<void> _ensureTreasuryTables(dynamic db) async {
+  Future<void> _ensureTreasuryTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS treasury_accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -203,24 +257,54 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       )
     ''');
 
-    await _ensureColumn(db, 'treasury_accounts', 'account_no', "TEXT DEFAULT ''");
-    await _ensureColumn(db, 'treasury_accounts', 'currency', "TEXT DEFAULT 'USD'");
+    await _ensureColumn(
+      db,
+      'treasury_accounts',
+      'account_no',
+      "TEXT DEFAULT ''",
+    );
+    await _ensureColumn(
+      db,
+      'treasury_accounts',
+      'currency',
+      "TEXT DEFAULT 'USD'",
+    );
     await _ensureColumn(db, 'treasury_accounts', 'notes', "TEXT DEFAULT ''");
     await _ensureColumn(db, 'treasury_vouchers', 'to_account_id', 'INTEGER');
-    await _ensureColumn(db, 'treasury_vouchers', 'to_account_name', "TEXT DEFAULT ''");
-    await _ensureColumn(db, 'treasury_vouchers', 'reference_no', "TEXT DEFAULT ''");
+    await _ensureColumn(
+      db,
+      'treasury_vouchers',
+      'to_account_name',
+      "TEXT DEFAULT ''",
+    );
+    await _ensureColumn(
+      db,
+      'treasury_vouchers',
+      'reference_no',
+      "TEXT DEFAULT ''",
+    );
     await _ensureColumn(db, 'treasury_checks', 'account_id', 'INTEGER');
-    await _ensureColumn(db, 'treasury_checks', 'account_name', "TEXT DEFAULT ''");
-    await _ensureColumn(db, 'treasury_closures', 'closed_by', "TEXT DEFAULT ''");
+    await _ensureColumn(
+      db,
+      'treasury_checks',
+      'account_name',
+      "TEXT DEFAULT ''",
+    );
+    await _ensureColumn(
+      db,
+      'treasury_closures',
+      'closed_by',
+      "TEXT DEFAULT ''",
+    );
 
-    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM treasury_accounts');
-    final count = countRes.isEmpty
-        ? 0
-        : ((_toMap(countRes.first)['c'] as num?)?.toInt() ?? 0);
+    final countRes =
+        await db.rawQuery('SELECT COUNT(*) as c FROM treasury_accounts');
+    final count =
+        countRes.isEmpty ? 0 : _toInt(_toMap(countRes.first)['c']);
 
     if (count == 0) {
       final now = _formatNow();
-      final SqlRow mainCash = {
+      final _SqlRow mainCash = {
         'name': 'الخزينة الرئيسية',
         'account_type': 'خزينة نقدية',
         'account_no': 'CASH-01',
@@ -229,7 +313,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         'notes': 'الصندوق النقدي الافتراضي للنظام',
         'created_at': now,
       };
-      final SqlRow mainBank = {
+      final _SqlRow mainBank = {
         'name': 'الحساب البنكي الرئيسي',
         'account_type': 'حساب بنكي',
         'account_no': 'BANK-01',
@@ -248,10 +332,13 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       final db = await DbHelper.instance.database;
       await _ensureTreasuryTables(db);
 
-      final rawAccounts = await db.query('treasury_accounts', orderBy: 'id ASC');
-      final rawVouchers = await db.query('treasury_vouchers', orderBy: 'id DESC');
+      final rawAccounts =
+          await db.query('treasury_accounts', orderBy: 'id ASC');
+      final rawVouchers =
+          await db.query('treasury_vouchers', orderBy: 'id DESC');
       final rawChecks = await db.query('treasury_checks', orderBy: 'id DESC');
-      final rawClosures = await db.query('treasury_closures', orderBy: 'id DESC');
+      final rawClosures =
+          await db.query('treasury_closures', orderBy: 'id DESC');
 
       final List<_JsonMap> accounts = [];
       for (final r in rawAccounts) {
@@ -332,7 +419,9 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         return false;
       }
       if (q.isEmpty) return true;
-      final hay = '${v['voucher_no'] ?? ''} ${v['party_name'] ?? ''} ${v['account_name'] ?? ''} ${v['to_account_name'] ?? ''} ${v['note'] ?? ''} ${v['reference_no'] ?? ''}'.toLowerCase();
+      final hay =
+          '${v['voucher_no'] ?? ''} ${v['party_name'] ?? ''} ${v['account_name'] ?? ''} ${v['to_account_name'] ?? ''} ${v['note'] ?? ''} ${v['reference_no'] ?? ''}'
+              .toLowerCase();
       return hay.contains(q);
     }).toList();
   }
@@ -345,7 +434,9 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         return false;
       }
       if (q.isEmpty) return true;
-      final hay = '${c['check_no'] ?? ''} ${c['party_name'] ?? ''} ${c['bank_name'] ?? ''} ${c['account_name'] ?? ''} ${c['note'] ?? ''}'.toLowerCase();
+      final hay =
+          '${c['check_no'] ?? ''} ${c['party_name'] ?? ''} ${c['bank_name'] ?? ''} ${c['account_name'] ?? ''} ${c['note'] ?? ''}'
+              .toLowerCase();
       return hay.contains(q);
     }).toList();
   }
@@ -356,7 +447,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       barrierDismissible: false,
       builder: (ctx) => _AccountFormDialog(existing: existing),
     );
-    if (saved == true) {
+    if (saved == true && mounted) {
       await _loadAll();
       _showSnack(
         existing == null
@@ -368,8 +459,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _deleteAccount(_JsonMap acc) async {
     if (_accounts.length <= 1) {
-      _showSnack('يجب الإبقاء على خزينة أو حساب بنكي واحد على الأقل',
-          isError: true);
+      _showSnack(
+        'يجب الإبقاء على خزينة أو حساب بنكي واحد على الأقل',
+        isError: true,
+      );
       return;
     }
 
@@ -401,10 +494,15 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('treasury_accounts', where: 'id = ?', whereArgs: [acc['id']]);
+      await db.delete(
+        'treasury_accounts',
+        where: 'id = ?',
+        whereArgs: [acc['id']],
+      );
+      if (!mounted) return;
       await _loadAll();
       _showSnack('تم حذف الحساب بنجاح');
     } catch (e) {
@@ -430,7 +528,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         initialType: initialType,
       ),
     );
-    if (saved == true) {
+    if (saved == true && mounted) {
       await _loadAll();
       _showSnack('تم حفظ السند المالي وتحديث الأرصدة بنجاح');
     }
@@ -438,7 +536,6 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _deleteVoucher(_JsonMap voucher) async {
     final voucherNo = '${voucher['voucher_no'] ?? ''}';
-    final type = '${voucher['voucher_type'] ?? ''}';
     final amount = _toDouble(voucher['amount']);
 
     final confirmed = await showDialog<bool>(
@@ -468,13 +565,29 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     try {
       final db = await DbHelper.instance.database;
+      bool missingVoucher = false;
+
       await db.transaction((txn) async {
-        final accId = voucher['account_id'];
-        final toAccId = voucher['to_account_id'];
+        final vRows = await txn.query(
+          'treasury_vouchers',
+          where: 'id = ?',
+          whereArgs: [voucher['id']],
+          limit: 1,
+        );
+        if (vRows.isEmpty) {
+          missingVoucher = true;
+          return;
+        }
+
+        final vData = _toMap(vRows.first);
+        final vType = '${vData['voucher_type'] ?? ''}';
+        final vAmount = _toDouble(vData['amount']);
+        final accId = vData['account_id'];
+        final toAccId = vData['to_account_id'];
 
         if (accId != null) {
           final rows = await txn.query(
@@ -486,12 +599,12 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           if (rows.isNotEmpty) {
             final curBal = _toDouble(rows.first['balance']);
             double nextBal = curBal;
-            if (type == 'قبض') {
-              nextBal = curBal - amount;
-            } else if (type == 'صرف' || type == 'تحويل') {
-              nextBal = curBal + amount;
+            if (vType == 'قبض') {
+              nextBal = curBal - vAmount;
+            } else if (vType == 'صرف' || vType == 'تحويل') {
+              nextBal = curBal + vAmount;
             }
-            final SqlRow upd = {'balance': nextBal};
+            final _SqlRow upd = {'balance': nextBal};
             await txn.update(
               'treasury_accounts',
               upd,
@@ -501,7 +614,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           }
         }
 
-        if (type == 'تحويل' && toAccId != null) {
+        if (vType == 'تحويل' && toAccId != null) {
           final rows = await txn.query(
             'treasury_accounts',
             where: 'id = ?',
@@ -510,7 +623,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           );
           if (rows.isNotEmpty) {
             final curBal = _toDouble(rows.first['balance']);
-            final SqlRow upd = {'balance': curBal - amount};
+            final _SqlRow upd = {'balance': curBal - vAmount};
             await txn.update(
               'treasury_accounts',
               upd,
@@ -527,7 +640,12 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         );
       });
 
+      if (!mounted) return;
       await _loadAll();
+      if (missingVoucher) {
+        _showSnack('هذا السند محذوف مسبقاً', isError: true);
+        return;
+      }
       _showSnack('تم حذف السند وعكس الأثر المالي بنجاح');
     } catch (e) {
       _showSnack('تعذر حذف السند: $e', isError: true);
@@ -544,7 +662,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       barrierDismissible: false,
       builder: (ctx) => _CheckFormDialog(accounts: _accounts),
     );
-    if (saved == true) {
+    if (saved == true && mounted) {
       await _loadAll();
       _showSnack('تم تسجيل الشيك بنجاح');
     }
@@ -552,11 +670,8 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _updateCheckStatus(_JsonMap check, String newStatus) async {
     final checkNo = '${check['check_no'] ?? ''}';
-    final checkType = '${check['check_type'] ?? 'وارد'}';
     final amount = _toDouble(check['amount']);
-    final accId = check['account_id'];
     final accName = '${check['account_name'] ?? ''}';
-    final party = '${check['party_name'] ?? ''}';
     final isSettlement = newStatus == 'محصّل' || newStatus == 'مصروف';
 
     final confirmed = await showDialog<bool>(
@@ -590,56 +705,88 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     try {
       final db = await DbHelper.instance.database;
       String? errMsg;
 
       await db.transaction((txn) async {
-        if (isSettlement && accId != null) {
+        final chkRows = await txn.query(
+          'treasury_checks',
+          where: 'id = ?',
+          whereArgs: [check['id']],
+          limit: 1,
+        );
+        if (chkRows.isEmpty) {
+          errMsg = 'سجل الشيك غير موجود (ربما تم حذفه)';
+          return;
+        }
+        final chk = _toMap(chkRows.first);
+        final currentStatus = '${chk['status'] ?? ''}';
+        if (currentStatus != 'تحت التحصيل') {
+          errMsg = 'تم تحديث حالة هذا الشيك مسبقاً إلى "$currentStatus"';
+          return;
+        }
+
+        final realCheckNo = '${chk['check_no'] ?? checkNo}';
+        final realCheckType = '${chk['check_type'] ?? 'وارد'}';
+        final realAmount = _toDouble(chk['amount']);
+        final realAccId = chk['account_id'];
+        final realAccName = '${chk['account_name'] ?? accName}';
+        final realParty = '${chk['party_name'] ?? ''}';
+
+        if (isSettlement) {
+          if (realAccId == null) {
+            errMsg = 'لا يوجد حساب مرتبط بهذا الشيك لتنفيذ $newStatus';
+            return;
+          }
           final rows = await txn.query(
             'treasury_accounts',
             where: 'id = ?',
-            whereArgs: [accId],
+            whereArgs: [realAccId],
             limit: 1,
           );
-          if (rows.isNotEmpty) {
-            final curBal = _toDouble(rows.first['balance']);
-            final realName = '${rows.first['name'] ?? accName}';
-            if (newStatus == 'مصروف' && amount > curBal) {
-              errMsg = 'الرصيد غير كافٍ في الحساب "$realName" لصرف الشيك';
-              return;
-            }
-            final nextBal =
-                newStatus == 'محصّل' ? curBal + amount : curBal - amount;
-            final SqlRow accUpd = {'balance': nextBal};
-            await txn.update(
-              'treasury_accounts',
-              accUpd,
-              where: 'id = ?',
-              whereArgs: [accId],
-            );
-
-            final SqlRow voucherRow = {
-              'voucher_no': _refCode(newStatus == 'محصّل' ? 'RCP' : 'PAY'),
-              'voucher_type': newStatus == 'محصّل' ? 'قبض' : 'صرف',
-              'account_id': accId,
-              'account_name': realName,
-              'to_account_id': null,
-              'to_account_name': '',
-              'party_name': party,
-              'amount': amount,
-              'payment_method': 'شيك',
-              'reference_no': checkNo,
-              'note': 'سند تلقائي نتيجة $newStatus شيك $checkType رقم $checkNo',
-              'date': _formatNow(),
-            };
-            await txn.insert('treasury_vouchers', voucherRow);
+          if (rows.isEmpty) {
+            errMsg = 'الحساب المرتبط بالشيك غير موجود (ربما تم حذفه)';
+            return;
           }
+          final curBal = _toDouble(rows.first['balance']);
+          final liveAccName = '${rows.first['name'] ?? realAccName}';
+          if (newStatus == 'مصروف' && realAmount > curBal) {
+            errMsg = 'الرصيد غير كافٍ في الحساب "$liveAccName" لصرف الشيك';
+            return;
+          }
+          final nextBal = newStatus == 'محصّل'
+              ? curBal + realAmount
+              : curBal - realAmount;
+          final _SqlRow accUpd = {'balance': nextBal};
+          await txn.update(
+            'treasury_accounts',
+            accUpd,
+            where: 'id = ?',
+            whereArgs: [realAccId],
+          );
+
+          final _SqlRow voucherRow = {
+            'voucher_no': _refCode(newStatus == 'محصّل' ? 'RCP' : 'PAY'),
+            'voucher_type': newStatus == 'محصّل' ? 'قبض' : 'صرف',
+            'account_id': realAccId,
+            'account_name': liveAccName,
+            'to_account_id': null,
+            'to_account_name': '',
+            'party_name': realParty,
+            'amount': realAmount,
+            'payment_method': 'شيك',
+            'reference_no': realCheckNo,
+            'note':
+                'سند تلقائي نتيجة $newStatus شيك $realCheckType رقم $realCheckNo',
+            'date': _formatNow(),
+          };
+          await txn.insert('treasury_vouchers', voucherRow);
         }
 
-        final SqlRow checkUpd = {'status': newStatus};
+        final _SqlRow checkUpd = {'status': newStatus};
         await txn.update(
           'treasury_checks',
           checkUpd,
@@ -648,8 +795,11 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         );
       });
 
-      if (errMsg != null) {
-        _showSnack(errMsg!, isError: true);
+      if (!mounted) return;
+      final msg = errMsg;
+      if (msg != null) {
+        await _loadAll();
+        _showSnack(msg, isError: true);
         return;
       }
 
@@ -687,10 +837,15 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         ),
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('treasury_checks', where: 'id = ?', whereArgs: [check['id']]);
+      await db.delete(
+        'treasury_checks',
+        where: 'id = ?',
+        whereArgs: [check['id']],
+      );
+      if (!mounted) return;
       await _loadAll();
       _showSnack('تم حذف سجل الشيك');
     } catch (e) {
@@ -700,8 +855,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _openClosureDialog() async {
     if (_accounts.isEmpty) {
-      _showSnack('أضف خزينة أو حساباً أولاً قبل تنفيذ إقفال الصندوق',
-          isError: true);
+      _showSnack(
+        'أضف خزينة أو حساباً أولاً قبل تنفيذ إقفال الصندوق',
+        isError: true,
+      );
       return;
     }
     final saved = await showDialog<bool>(
@@ -712,7 +869,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         vouchers: _vouchers,
       ),
     );
-    if (saved == true) {
+    if (saved == true && mounted) {
       await _loadAll();
       _showSnack('تم اعتماد إقفال الصندوق وحفظ التقرير بنجاح');
     }
@@ -743,10 +900,15 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         ),
       ),
     );
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('treasury_closures', where: 'id = ?', whereArgs: [cl['id']]);
+      await db.delete(
+        'treasury_closures',
+        where: 'id = ?',
+        whereArgs: [cl['id']],
+      );
+      if (!mounted) return;
       await _loadAll();
       _showSnack('تم حذف سجل الإقفال');
     } catch (e) {
@@ -756,6 +918,14 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _printVoucherPdf(_JsonMap v) async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
       final doc = pw.Document();
       final vNo = '${v['voucher_no'] ?? '-'}';
       final vType = '${v['voucher_type'] ?? ''}';
@@ -764,17 +934,42 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           : (vType == 'صرف' ? 'Payment Voucher' : 'Account Transfer Voucher');
       final date = '${v['date'] ?? '-'}';
       final amount = _toDouble(v['amount']);
-      final accName = _pdfSafeText('${v['account_name'] ?? ''}', 'Account');
-      final toName = _pdfSafeText('${v['to_account_name'] ?? ''}', 'Target Account');
-      final party = _pdfSafeText('${v['party_name'] ?? ''}', '-');
-      final method = _pdfSafeText('${v['payment_method'] ?? ''}', 'Cash');
-      final ref = _pdfSafeText('${v['reference_no'] ?? ''}', '-');
-      final note = _pdfSafeText('${v['note'] ?? ''}', '-');
+      final accName = _pdfDisplayText(
+        '${v['account_name'] ?? ''}',
+        'Account',
+        hasArabicFont: hasArabicFont,
+      );
+      final toName = _pdfDisplayText(
+        '${v['to_account_name'] ?? ''}',
+        'Target Account',
+        hasArabicFont: hasArabicFont,
+      );
+      final party = _pdfDisplayText(
+        '${v['party_name'] ?? ''}',
+        '-',
+        hasArabicFont: hasArabicFont,
+      );
+      final method = _pdfDisplayText(
+        '${v['payment_method'] ?? ''}',
+        'Cash',
+        hasArabicFont: hasArabicFont,
+      );
+      final ref = _pdfDisplayText(
+        '${v['reference_no'] ?? ''}',
+        '-',
+        hasArabicFont: hasArabicFont,
+      );
+      final note = _pdfDisplayText(
+        '${v['note'] ?? ''}',
+        '-',
+        hasArabicFont: hasArabicFont,
+      );
 
       doc.addPage(
         pw.Page(
           pageFormat: PdfPageFormat.a5,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) {
             return pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -795,19 +990,47 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                   ),
                 ),
                 pw.Divider(height: 18),
-                pw.Text('Voucher No: $vNo', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Voucher No: $vNo',
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 4),
-                pw.Text('Date: $date', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Date: $date',
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 4),
-                pw.Text('Account: $accName', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Account: $accName',
+                  textDirection: _textDir(accName, hasArabicFont: hasArabicFont),
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 if (vType == 'تحويل') ...[
                   pw.SizedBox(height: 4),
-                  pw.Text('To Account: $toName', style: const pw.TextStyle(fontSize: 10)),
+                  pw.Text(
+                    'To Account: $toName',
+                    textDirection: _textDir(
+                      toName,
+                      hasArabicFont: hasArabicFont,
+                    ),
+                    style: const pw.TextStyle(fontSize: 10),
+                  ),
                 ],
                 pw.SizedBox(height: 4),
-                pw.Text('Party: $party', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Party: $party',
+                  textDirection: _textDir(party, hasArabicFont: hasArabicFont),
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 4),
-                pw.Text('Method: $method   |   Ref: $ref', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Method: $method   |   Ref: $ref',
+                  textDirection: _textDir(
+                    '$method $ref',
+                    hasArabicFont: hasArabicFont,
+                  ),
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.Divider(height: 18),
                 pw.Text(
                   'Amount: \$${amount.toStringAsFixed(2)}',
@@ -817,7 +1040,11 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                   ),
                 ),
                 pw.SizedBox(height: 8),
-                pw.Text('Note: $note', style: const pw.TextStyle(fontSize: 9.5)),
+                pw.Text(
+                  'Note: $note',
+                  textDirection: _textDir(note, hasArabicFont: hasArabicFont),
+                  style: const pw.TextStyle(fontSize: 9.5),
+                ),
                 pw.SizedBox(height: 26),
                 pw.BarcodeWidget(
                   barcode: pw.Barcode.code128(),
@@ -834,6 +1061,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_voucher.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة السند: $e', isError: true);
@@ -842,11 +1070,27 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _printClosurePdf(_JsonMap cl) async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
       final doc = pw.Document();
       final cNo = '${cl['closure_no'] ?? '-'}';
       final date = '${cl['closure_date'] ?? '-'}';
-      final acc = _pdfSafeText('${cl['account_name'] ?? ''}', 'Cash Box');
-      final closedBy = _pdfSafeText('${cl['closed_by'] ?? ''}', '-');
+      final acc = _pdfDisplayText(
+        '${cl['account_name'] ?? ''}',
+        'Cash Box',
+        hasArabicFont: hasArabicFont,
+      );
+      final closedBy = _pdfDisplayText(
+        '${cl['closed_by'] ?? ''}',
+        '-',
+        hasArabicFont: hasArabicFont,
+      );
       final opening = _toDouble(cl['opening_balance']);
       final receipts = _toDouble(cl['total_receipts']);
       final payments = _toDouble(cl['total_payments']);
@@ -858,6 +1102,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         pw.Page(
           pageFormat: PdfPageFormat.roll80,
           margin: const pw.EdgeInsets.all(10),
+          theme: theme,
           build: (pw.Context ctx) {
             return pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.center,
@@ -876,14 +1121,30 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                 pw.Divider(),
                 _pdfPair('Closure No:', cNo),
                 _pdfPair('Date:', date),
-                _pdfPair('Account:', acc),
-                _pdfPair('Closed By:', closedBy),
+                _pdfPair(
+                  'Account:',
+                  acc,
+                  hasArabicFont: hasArabicFont,
+                ),
+                _pdfPair(
+                  'Closed By:',
+                  closedBy,
+                  hasArabicFont: hasArabicFont,
+                ),
                 pw.Divider(),
                 _pdfPair('Opening:', '\$${opening.toStringAsFixed(2)}'),
                 _pdfPair('Receipts (+):', '\$${receipts.toStringAsFixed(2)}'),
                 _pdfPair('Payments (-):', '\$${payments.toStringAsFixed(2)}'),
-                _pdfPair('Expected:', '\$${expected.toStringAsFixed(2)}', bold: true),
-                _pdfPair('Actual Count:', '\$${actual.toStringAsFixed(2)}', bold: true),
+                _pdfPair(
+                  'Expected:',
+                  '\$${expected.toStringAsFixed(2)}',
+                  bold: true,
+                ),
+                _pdfPair(
+                  'Actual Count:',
+                  '\$${actual.toStringAsFixed(2)}',
+                  bold: true,
+                ),
                 _pdfPair(
                   'Variance:',
                   '${variance >= 0 ? "+" : ""}\$${variance.toStringAsFixed(2)}',
@@ -905,6 +1166,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_closure.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة تقرير الإقفال: $e', isError: true);
@@ -913,6 +1175,14 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
   Future<void> _printTreasuryReportPdf() async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
       final doc = pw.Document();
       final List<pw.TableRow> accRows = [];
       accRows.add(
@@ -931,8 +1201,22 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         accRows.add(
           pw.TableRow(
             children: [
-              _pdfCell(_pdfSafeText('${a['name'] ?? ''}', 'Account #${a['id'] ?? ''}')),
-              _pdfCell(_pdfSafeText('${a['account_no'] ?? ''}', '-')),
+              _pdfCell(
+                _pdfDisplayText(
+                  '${a['name'] ?? ''}',
+                  'Account #${a['id'] ?? ''}',
+                  hasArabicFont: hasArabicFont,
+                ),
+                hasArabicFont: hasArabicFont,
+              ),
+              _pdfCell(
+                _pdfDisplayText(
+                  '${a['account_no'] ?? ''}',
+                  '-',
+                  hasArabicFont: hasArabicFont,
+                ),
+                hasArabicFont: hasArabicFont,
+              ),
               _pdfCell('${a['currency'] ?? 'USD'}'),
               _pdfCell('\$${_toDouble(a['balance']).toStringAsFixed(2)}'),
             ],
@@ -944,6 +1228,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         pw.MultiPage(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) {
             return [
               pw.Text(
@@ -976,13 +1261,19 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_treasury_summary.pdf',
       );
     } catch (e) {
       _showSnack('تعذر تصدير تقرير الخزينة PDF: $e', isError: true);
     }
   }
 
-  pw.Widget _pdfPair(String k, String v, {bool bold = false}) {
+  pw.Widget _pdfPair(
+    String k,
+    String v, {
+    bool bold = false,
+    bool hasArabicFont = false,
+  }) {
     return pw.Padding(
       padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
       child: pw.Row(
@@ -997,6 +1288,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           ),
           pw.Text(
             v,
+            textDirection: _textDir(v, hasArabicFont: hasArabicFont),
             style: pw.TextStyle(
               fontSize: 8,
               fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
@@ -1007,11 +1299,16 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
     );
   }
 
-  pw.Widget _pdfCell(String text, {bool bold = false}) {
+  pw.Widget _pdfCell(
+    String text, {
+    bool bold = false,
+    bool hasArabicFont = false,
+  }) {
     return pw.Padding(
       padding: const pw.EdgeInsets.all(6),
       child: pw.Text(
         text,
+        textDirection: _textDir(text, hasArabicFont: hasArabicFont),
         style: pw.TextStyle(
           fontSize: 9,
           fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
@@ -1098,13 +1395,37 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
             _buildTabSwitch(isDark, borderColor, mutedColor),
             const SizedBox(height: 12),
             if (_activeTab == 0)
-              _buildAccountsTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildAccountsTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else if (_activeTab == 1)
-              _buildVouchersTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildVouchersTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else if (_activeTab == 2)
-              _buildChecksTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildChecksTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else
-              _buildClosuresTab(isDark, isWide, titleColor, mutedColor, borderColor),
+              _buildClosuresTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              ),
           ],
         );
       },
@@ -1207,10 +1528,30 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
         spacing: 6,
         runSpacing: 6,
         children: [
-          _tabChip(0, 'الحسابات (${_accounts.length})', Icons.account_balance_outlined, mutedColor),
-          _tabChip(1, 'السندات (${_vouchers.length})', Icons.receipt_long_outlined, mutedColor),
-          _tabChip(2, 'الشيكات (${_checks.length})', Icons.fact_check_outlined, mutedColor),
-          _tabChip(3, 'الإقفالات (${_closures.length})', Icons.lock_clock_rounded, mutedColor),
+          _tabChip(
+            0,
+            'الحسابات (${_accounts.length})',
+            Icons.account_balance_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            1,
+            'السندات (${_vouchers.length})',
+            Icons.receipt_long_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            2,
+            'الشيكات (${_checks.length})',
+            Icons.fact_check_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            3,
+            'الإقفالات (${_closures.length})',
+            Icons.lock_clock_rounded,
+            mutedColor,
+          ),
         ],
       ),
     );
@@ -1287,17 +1628,29 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                 children: [
                   OutlinedButton.icon(
                     onPressed: () => _openVoucherDialog(initialType: 'قبض'),
-                    icon: const Icon(Icons.arrow_downward_rounded, size: 16, color: AppTheme.successGreen),
+                    icon: const Icon(
+                      Icons.arrow_downward_rounded,
+                      size: 16,
+                      color: AppTheme.successGreen,
+                    ),
                     label: const Text('سند قبض'),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _openVoucherDialog(initialType: 'صرف'),
-                    icon: const Icon(Icons.arrow_upward_rounded, size: 16, color: AppTheme.dangerRed),
+                    icon: const Icon(
+                      Icons.arrow_upward_rounded,
+                      size: 16,
+                      color: AppTheme.dangerRed,
+                    ),
                     label: const Text('سند صرف'),
                   ),
                   OutlinedButton.icon(
                     onPressed: () => _openVoucherDialog(initialType: 'تحويل'),
-                    icon: const Icon(Icons.swap_horiz_rounded, size: 16, color: AppTheme.primaryTeal),
+                    icon: const Icon(
+                      Icons.swap_horiz_rounded,
+                      size: 16,
+                      color: AppTheme.primaryTeal,
+                    ),
                     label: const Text('تحويل'),
                   ),
                 ],
@@ -1325,7 +1678,8 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
               final notes = '${acc['notes'] ?? ''}'.trim();
 
               final isBank = accType.contains('بنك');
-              final isCard = accType.contains('Visa') || accType.contains('نقطة بيع');
+              final isCard =
+                  accType.contains('Visa') || accType.contains('نقطة بيع');
               final iconData = isCard
                   ? Icons.credit_card_rounded
                   : (isBank
@@ -1350,7 +1704,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                       children: [
                         CircleAvatar(
                           radius: 19,
-                          backgroundColor: accent.withOpacity(0.16),
+                          backgroundColor: _tint(accent, 0.16),
                           child: Icon(iconData, color: accent, size: 20),
                         ),
                         const SizedBox(width: 10),
@@ -1372,7 +1726,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                 '$accType${accNo.isEmpty ? "" : "  •  $accNo"}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 11, color: mutedColor),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: mutedColor,
+                                ),
                               ),
                             ],
                           ),
@@ -1404,7 +1761,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                   notes,
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 10.5, color: mutedColor),
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    color: mutedColor,
+                                  ),
                                 ),
                             ],
                           ),
@@ -1414,7 +1774,8 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                           children: [
                             IconButton(
                               tooltip: 'تعديل الحساب',
-                              onPressed: () => _openAccountDialog(existing: acc),
+                              onPressed: () =>
+                                  _openAccountDialog(existing: acc),
                               icon: Icon(
                                 Icons.edit_outlined,
                                 size: 19,
@@ -1496,7 +1857,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                   return ChoiceChip(
                     label: Text(f, style: const TextStyle(fontSize: 11.5)),
                     selected: _voucherTypeFilter == f,
-                    selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                    selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                     onSelected: (_) => setState(() => _voucherTypeFilter = f),
                   );
                 }).toList(),
@@ -1519,7 +1880,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: list.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final v = list[idx];
                 final type = '${v['voucher_type'] ?? ''}';
@@ -1548,7 +1909,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                     children: [
                       CircleAvatar(
                         radius: 18,
-                        backgroundColor: col.withOpacity(0.15),
+                        backgroundColor: _tint(col, 0.15),
                         child: Icon(
                           isReceipt
                               ? Icons.arrow_downward_rounded
@@ -1580,7 +1941,11 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                   ),
                                 ),
                                 _badge(type, col, isDark),
-                                _badge('${v['payment_method'] ?? 'نقداً'}', AppTheme.primaryTeal, isDark),
+                                _badge(
+                                  '${v['payment_method'] ?? 'نقداً'}',
+                                  AppTheme.primaryTeal,
+                                  isDark,
+                                ),
                               ],
                             ),
                             const SizedBox(height: 2),
@@ -1588,14 +1953,20 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                               '${v['voucher_no'] ?? '-'}  •  ${v['date'] ?? '-'}  •  $accName',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
                             ),
                             if (note.isNotEmpty)
                               Text(
                                 note,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 11, color: mutedColor),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: mutedColor,
+                                ),
                               ),
                           ],
                         ),
@@ -1614,7 +1985,9 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                         icon: Icon(
                           Icons.print_rounded,
                           size: 19,
-                          color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
                         ),
                       ),
                       IconButton(
@@ -1687,7 +2060,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                   return ChoiceChip(
                     label: Text(st, style: const TextStyle(fontSize: 11)),
                     selected: _checkStatusFilter == st,
-                    selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                    selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                     onSelected: (_) => setState(() => _checkStatusFilter = st),
                   );
                 }).toList(),
@@ -1710,7 +2083,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: list.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final c = list[idx];
                 final checkNo = '${c['check_no'] ?? '-'}';
@@ -1741,7 +2114,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                         children: [
                           CircleAvatar(
                             radius: 18,
-                            backgroundColor: stColor.withOpacity(0.15),
+                            backgroundColor: _tint(stColor, 0.15),
                             child: Icon(
                               Icons.fact_check_rounded,
                               color: stColor,
@@ -1766,7 +2139,11 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                         color: titleColor,
                                       ),
                                     ),
-                                    _badge('شيك $checkType', AppTheme.primaryTeal, isDark),
+                                    _badge(
+                                      'شيك $checkType',
+                                      AppTheme.primaryTeal,
+                                      isDark,
+                                    ),
                                     _badge(status, stColor, isDark),
                                   ],
                                 ),
@@ -1775,7 +2152,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                   'رقم: $checkNo  •  ${c['bank_name'] ?? '-'}  •  استحقاق: ${c['due_date'] ?? '-'}',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 11, color: mutedColor),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: mutedColor,
+                                  ),
                                 ),
                               ],
                             ),
@@ -1824,7 +2204,8 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                   ),
                                 ),
                                 TextButton.icon(
-                                  onPressed: () => _updateCheckStatus(c, 'مرتجع'),
+                                  onPressed: () =>
+                                      _updateCheckStatus(c, 'مرتجع'),
                                   icon: const Icon(
                                     Icons.assignment_return_outlined,
                                     size: 16,
@@ -1839,7 +2220,8 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                                   ),
                                 ),
                                 TextButton.icon(
-                                  onPressed: () => _updateCheckStatus(c, 'ملغي'),
+                                  onPressed: () =>
+                                      _updateCheckStatus(c, 'ملغي'),
                                   icon: const Icon(
                                     Icons.cancel_outlined,
                                     size: 16,
@@ -1928,7 +2310,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _closures.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final cl = _closures[idx];
                 final expected = _toDouble(cl['expected_balance']);
@@ -1958,7 +2340,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                     children: [
                       CircleAvatar(
                         radius: 18,
-                        backgroundColor: varColor.withOpacity(0.15),
+                        backgroundColor: _tint(varColor, 0.15),
                         child: Icon(
                           Icons.lock_clock_rounded,
                           color: varColor,
@@ -1989,7 +2371,10 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                               '${cl['closure_no'] ?? '-'}  •  ${cl['closure_date'] ?? '-'}  •  المسؤول: ${cl['closed_by'] ?? '-'}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
                             ),
                             Text(
                               'المتوقع: \$${expected.toStringAsFixed(2)}  •  الفعلي: \$${actual.toStringAsFixed(2)}',
@@ -2004,7 +2389,9 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
                         icon: Icon(
                           Icons.print_rounded,
                           size: 19,
-                          color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
                         ),
                       ),
                       IconButton(
@@ -2030,9 +2417,9 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withOpacity(isDark ? 0.22 : 0.12),
+        color: _tint(color, isDark ? 0.22 : 0.12),
         borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: color.withOpacity(0.4)),
+        border: Border.all(color: _tint(color, 0.4)),
       ),
       child: Text(
         text,
@@ -2063,7 +2450,7 @@ class _TreasuryScreenState extends State<TreasuryScreen> {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(icon, color: color, size: 19),
@@ -2173,8 +2560,8 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
       setState(() => _errorText = 'أدخل اسم الخزينة أو الحساب البنكي');
       return;
     }
-    if (bal == null || bal < 0) {
-      setState(() => _errorText = 'أدخل رصيداً صحيحاً غير سالب');
+    if (bal == null || !bal.isFinite || (!_isEditing && bal < 0)) {
+      setState(() => _errorText = 'أدخل رصيداً صحيحاً');
       return;
     }
 
@@ -2190,6 +2577,7 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
         where: 'LOWER(name) = LOWER(?)',
         whereArgs: [name],
       );
+      if (!mounted) return;
       if (dup.isNotEmpty) {
         if (!_isEditing || dup.first['id'] != widget.existing?['id']) {
           setState(() {
@@ -2203,7 +2591,7 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
       final now = DateTime.now();
       final m = now.month.toString().padLeft(2, '0');
       final d = now.day.toString().padLeft(2, '0');
-      final SqlRow values = {
+      final _SqlRow values = {
         'name': name,
         'account_type': _accountType,
         'account_no': _noCtrl.text.trim(),
@@ -2268,7 +2656,9 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
                 ],
                 TextField(
                   controller: _nameCtrl,
-                  decoration: const InputDecoration(labelText: 'اسم الحساب / الخزينة'),
+                  decoration: const InputDecoration(
+                    labelText: 'اسم الحساب / الخزينة',
+                  ),
                 ),
                 const SizedBox(height: 10),
                 InputDecorator(
@@ -2292,7 +2682,9 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
                       flex: 2,
                       child: TextField(
                         controller: _noCtrl,
-                        decoration: const InputDecoration(labelText: 'رقم الحساب / الرمز'),
+                        decoration: const InputDecoration(
+                          labelText: 'رقم الحساب / الرمز',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -2317,9 +2709,14 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _balCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                    signed: true,
+                  ),
                   decoration: InputDecoration(
-                    labelText: _isEditing ? 'الرصيد الحالي (\$)' : 'الرصيد الافتتاحي (\$)',
+                    labelText: _isEditing
+                        ? 'الرصيد الحالي (\$)'
+                        : 'الرصيد الافتتاحي (\$)',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -2410,8 +2807,8 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
 
   Future<void> _save() async {
     final amount = double.tryParse(_amountCtrl.text.trim()) ?? -1;
-    if (amount <= 0) {
-      setState(() => _errorText = 'أدخل مبلغاً أكبر من الصفر');
+    if (!amount.isFinite || amount <= 0) {
+      setState(() => _errorText = 'أدخل مبلغاً صحيحاً أكبر من الصفر');
       return;
     }
 
@@ -2428,7 +2825,8 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
 
     final srcAcc = widget.accounts[_accountIndex];
     final srcId = srcAcc['id'];
-    final toAcc = _voucherType == 'تحويل' ? widget.accounts[_toAccountIndex] : null;
+    final toAcc =
+        _voucherType == 'تحويل' ? widget.accounts[_toAccountIndex] : null;
     final toId = toAcc?['id'];
 
     final now = DateTime.now();
@@ -2436,7 +2834,8 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
     final d = now.day.toString().padLeft(2, '0');
     final h = now.hour.toString().padLeft(2, '0');
     final min = now.minute.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
+    final suffix =
+        (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
     final prefix = _voucherType == 'قبض'
         ? 'RCP'
         : (_voucherType == 'صرف' ? 'PAY' : 'TRF');
@@ -2466,13 +2865,16 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
         final srcBal = _toDouble(srcRows.first['balance']);
         final srcName = '${srcRows.first['name'] ?? ''}';
 
-        if ((_voucherType == 'صرف' || _voucherType == 'تحويل') && amount > srcBal) {
-          txError = 'الرصيد المتاح (\$${srcBal.toStringAsFixed(2)}) غير كافٍ في "$srcName"';
+        if ((_voucherType == 'صرف' || _voucherType == 'تحويل') &&
+            amount > srcBal) {
+          txError =
+              'الرصيد المتاح (\$${srcBal.toStringAsFixed(2)}) غير كافٍ في "$srcName"';
           return;
         }
 
-        final nextSrcBal = _voucherType == 'قبض' ? srcBal + amount : srcBal - amount;
-        final SqlRow srcUpd = {'balance': nextSrcBal};
+        final nextSrcBal =
+            _voucherType == 'قبض' ? srcBal + amount : srcBal - amount;
+        final _SqlRow srcUpd = {'balance': nextSrcBal};
         await txn.update(
           'treasury_accounts',
           srcUpd,
@@ -2494,7 +2896,7 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
           }
           final dstBal = _toDouble(dstRows.first['balance']);
           realToName = '${dstRows.first['name'] ?? ''}';
-          final SqlRow dstUpd = {'balance': dstBal + amount};
+          final _SqlRow dstUpd = {'balance': dstBal + amount};
           await txn.update(
             'treasury_accounts',
             dstUpd,
@@ -2503,7 +2905,7 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
           );
         }
 
-        final SqlRow vRow = {
+        final _SqlRow vRow = {
           'voucher_no': voucherNo,
           'voucher_type': _voucherType,
           'account_id': srcId,
@@ -2587,7 +2989,7 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
                     return ChoiceChip(
                       label: Text(t),
                       selected: _voucherType == t,
-                      selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                      selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                       onSelected: (_) => setState(() => _voucherType = t),
                     );
                   }).toList(),
@@ -2597,7 +2999,9 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
                   decoration: InputDecoration(
                     labelText: _voucherType == 'تحويل'
                         ? 'من حساب'
-                        : (_voucherType == 'قبض' ? 'إلى حساب / خزينة' : 'من حساب / خزينة'),
+                        : (_voucherType == 'قبض'
+                            ? 'إلى حساب / خزينة'
+                            : 'من حساب / خزينة'),
                   ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<int>(
@@ -2641,7 +3045,9 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(labelText: 'المبلغ (\$)'),
                 ),
                 const SizedBox(height: 10),
@@ -2662,12 +3068,16 @@ class _VoucherFormDialogState extends State<_VoucherFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _refCtrl,
-                  decoration: const InputDecoration(labelText: 'رقم مرجعي / إيصال (اختياري)'),
+                  decoration: const InputDecoration(
+                    labelText: 'رقم مرجعي / إيصال (اختياري)',
+                  ),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: _noteCtrl,
-                  decoration: const InputDecoration(labelText: 'البيان / ملاحظات'),
+                  decoration: const InputDecoration(
+                    labelText: 'البيان / ملاحظات',
+                  ),
                 ),
               ],
             ),
@@ -2742,13 +3152,20 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
   }
 
   Future<void> _pickDate(TextEditingController ctrl) async {
+    final first = DateTime(2020);
+    final last = DateTime(2040);
+    final parsed = DateTime.tryParse(ctrl.text.trim());
+    DateTime initial = parsed ?? DateTime.now();
+    if (initial.isBefore(first)) initial = first;
+    if (initial.isAfter(last)) initial = last;
+
     final picked = await showDatePicker(
       context: context,
-      initialDate: DateTime.now(),
-      firstDate: DateTime(2020),
-      lastDate: DateTime(2040),
+      initialDate: initial,
+      firstDate: first,
+      lastDate: last,
     );
-    if (picked != null) {
+    if (picked != null && mounted) {
       ctrl.text = _fmtDate(picked);
       setState(() {});
     }
@@ -2763,8 +3180,8 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
       setState(() => _errorText = 'أدخل رقم الشيك واسم الطرف');
       return;
     }
-    if (amount <= 0) {
-      setState(() => _errorText = 'أدخل قيمة شيك أكبر من الصفر');
+    if (!amount.isFinite || amount <= 0) {
+      setState(() => _errorText = 'أدخل قيمة شيك صحيحة أكبر من الصفر');
       return;
     }
 
@@ -2777,7 +3194,7 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
 
     try {
       final db = await DbHelper.instance.database;
-      final SqlRow row = {
+      final _SqlRow row = {
         'check_no': checkNo,
         'check_type': _checkType,
         'bank_name': _bankCtrl.text.trim(),
@@ -2841,13 +3258,13 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
                     ChoiceChip(
                       label: const Text('شيك وارد (تحصيل)'),
                       selected: _checkType == 'وارد',
-                      selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                      selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                       onSelected: (_) => setState(() => _checkType = 'وارد'),
                     ),
                     ChoiceChip(
                       label: const Text('شيك صادر (دفع)'),
                       selected: _checkType == 'صادر',
-                      selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                      selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                       onSelected: (_) => setState(() => _checkType = 'صادر'),
                     ),
                   ],
@@ -2861,7 +3278,9 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
                 TextField(
                   controller: _partyCtrl,
                   decoration: InputDecoration(
-                    labelText: _checkType == 'وارد' ? 'المستلم منه (الساحب)' : 'المستفيد',
+                    labelText: _checkType == 'وارد'
+                        ? 'المستلم منه (الساحب)'
+                        : 'المستفيد',
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -2872,12 +3291,16 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _amountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(labelText: 'المبلغ (\$)'),
                 ),
                 const SizedBox(height: 10),
                 InputDecorator(
-                  decoration: const InputDecoration(labelText: 'الحساب المرتبط عند التحصيل/الصرف'),
+                  decoration: const InputDecoration(
+                    labelText: 'الحساب المرتبط عند التحصيل/الصرف',
+                  ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<int>(
                       isExpanded: true,
@@ -2900,7 +3323,10 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
                         onTap: () => _pickDate(_issueCtrl),
                         decoration: const InputDecoration(
                           labelText: 'تاريخ الإصدار',
-                          suffixIcon: Icon(Icons.calendar_today_rounded, size: 17),
+                          suffixIcon: Icon(
+                            Icons.calendar_today_rounded,
+                            size: 17,
+                          ),
                         ),
                       ),
                     ),
@@ -2912,7 +3338,10 @@ class _CheckFormDialogState extends State<_CheckFormDialog> {
                         onTap: () => _pickDate(_dueCtrl),
                         decoration: const InputDecoration(
                           labelText: 'تاريخ الاستحقاق',
-                          suffixIcon: Icon(Icons.calendar_today_rounded, size: 17),
+                          suffixIcon: Icon(
+                            Icons.calendar_today_rounded,
+                            size: 17,
+                          ),
                         ),
                       ),
                     ),
@@ -3044,7 +3473,7 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
 
   Future<void> _save() async {
     final actual = double.tryParse(_actualCtrl.text.trim());
-    if (actual == null || actual < 0) {
+    if (actual == null || !actual.isFinite || actual < 0) {
       setState(() => _errorText = 'أدخل الرصيد الفعلي المجرد بشكل صحيح');
       return;
     }
@@ -3058,7 +3487,8 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
     final d = now.day.toString().padLeft(2, '0');
     final h = now.hour.toString().padLeft(2, '0');
     final min = now.minute.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
+    final suffix =
+        (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
     final closureNo = 'CLS-${now.year}$m$d-$suffix';
     final dateStr = '${now.year}-$m-$d $h:$min';
 
@@ -3070,7 +3500,7 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
     try {
       final db = await DbHelper.instance.database;
       await db.transaction((txn) async {
-        final SqlRow row = {
+        final _SqlRow row = {
           'closure_no': closureNo,
           'account_id': accId,
           'account_name': '${acc['name'] ?? ''}',
@@ -3087,7 +3517,7 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
         await txn.insert('treasury_closures', row);
 
         if (_syncBalance && accId != null) {
-          final SqlRow upd = {'balance': actual};
+          final _SqlRow upd = {'balance': actual};
           await txn.update(
             'treasury_accounts',
             upd,
@@ -3119,8 +3549,11 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
       );
     }).toList();
 
-    final parsedActual = double.tryParse(_actualCtrl.text.trim()) ?? _expectedBalance;
-    final variance = parsedActual - _expectedBalance;
+    final parsedActual = double.tryParse(_actualCtrl.text.trim());
+    final effectiveActual = (parsedActual != null && parsedActual.isFinite)
+        ? parsedActual
+        : _expectedBalance;
+    final variance = effectiveActual - _expectedBalance;
     final isMatched = variance.abs() < 0.005;
     final varColor = isMatched
         ? AppTheme.successGreen
@@ -3148,7 +3581,9 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
                   const SizedBox(height: 8),
                 ],
                 InputDecorator(
-                  decoration: const InputDecoration(labelText: 'الخزينة / الحساب'),
+                  decoration: const InputDecoration(
+                    labelText: 'الخزينة / الحساب',
+                  ),
                   child: DropdownButtonHideUnderline(
                     child: DropdownButton<int>(
                       isExpanded: true,
@@ -3171,16 +3606,29 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
                   width: double.infinity,
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: AppTheme.primaryTeal.withOpacity(0.08),
+                    color: _tint(AppTheme.primaryTeal, 0.08),
                     borderRadius: BorderRadius.circular(10),
                   ),
                   child: Column(
                     children: [
-                      _infoLine('الرصيد الافتتاحي لليوم', '\$${_openingBalance.toStringAsFixed(2)}'),
-                      _infoLine('مقبوضات اليوم (+)', '\$${_todayReceipts.toStringAsFixed(2)}'),
-                      _infoLine('مدفوعات اليوم (-)', '\$${_todayPayments.toStringAsFixed(2)}'),
+                      _infoLine(
+                        'الرصيد الافتتاحي لليوم',
+                        '\$${_openingBalance.toStringAsFixed(2)}',
+                      ),
+                      _infoLine(
+                        'مقبوضات اليوم (+)',
+                        '\$${_todayReceipts.toStringAsFixed(2)}',
+                      ),
+                      _infoLine(
+                        'مدفوعات اليوم (-)',
+                        '\$${_todayPayments.toStringAsFixed(2)}',
+                      ),
                       const Divider(height: 10),
-                      _infoLine('الرصيد الدفتري المتوقع', '\$${_expectedBalance.toStringAsFixed(2)}', bold: true),
+                      _infoLine(
+                        'الرصيد الدفتري المتوقع',
+                        '\$${_expectedBalance.toStringAsFixed(2)}',
+                        bold: true,
+                      ),
                     ],
                   ),
                 ),
@@ -3188,8 +3636,12 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
                 TextField(
                   controller: _actualCtrl,
                   onChanged: (_) => setState(() {}),
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'الرصيد الفعلي بعد الجرد (\$)'),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: const InputDecoration(
+                    labelText: 'الرصيد الفعلي بعد الجرد (\$)',
+                  ),
                 ),
                 const SizedBox(height: 6),
                 Align(
@@ -3208,12 +3660,16 @@ class _ClosureFormDialogState extends State<_ClosureFormDialog> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: _closedByCtrl,
-                  decoration: const InputDecoration(labelText: 'اسم المسؤول عن الإقفال'),
+                  decoration: const InputDecoration(
+                    labelText: 'اسم المسؤول عن الإقفال',
+                  ),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: _noteCtrl,
-                  decoration: const InputDecoration(labelText: 'ملاحظات الإقفال'),
+                  decoration: const InputDecoration(
+                    labelText: 'ملاحظات الإقفال',
+                  ),
                 ),
                 CheckboxListTile(
                   contentPadding: EdgeInsets.zero,
