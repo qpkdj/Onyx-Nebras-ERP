@@ -8,6 +8,7 @@ import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 import '../database/db_helper.dart';
 import '../theme/app_theme.dart';
 
@@ -16,6 +17,11 @@ typedef _StringMap = Map<String, String>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
 typedef _MapList = List<_JsonMap>;
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
 
 class SettingsScreen extends StatefulWidget {
   const SettingsScreen({super.key});
@@ -34,6 +40,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _invoiceFooterCtrl = TextEditingController();
   final _printCopiesCtrl = TextEditingController(text: '1');
   final _backupNoteCtrl = TextEditingController();
+
+  static pw.Font? _pdfRegularFont;
+  static pw.Font? _pdfBoldFont;
+  static bool _pdfFontsChecked = false;
+  static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
 
   int _activeTab = 0; // 0: المنشأة، 1: المظهر والطباعة، 2: النسخ الاحتياطي، 3: قاعدة البيانات
   bool _loading = true;
@@ -112,6 +123,40 @@ class _SettingsScreenState extends State<SettingsScreen> {
     _printCopiesCtrl.dispose();
     _backupNoteCtrl.dispose();
     super.dispose();
+  }
+
+  static Future<void> _loadPdfFontsIfAvailable() async {
+    if (_pdfFontsChecked) return;
+    _pdfFontsChecked = true;
+
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      _pdfRegularFont = pw.Font.ttf(regData);
+    } catch (_) {
+      _pdfRegularFont = null;
+    }
+
+    try {
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      _pdfBoldFont = pw.Font.ttf(boldData);
+    } catch (_) {
+      _pdfBoldFont = _pdfRegularFont;
+    }
+  }
+
+  static pw.TextDirection _textDir(
+    String text, {
+    required bool hasArabicFont,
+  }) {
+    if (hasArabicFont && _arabicRegex.hasMatch(text)) {
+      return pw.TextDirection.rtl;
+    }
+    return pw.TextDirection.ltr;
+  }
+
+  String _pathKey(String rawPath) {
+    final normalized = p.normalize(p.absolute(rawPath));
+    return Platform.isWindows ? normalized.toLowerCase() : normalized;
   }
 
   _JsonMap _toMap(dynamic raw) {
@@ -204,7 +249,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _ensureSettingsTables(dynamic db) async {
+  Future<void> _ensureSettingsTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS app_settings (
         key TEXT PRIMARY KEY,
@@ -233,7 +278,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return dir;
   }
 
-  Future<_ColumnSet> _getTableColumns(dynamic db, String tableName) async {
+  Future<_ColumnSet> _getTableColumns(
+    DatabaseExecutor db,
+    String tableName,
+  ) async {
     final _ColumnSet cols = {};
     try {
       final rows = await db.rawQuery('PRAGMA table_info($tableName)');
@@ -247,7 +295,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return cols;
   }
 
-  Future<_StringMap> _readSettingsValues(dynamic db) async {
+  Future<_StringMap> _readSettingsValues(DatabaseExecutor db) async {
     final _StringMap data = {};
 
     try {
@@ -271,8 +319,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       );
       if (existing.isNotEmpty) {
         final cols = await _getTableColumns(db, 'settings');
-        final keyCol = cols.contains('key') ? 'key' : (cols.contains('k') ? 'k' : '');
-        final valCol = cols.contains('value') ? 'value' : (cols.contains('v') ? 'v' : '');
+        final keyCol =
+            cols.contains('key') ? 'key' : (cols.contains('k') ? 'k' : '');
+        final valCol =
+            cols.contains('value') ? 'value' : (cols.contains('v') ? 'v' : '');
         if (keyCol.isNotEmpty && valCol.isNotEmpty) {
           final rows = await db.query('settings');
           for (final r in rows) {
@@ -304,7 +354,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return data;
   }
 
-  Future<_MapList> _loadBackupsList(dynamic db, Directory backupDir) async {
+  Future<_MapList> _loadBackupsList(
+    DatabaseExecutor db,
+    Directory backupDir,
+  ) async {
     final _JsonMap byPath = {};
 
     try {
@@ -328,7 +381,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           'note': '${m['note'] ?? ''}',
           'exists': exists,
         };
-        byPath[pathStr] = entry;
+        byPath[_pathKey(pathStr)] = entry;
       }
     } catch (_) {
       // الاستمرار بمسح المجلد الفعلي
@@ -341,7 +394,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           if (entity is! File) continue;
           final name = p.basename(entity.path);
           if (!name.toLowerCase().endsWith('.db')) continue;
-          if (byPath.containsKey(entity.path)) continue;
+          final key = _pathKey(entity.path);
+          if (byPath.containsKey(key)) continue;
           final stat = await entity.stat();
           final dt = stat.modified;
           final mStr = dt.month.toString().padLeft(2, '0');
@@ -357,7 +411,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             'note': 'ملف نسخة محفوظ في المجلد',
             'exists': true,
           };
-          byPath[entity.path] = extra;
+          byPath[key] = extra;
         }
       }
     } catch (_) {
@@ -372,7 +426,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return list;
   }
 
-  Future<_JsonMap> _loadTableCounts(dynamic db) async {
+  Future<_JsonMap> _loadTableCounts(DatabaseExecutor db) async {
     final _JsonMap counts = {};
     for (final tbl in _knownTables) {
       try {
@@ -417,8 +471,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _companyAddressCtrl.text = cfg['company_address'] ?? '';
         _taxNumberCtrl.text = cfg['tax_number'] ?? '';
         _taxRateCtrl.text = cfg['tax_rate'] ?? '0';
-        _invoiceHeaderCtrl.text = cfg['invoice_header'] ?? 'أهلاً بكم في أونكس نبراس ERP';
-        _invoiceFooterCtrl.text = cfg['invoice_footer'] ?? 'شكراً لتعاملكم معنا';
+        _invoiceHeaderCtrl.text =
+            cfg['invoice_header'] ?? 'أهلاً بكم في أونكس نبراس ERP';
+        _invoiceFooterCtrl.text =
+            cfg['invoice_footer'] ?? 'شكراً لتعاملكم معنا';
         _printCopiesCtrl.text = cfg['print_copies'] ?? '1';
 
         final cur = cfg['currency'] ?? 'USD';
@@ -474,7 +530,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'company_address': _companyAddressCtrl.text.trim(),
       'tax_number': _taxNumberCtrl.text.trim(),
       'currency': _currency,
-      'tax_rate': taxRate.toStringAsFixed(taxRate == taxRate.roundToDouble() ? 0 : 2),
+      'tax_rate':
+          taxRate.toStringAsFixed(taxRate == taxRate.roundToDouble() ? 0 : 2),
       'invoice_header': _invoiceHeaderCtrl.text.trim(),
       'invoice_footer': _invoiceFooterCtrl.text.trim(),
       'paper_size': _paperSize,
@@ -496,23 +553,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       final db = await DbHelper.instance.database;
       await _ensureSettingsTables(db);
-      for (final entry in payload.entries) {
-        final SqlRow row = {
-          'key': entry.key,
-          'value': entry.value,
-        };
-        await db.rawInsert(
-          'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
-          [row['key'], row['value']],
-        );
-      }
+      await db.transaction((txn) async {
+        for (final entry in payload.entries) {
+          final _SqlRow row = {
+            'key': entry.key,
+            'value': entry.value,
+          };
+          await txn.rawInsert(
+            'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
+            [row['key'], row['value']],
+          );
+        }
+      });
 
       try {
         await DbHelper.instance.saveSettingsMap(payload);
       } catch (_) {
-        await DbHelper.instance.saveSettingsMap({
-          'dark_mode': _isDarkMode ? '1' : '0',
-        });
+        try {
+          await DbHelper.instance.saveSettingsMap({
+            'dark_mode': _isDarkMode ? '1' : '0',
+          });
+        } catch (_) {
+          // تم الحفظ بالفعل في SharedPreferences وجدول app_settings
+        }
       }
 
       AppTheme.themeModeNotifier.value =
@@ -536,6 +599,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await DbHelper.instance.saveSettingsMap({
         'dark_mode': nextDark ? '1' : '0',
       });
+    } catch (_) {
+      // متابعة الحفظ في التفضيلات المحلية وapp_settings
+    }
+    try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('${_prefPrefix}dark_mode', nextDark ? '1' : '0');
       final db = await DbHelper.instance.database;
@@ -549,7 +616,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<String> _createBackupInternal({String note = '', bool silent = false}) async {
+  Future<String> _createBackupInternal({
+    String note = '',
+    bool silent = false,
+  }) async {
     final db = await DbHelper.instance.database;
     await _ensureSettingsTables(db);
 
@@ -571,7 +641,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     final dstFile = await srcFile.copy(dstPath);
     final size = await dstFile.length();
 
-    final SqlRow logRow = {
+    final _SqlRow logRow = {
       'file_name': fileName,
       'file_path': dstPath,
       'size_bytes': size,
@@ -623,7 +693,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       if (outputPath != null && outputPath.trim().isNotEmpty) {
         if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
-          await File(outputPath).writeAsBytes(bytes, flush: true);
+          if (_pathKey(outputPath) != _pathKey(src.path)) {
+            await File(outputPath).writeAsBytes(bytes, flush: true);
+          }
         }
         if (mounted) {
           _showSnack('تم تصدير النسخة الاحتياطية بنجاح');
@@ -674,29 +746,48 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     setState(() => _busyDb = true);
 
+    String? safetyBackupPath;
     try {
-      final headerBytes = await srcFile.readAsBytes();
-      if (!_isValidSqliteHeader(headerBytes)) {
+      final raf = await srcFile.open();
+      late final List<int> header;
+      try {
+        header = await raf.read(16);
+      } finally {
+        await raf.close();
+      }
+
+      if (!_isValidSqliteHeader(header)) {
         if (!mounted) return;
         setState(() => _busyDb = false);
         _showSnack('الملف المحدد ليس قاعدة بيانات SQLite صالحة', isError: true);
         return;
       }
 
-      await _createBackupInternal(
+      final db = await DbHelper.instance.database;
+      final targetPath = db.path;
+
+      if (_pathKey(backupPath) == _pathKey(targetPath)) {
+        if (!mounted) return;
+        setState(() => _busyDb = false);
+        _showSnack(
+          'لا يمكن استعادة قاعدة البيانات النشطة فوق نفسها، اختر ملف نسخة احتياطية مختلفاً',
+          isError: true,
+        );
+        return;
+      }
+
+      safetyBackupPath = await _createBackupInternal(
         note: 'نسخة أمان تلقائية قبل الاستعادة',
         silent: true,
       );
 
-      final db = await DbHelper.instance.database;
-      final targetPath = db.path;
       await db.close();
 
-      final sidecars = ['-wal', '-shm', '-journal'];
+      const sidecars = ['-wal', '-shm', '-journal'];
       for (final ext in sidecars) {
         final f = File('$targetPath$ext');
         if (await f.exists()) {
@@ -708,7 +799,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         }
       }
 
-      await File(targetPath).writeAsBytes(headerBytes, flush: true);
+      await srcFile.copy(targetPath);
 
       if (!mounted) return;
       setState(() => _busyDb = false);
@@ -749,7 +840,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() => _busyDb = false);
-      _showSnack('تعذر استعادة النسخة الاحتياطية: $e', isError: true);
+      final safetyHint = safetyBackupPath == null
+          ? ''
+          : ' (تم حفظ نسخة أمان في: ${p.basename(safetyBackupPath)})';
+      _showSnack(
+        'تعذر استعادة النسخة الاحتياطية: $e$safetyHint',
+        isError: true,
+      );
     }
   }
 
@@ -796,7 +893,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ),
     );
 
-    if (confirmed != true) return;
+    if (confirmed != true || !mounted) return;
 
     try {
       final f = File(pathStr);
@@ -817,6 +914,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           whereArgs: [pathStr],
         );
       }
+      if (!mounted) return;
       await _loadAll();
       _showSnack('تم حذف النسخة الاحتياطية');
     } catch (e) {
@@ -832,7 +930,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       String resultText = 'ok';
       if (rows.isNotEmpty) {
         final first = _toMap(rows.first);
-        resultText = '${first['integrity_check'] ?? first.values.first ?? 'ok'}';
+        final fallbackVal = first.values.isNotEmpty ? first.values.first : 'ok';
+        resultText = '${first['integrity_check'] ?? fallbackVal}';
       }
       final isOk = resultText.trim().toLowerCase() == 'ok';
       if (!mounted) return;
@@ -861,6 +960,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final db = await DbHelper.instance.database;
       await db.execute('VACUUM');
+      if (!mounted) return;
       await _loadAll();
       if (!mounted) return;
       setState(() => _busyDb = false);
@@ -874,33 +974,60 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _printTestReceipt() async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
       final doc = pw.Document();
       final PdfPageFormat fmt = _paperSize == '58mm'
           ? PdfPageFormat.roll57
           : (_paperSize == 'A4' ? PdfPageFormat.a4 : PdfPageFormat.roll80);
 
-      final company = _pdfSafeText(_companyNameCtrl.text, 'ONYX NEBRAS ERP');
-      final header = _pdfSafeText(_invoiceHeaderCtrl.text, 'Test Print Header');
-      final footer = _pdfSafeText(_invoiceFooterCtrl.text, 'Thank you!');
+      final rawCompany = _companyNameCtrl.text.trim().isEmpty
+          ? 'ONYX NEBRAS ERP'
+          : _companyNameCtrl.text.trim();
+      final rawHeader = _invoiceHeaderCtrl.text.trim().isEmpty
+          ? 'Test Print Header'
+          : _invoiceHeaderCtrl.text.trim();
+      final rawFooter = _invoiceFooterCtrl.text.trim().isEmpty
+          ? 'Thank you!'
+          : _invoiceFooterCtrl.text.trim();
+
+      final company =
+          hasArabicFont ? rawCompany : _pdfSafeText(rawCompany, 'ONYX NEBRAS ERP');
+      final header =
+          hasArabicFont ? rawHeader : _pdfSafeText(rawHeader, 'Test Print Header');
+      final footer =
+          hasArabicFont ? rawFooter : _pdfSafeText(rawFooter, 'Thank you!');
       final phone = _pdfSafeText(_companyPhoneCtrl.text, '-');
 
       doc.addPage(
         pw.Page(
           pageFormat: fmt,
           margin: const pw.EdgeInsets.all(10),
+          theme: theme,
           build: (pw.Context ctx) {
             return pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.center,
               children: [
                 pw.Text(
                   company,
+                  textDirection: _textDir(company, hasArabicFont: hasArabicFont),
                   style: pw.TextStyle(
                     fontSize: _paperSize == 'A4' ? 18 : 12,
                     fontWeight: pw.FontWeight.bold,
                   ),
                 ),
                 pw.SizedBox(height: 2),
-                pw.Text(header, style: const pw.TextStyle(fontSize: 8.5)),
+                pw.Text(
+                  header,
+                  textDirection: _textDir(header, hasArabicFont: hasArabicFont),
+                  style: const pw.TextStyle(fontSize: 8.5),
+                ),
                 pw.Text('Tel: $phone', style: const pw.TextStyle(fontSize: 8)),
                 pw.Divider(),
                 pw.Text(
@@ -934,7 +1061,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   ),
                 ],
                 pw.Divider(),
-                pw.Text(footer, style: const pw.TextStyle(fontSize: 8.5)),
+                pw.Text(
+                  footer,
+                  textDirection: _textDir(footer, hasArabicFont: hasArabicFont),
+                  style: const pw.TextStyle(fontSize: 8.5),
+                ),
               ],
             );
           },
@@ -943,6 +1074,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_test_receipt.pdf',
       );
     } catch (e) {
       _showSnack('تعذر تشغيل الطباعة التجريبية: $e', isError: true);
@@ -951,6 +1083,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _exportDiagnosticsPdf() async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
+      final integrityText = hasArabicFont
+          ? _integrityStatus
+          : _pdfSafeText(_integrityStatus, 'Not checked');
+
       final doc = pw.Document();
       final List<pw.TableRow> rows = [];
       rows.add(
@@ -978,6 +1122,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         pw.MultiPage(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) {
             return [
               pw.Text(
@@ -994,7 +1139,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               pw.SizedBox(height: 4),
               pw.Text(
-                'Integrity: ${_pdfSafeText(_integrityStatus, "Not checked")}',
+                'Integrity: $integrityText',
+                textDirection: _textDir(
+                  integrityText,
+                  hasArabicFont: hasArabicFont,
+                ),
                 style: const pw.TextStyle(fontSize: 9.5),
               ),
               pw.SizedBox(height: 4),
@@ -1018,6 +1167,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_diagnostics.pdf',
       );
     } catch (e) {
       _showSnack('تعذر تصدير التقرير التشخيصي PDF: $e', isError: true);
@@ -1122,13 +1272,37 @@ class _SettingsScreenState extends State<SettingsScreen> {
             _buildTabSwitch(isDark, borderColor, mutedColor),
             const SizedBox(height: 12),
             if (_activeTab == 0)
-              _buildCompanyTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildCompanyTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else if (_activeTab == 1)
-              _buildAppearancePrintTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildAppearancePrintTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else if (_activeTab == 2)
-              _buildBackupTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildBackupTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else
-              _buildDatabaseTab(isDark, isWide, titleColor, mutedColor, borderColor),
+              _buildDatabaseTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              ),
           ],
         );
       },
@@ -1221,8 +1395,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
         children: [
           _tabChip(0, 'المنشأة والفواتير', Icons.business_outlined, mutedColor),
           _tabChip(1, 'المظهر والطباعة', Icons.print_outlined, mutedColor),
-          _tabChip(2, 'النسخ الاحتياطي (${_backups.length})', Icons.backup_outlined, mutedColor),
-          _tabChip(3, 'قاعدة البيانات والنظام', Icons.storage_outlined, mutedColor),
+          _tabChip(
+            2,
+            'النسخ الاحتياطي (${_backups.length})',
+            Icons.backup_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            3,
+            'قاعدة البيانات والنظام',
+            Icons.storage_outlined,
+            mutedColor,
+          ),
         ],
       ),
     );
@@ -1296,7 +1480,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     width: 44,
                     height: 44,
                     fit: BoxFit.cover,
-                    errorBuilder: (_, __, ___) => Container(
+                    errorBuilder: (ctx, error, stack) => Container(
                       width: 44,
                       height: 44,
                       color: AppTheme.primaryTeal,
@@ -1441,7 +1625,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               Expanded(
                 child: TextField(
                   controller: _taxRateCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(
                     labelText: 'نسبة الضريبة الافتراضية (%)',
                     prefixIcon: Icon(Icons.percent_rounded),
@@ -1518,11 +1704,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 style: TextStyle(fontSize: 11.5, color: mutedColor),
               ),
               secondary: Icon(
-                _isDarkMode ? Icons.dark_mode_rounded : Icons.light_mode_rounded,
+                _isDarkMode
+                    ? Icons.dark_mode_rounded
+                    : Icons.light_mode_rounded,
                 color: _isDarkMode ? AppTheme.lightGold : AppTheme.primaryTeal,
               ),
               value: _isDarkMode,
-              activeColor: AppTheme.primaryTeal,
+              activeThumbColor: AppTheme.primaryTeal,
               onChanged: _toggleDarkModeImmediate,
             ),
           ),
@@ -1543,7 +1731,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               return ChoiceChip(
                 label: Text(ps == 'A4' ? 'A4 مكتبي' : 'حراري $ps'),
                 selected: _paperSize == ps,
-                selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                 onSelected: (_) => setState(() => _paperSize = ps),
               );
             }).toList(),
@@ -1565,7 +1753,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               return ChoiceChip(
                 label: Text(ls),
                 selected: _labelSize == ls,
-                selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                 onSelected: (_) => setState(() => _labelSize = ls),
               );
             }).toList(),
@@ -1601,7 +1789,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   value: _showBarcode,
-                  activeColor: AppTheme.primaryTeal,
+                  activeThumbColor: AppTheme.primaryTeal,
                   onChanged: (v) => setState(() => _showBarcode = v),
                 ),
                 const Divider(height: 1),
@@ -1615,7 +1803,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     ),
                   ),
                   value: _autoPrintSale,
-                  activeColor: AppTheme.primaryTeal,
+                  activeThumbColor: AppTheme.primaryTeal,
                   onChanged: (v) => setState(() => _autoPrintSale = v),
                 ),
               ],
@@ -1765,7 +1953,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 style: TextStyle(fontSize: 11, color: mutedColor),
               ),
               value: _autoBackup,
-              activeColor: AppTheme.primaryTeal,
+              activeThumbColor: AppTheme.primaryTeal,
               onChanged: (v) => setState(() => _autoBackup = v),
             ),
           ),
@@ -1794,7 +1982,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _backups.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final bk = _backups[idx];
                 final name = '${bk['file_name'] ?? ''}';
@@ -1813,7 +2001,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                     color: rowBg,
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
-                      color: exists ? borderColor : AppTheme.dangerRed.withOpacity(0.4),
+                      color: exists
+                          ? borderColor
+                          : _tint(AppTheme.dangerRed, 0.4),
                     ),
                   ),
                   child: Row(
@@ -1821,12 +2011,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       CircleAvatar(
                         radius: 18,
                         backgroundColor: exists
-                            ? AppTheme.primaryTeal.withOpacity(0.15)
-                            : AppTheme.dangerRed.withOpacity(0.15),
+                            ? _tint(AppTheme.primaryTeal, 0.15)
+                            : _tint(AppTheme.dangerRed, 0.15),
                         child: Icon(
-                          exists ? Icons.save_as_rounded : Icons.broken_image_outlined,
+                          exists
+                              ? Icons.save_as_rounded
+                              : Icons.broken_image_outlined,
                           size: 18,
-                          color: exists ? AppTheme.primaryTeal : AppTheme.dangerRed,
+                          color: exists
+                              ? AppTheme.primaryTeal
+                              : AppTheme.dangerRed,
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -1848,14 +2042,20 @@ class _SettingsScreenState extends State<SettingsScreen> {
                               '$createdAt  •  ${_formatBytes(sizeBytes)}${exists ? "" : "  •  الملف مفقود"}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
                             ),
                             if (note.isNotEmpty)
                               Text(
                                 note,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontSize: 11, color: mutedColor),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: mutedColor,
+                                ),
                               ),
                           ],
                         ),
@@ -1863,11 +2063,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       if (exists) ...[
                         IconButton(
                           tooltip: 'تصدير نسخة إلى ملف آخر',
-                          onPressed: _busyDb ? null : () => _exportBackupFile(bk),
+                          onPressed:
+                              _busyDb ? null : () => _exportBackupFile(bk),
                           icon: Icon(
                             Icons.download_rounded,
                             size: 20,
-                            color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                            color: isDark
+                                ? AppTheme.lightGold
+                                : AppTheme.primaryTeal,
                           ),
                         ),
                         IconButton(
@@ -1952,7 +2155,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                     TextButton.icon(
-                      onPressed: () => _copyText(_dbPath, 'مسار قاعدة البيانات'),
+                      onPressed: () =>
+                          _copyText(_dbPath, 'مسار قاعدة البيانات'),
                       icon: const Icon(Icons.copy_rounded, size: 16),
                       label: const Text('نسخ المسار'),
                     ),
@@ -2031,7 +2235,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
               itemBuilder: (ctx, idx) {
                 final entry = countEntries[idx];
                 return Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
                   decoration: BoxDecoration(
                     color: rowBg,
                     borderRadius: BorderRadius.circular(10),
@@ -2056,7 +2263,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         style: TextStyle(
                           fontSize: 15,
                           fontWeight: FontWeight.w900,
-                          color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
                         ),
                       ),
                     ],
@@ -2069,13 +2278,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
             width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: AppTheme.primaryTeal.withOpacity(isDark ? 0.14 : 0.08),
+              color: _tint(AppTheme.primaryTeal, isDark ? 0.14 : 0.08),
               borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: AppTheme.primaryTeal.withOpacity(0.35)),
+              border: Border.all(color: _tint(AppTheme.primaryTeal, 0.35)),
             ),
             child: Row(
               children: [
-                const Icon(Icons.info_outline_rounded, color: AppTheme.primaryTeal),
+                const Icon(
+                  Icons.info_outline_rounded,
+                  color: AppTheme.primaryTeal,
+                ),
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(
@@ -2113,7 +2325,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(icon, color: color, size: 19),
