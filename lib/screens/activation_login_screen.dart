@@ -46,6 +46,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     'ورش سيارات ومعدات ثقيلة',
     'ملابس وأحذية',
     'صيدلية ومستلزمات طبية',
+    'مستشفى أو مركز طبي',
     'مكتبة وقرطاسية',
     'عطور ومستحضرات تجميل',
   ];
@@ -84,9 +85,9 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
   }
 
   Future<void> _initData() async {
-    final hwid = await LicenseService.instance.getDeviceHwid();
-    final pending = await LicenseService.instance.loadPendingRequestCode();
-    final plans = await LicenseService.instance.fetchPlans();
+    final hwid = await LicenseService.getDeviceHwid();
+    final pending = await LicenseService.loadPendingRequestCode();
+    final plans = await LicenseService.fetchPlans();
 
     if (!mounted) return;
     setState(() {
@@ -97,6 +98,15 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         _selectedPlanCode = _plans.first.code;
       }
       _loadingMeta = false;
+    });
+  }
+
+  void _switchMode(int index) {
+    if (_busy || _mode == index) return;
+    setState(() {
+      _mode = index;
+      _statusMessage = null;
+      _statusIsError = false;
     });
   }
 
@@ -132,7 +142,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     }
 
     setState(() => _busy = true);
-    final res = await LicenseService.instance.submitPurchaseRequest(
+    final res = await LicenseService.submitPurchaseRequest(
       shopName: shop,
       customerName: _customerCtrl.text.trim(),
       phone: phone,
@@ -155,7 +165,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     if (code == null || code.isEmpty) return;
 
     setState(() => _busy = true);
-    final res = await LicenseService.instance.checkPurchaseRequestStatus(code);
+    final res = await LicenseService.checkPurchaseRequestStatus(code);
     if (!mounted) return;
     setState(() => _busy = false);
 
@@ -170,14 +180,14 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
   }
 
   Future<void> _activateByCode() async {
-    final key = _licenseKeyCtrl.text.trim();
+    final key = _licenseKeyCtrl.text.trim().toUpperCase();
     if (key.length < 8) {
       _setFeedback('أدخل كود التفعيل الصادر من الوكيل أو المطور', isError: true);
       return;
     }
 
     setState(() => _busy = true);
-    final res = await LicenseService.instance.activateByKey(key);
+    final res = await LicenseService.activateByKey(key);
     if (!mounted) return;
     setState(() => _busy = false);
 
@@ -197,7 +207,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     }
 
     setState(() => _busy = true);
-    final res = await LicenseService.instance.loginWithEmailPassword(
+    final res = await LicenseService.loginWithEmailPassword(
       email: email,
       password: pass,
     );
@@ -230,7 +240,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
               child: LayoutBuilder(
                 builder: (ctx, constraints) {
                   final isWide = constraints.maxWidth >= 820;
-                  final card = Container(
+                  return Container(
                     constraints: const BoxConstraints(maxWidth: 960),
                     decoration: AppTheme.cardDecoration(dark: isDark),
                     clipBehavior: Clip.antiAlias,
@@ -241,11 +251,10 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
                               children: [
                                 SizedBox(
                                   width: 340,
-                                  child: _buildBrandSide(isDark),
+                                  child: _buildBrandSide(),
                                 ),
                                 Expanded(
                                   child: _buildFormSide(
-                                    isDark,
                                     titleColor,
                                     mutedColor,
                                     borderColor,
@@ -257,9 +266,8 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
                         : Column(
                             mainAxisSize: MainAxisSize.min,
                             children: [
-                              _buildBrandSide(isDark),
+                              _buildBrandSide(),
                               _buildFormSide(
-                                isDark,
                                 titleColor,
                                 mutedColor,
                                 borderColor,
@@ -267,7 +275,6 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
                             ],
                           ),
                   );
-                  return card;
                 },
               ),
             ),
@@ -277,7 +284,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     );
   }
 
-  Widget _buildBrandSide(bool isDark) {
+  Widget _buildBrandSide() {
     return Container(
       padding: const EdgeInsets.all(22),
       decoration: const BoxDecoration(
@@ -426,7 +433,6 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
   }
 
   Widget _buildFormSide(
-    bool isDark,
     Color titleColor,
     Color mutedColor,
     Color borderColor,
@@ -437,7 +443,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
-          if (!LicenseService.instance.isConfigured)
+          if (!LicenseService.isConfigured)
             Container(
               width: double.infinity,
               margin: const EdgeInsets.only(bottom: 12),
@@ -456,12 +462,30 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
             spacing: 6,
             runSpacing: 6,
             children: [
-              _modeChip(0, 'طلب شراء وتفعيل', Icons.send_to_mobile_rounded, mutedColor),
-              _modeChip(1, 'لدي كود تفعيل', Icons.vpn_key_rounded, mutedColor),
-              _modeChip(2, 'دخول عميل مسجل', Icons.login_rounded, mutedColor),
+              _modeChip(
+                0,
+                'طلب شراء وتفعيل',
+                Icons.send_to_mobile_rounded,
+                mutedColor,
+                borderColor,
+              ),
+              _modeChip(
+                1,
+                'لدي كود تفعيل',
+                Icons.vpn_key_rounded,
+                mutedColor,
+                borderColor,
+              ),
+              _modeChip(
+                2,
+                'دخول عميل مسجل',
+                Icons.login_rounded,
+                mutedColor,
+                borderColor,
+              ),
             ],
           ),
-          const Divider(height: 22),
+          Divider(height: 22, color: borderColor),
           if (_statusMessage != null) ...[
             Container(
               width: double.infinity,
@@ -493,7 +517,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
             const SizedBox(height: 12),
           ],
           if (_mode == 0)
-            _buildPurchaseRequestForm(titleColor, mutedColor, borderColor)
+            _buildPurchaseRequestForm(titleColor, mutedColor)
           else if (_mode == 1)
             _buildLicenseKeyForm(mutedColor)
           else
@@ -508,18 +532,24 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     );
   }
 
-  Widget _modeChip(int index, String label, IconData icon, Color mutedColor) {
+  Widget _modeChip(
+    int index,
+    String label,
+    IconData icon,
+    Color mutedColor,
+    Color borderColor,
+  ) {
     final active = _mode == index;
     return InkWell(
       borderRadius: BorderRadius.circular(10),
-      onTap: _busy ? null : () => setState(() => _mode = index),
+      onTap: _busy ? null : () => _switchMode(index),
       child: Container(
         padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
         decoration: BoxDecoration(
           color: active ? AppTheme.primaryTeal : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
           border: Border.all(
-            color: active ? AppTheme.primaryTeal : _tint(mutedColor, 0.35),
+            color: active ? AppTheme.primaryTeal : borderColor,
           ),
         ),
         child: Row(
@@ -548,19 +578,41 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
   Widget _buildPurchaseRequestForm(
     Color titleColor,
     Color mutedColor,
-    Color borderColor,
   ) {
     final planItems = _plans.map((p) {
-      final priceTxt = p.priceUsd > 0 ? ' - \$${p.priceUsd.toStringAsFixed(0)}' : '';
+      final priceTxt =
+          p.priceUsd > 0 ? ' - \$${p.priceUsd.toStringAsFixed(0)}' : '';
       return DropdownMenuItem<String>(
         value: p.code,
-        child: Text('${p.nameAr}$priceTxt', overflow: TextOverflow.ellipsis),
+        child: Text(
+          '${p.nameAr}$priceTxt',
+          overflow: TextOverflow.ellipsis,
+        ),
       );
     }).toList();
 
     final sectorItems = _sectors.map((s) {
       return DropdownMenuItem<String>(value: s, child: Text(s));
     }).toList();
+
+    final ownerField = TextField(
+      controller: _customerCtrl,
+      textInputAction: TextInputAction.next,
+      decoration: const InputDecoration(
+        labelText: 'اسم المالك',
+        prefixIcon: Icon(Icons.person_outline_rounded),
+      ),
+    );
+
+    final phoneField = TextField(
+      controller: _phoneCtrl,
+      keyboardType: TextInputType.phone,
+      textInputAction: TextInputAction.next,
+      decoration: const InputDecoration(
+        labelText: 'رقم الهاتف / واتساب *',
+        prefixIcon: Icon(Icons.phone_outlined),
+      ),
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -620,35 +672,32 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         ],
         TextField(
           controller: _shopCtrl,
+          textInputAction: TextInputAction.next,
           decoration: const InputDecoration(
             labelText: 'اسم المحل / المنشأة *',
             prefixIcon: Icon(Icons.storefront_rounded),
           ),
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _customerCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'اسم المالك',
-                  prefixIcon: Icon(Icons.person_outline_rounded),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: TextField(
-                controller: _phoneCtrl,
-                keyboardType: TextInputType.phone,
-                decoration: const InputDecoration(
-                  labelText: 'رقم الهاتف / واتساب *',
-                  prefixIcon: Icon(Icons.phone_outlined),
-                ),
-              ),
-            ),
-          ],
+        LayoutBuilder(
+          builder: (ctx, c) {
+            if (c.maxWidth < 460) {
+              return Column(
+                children: [
+                  ownerField,
+                  const SizedBox(height: 10),
+                  phoneField,
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: ownerField),
+                const SizedBox(width: 8),
+                Expanded(child: phoneField),
+              ],
+            );
+          },
         ),
         const SizedBox(height: 10),
         InputDecorator(
@@ -659,9 +708,11 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
               isDense: true,
               value: _selectedSector,
               items: sectorItems,
-              onChanged: (v) {
-                if (v != null) setState(() => _selectedSector = v);
-              },
+              onChanged: _busy
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _selectedSector = v);
+                    },
             ),
           ),
         ),
@@ -674,9 +725,11 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
               isDense: true,
               value: _selectedPlanCode,
               items: planItems,
-              onChanged: (v) {
-                if (v != null) setState(() => _selectedPlanCode = v);
-              },
+              onChanged: _busy
+                  ? null
+                  : (v) {
+                      if (v != null) setState(() => _selectedPlanCode = v);
+                    },
             ),
           ),
         ),
@@ -684,6 +737,10 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         TextField(
           controller: _agentCodeCtrl,
           textCapitalization: TextCapitalization.characters,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) {
+            if (!_busy) _submitPurchaseRequest();
+          },
           decoration: const InputDecoration(
             labelText: 'رمز الوكيل المعتمد (اختياري، مثل AG-101)',
             prefixIcon: Icon(Icons.badge_outlined),
@@ -730,6 +787,10 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         TextField(
           controller: _licenseKeyCtrl,
           textCapitalization: TextCapitalization.characters,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) {
+            if (!_busy) _activateByCode();
+          },
           decoration: const InputDecoration(
             labelText: 'كود التفعيل (ONYX-XXXX-XXXX-XXXX-XXXX)',
             prefixIcon: Icon(Icons.vpn_key_rounded),
@@ -776,6 +837,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         TextField(
           controller: _emailCtrl,
           keyboardType: TextInputType.emailAddress,
+          textInputAction: TextInputAction.next,
           decoration: const InputDecoration(
             labelText: 'البريد الإلكتروني',
             prefixIcon: Icon(Icons.email_outlined),
@@ -785,6 +847,10 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
         TextField(
           controller: _passwordCtrl,
           obscureText: _obscurePassword,
+          textInputAction: TextInputAction.done,
+          onSubmitted: (_) {
+            if (!_busy) _loginCustomer();
+          },
           decoration: InputDecoration(
             labelText: 'كلمة المرور',
             prefixIcon: const Icon(Icons.lock_outline_rounded),
