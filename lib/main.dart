@@ -6,12 +6,16 @@ import 'screens/login_screen.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await DbHelper.instance.database;
 
-  final settings = await DbHelper.instance.getAllSettings();
-  final savedDark = '${settings['dark_mode'] ?? '0'}' == '1';
-  AppTheme.themeModeNotifier.value =
-      savedDark ? ThemeMode.dark : ThemeMode.light;
+  try {
+    await DbHelper.instance.database;
+    final settings = await DbHelper.instance.getAllSettings();
+    final savedDark = '${settings['dark_mode'] ?? '0'}' == '1';
+    AppTheme.themeModeNotifier.value =
+        savedDark ? ThemeMode.dark : ThemeMode.light;
+  } catch (e) {
+    debugPrint('Startup initialization error: $e');
+  }
 
   runApp(const OnyxNebrasApp());
 }
@@ -29,8 +33,7 @@ class _OnyxNebrasAppState extends State<OnyxNebrasApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    // فحص وتنفيذ النسخ الاحتياطي التلقائي (يومياً / أسبوعياً) عند فتح التطبيق
-    AutoBackupService.instance.runIfDue(onClose: false);
+    _safeAutoBackup(onClose: false);
   }
 
   @override
@@ -41,10 +44,17 @@ class _OnyxNebrasAppState extends State<OnyxNebrasApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    // تنفيذ النسخ الاحتياطي التلقائي عند تصغير أو إغلاق التطبيق
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
-      AutoBackupService.instance.runIfDue(onClose: true);
+      _safeAutoBackup(onClose: true);
+    }
+  }
+
+  void _safeAutoBackup({required bool onClose}) {
+    try {
+      AutoBackupService.instance.runIfDue(onClose: onClose);
+    } catch (e) {
+      debugPrint('AutoBackup error: $e');
     }
   }
 
