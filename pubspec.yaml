@@ -18,21 +18,17 @@ dependencies:
   path: any
   path_provider: any
 
-  # الإعدادات والتنسيقات المحلية
+  # الخطوط والإعدادات والتنسيقات المحلية
+  google_fonts: any
   shared_preferences: any
   intl: any
   cupertino_icons: any
 
-  # النسخ الاحتياطي والمشاركة (اتركها مفعّلة إن كانت مستخدمة في settings_screen.dart)
+  # الطباعة الحرارية وتصدير PDF والنسخ الاحتياطي
+  pdf: any
+  printing: any
   file_picker: any
   share_plus: any
-
-  # حزم اختيارية (أزل علامة # فقط إذا كانت مستوردة فعلياً داخل lib/)
-  # sqlite3_flutter_libs: any   # لتضمين sqlite3.dll على Windows إذا لم يُعثر عليها تلقائياً
-  # pdf: any                    # لتصدير الفواتير والتقارير بصيغة PDF
-  # printing: any               # للطباعة الحرارية وطباعة PDF
-  # supabase_flutter: any       # عند تفعيل المزامنة السحابية مع Supabase
-  # mobile_scanner: any         # قارئ الباركود بالكاميرا (تحقق من دعمه عند بناء Windows)
 
 dev_dependencies:
   flutter_test:
