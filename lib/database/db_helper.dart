@@ -2,6 +2,26 @@ import 'dart:io';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+typedef _JsonMap = Map<String, dynamic>;
+typedef _JsonList = List<_JsonMap>;
+typedef _SqlRow = Map<String, Object?>;
+
+double _toDouble(dynamic value) {
+  if (value == null) return 0.0;
+  if (value is num) return value.toDouble();
+  return double.tryParse('$value'.trim()) ?? 0.0;
+}
+
+int _toInt(dynamic value) {
+  if (value == null) return 0;
+  if (value is num) return value.toInt();
+  return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
+}
+
+_JsonList _toJsonList(List<_SqlRow> rows) {
+  return rows.map((r) => _JsonMap.from(r)).toList();
+}
+
 class DbHelper {
   DbHelper._();
   static final DbHelper instance = DbHelper._();
@@ -42,7 +62,7 @@ class DbHelper {
 
   Future<void> _onCreate(Database db, int version) async {
     await db.execute('''
-      CREATE TABLE accounts (
+      CREATE TABLE IF NOT EXISTS accounts (
         code TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         type TEXT NOT NULL,
@@ -51,7 +71,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE items (
+      CREATE TABLE IF NOT EXISTS items (
         barcode TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         qty INTEGER NOT NULL DEFAULT 0,
@@ -61,7 +81,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE invoices (
+      CREATE TABLE IF NOT EXISTS invoices (
         invoice_no TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
         party_name TEXT NOT NULL,
@@ -76,7 +96,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE invoice_items (
+      CREATE TABLE IF NOT EXISTS invoice_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         invoice_no TEXT NOT NULL,
         barcode TEXT NOT NULL,
@@ -89,7 +109,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE vouchers (
+      CREATE TABLE IF NOT EXISTS vouchers (
         voucher_no TEXT PRIMARY KEY,
         type TEXT NOT NULL,
         party_name TEXT NOT NULL,
@@ -100,7 +120,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE journal_entries (
+      CREATE TABLE IF NOT EXISTS journal_entries (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         entry_no TEXT NOT NULL,
         date TEXT NOT NULL,
@@ -113,7 +133,7 @@ class DbHelper {
     ''');
 
     await db.execute('''
-      CREATE TABLE currencies (
+      CREATE TABLE IF NOT EXISTS currencies (
         code TEXT PRIMARY KEY,
         name TEXT NOT NULL,
         rate REAL NOT NULL DEFAULT 1,
@@ -159,8 +179,7 @@ class DbHelper {
   }
 
   Future<void> _seedDefaults(Database db) async {
-    // الحسابات الأساسية
-    final accounts = [
+    final accounts = <_SqlRow>[
       {'code': '1101', 'name': 'الصندوق الرئيسي', 'type': 'أصول', 'balance': 5000.0},
       {'code': '1102', 'name': 'البنك / التحويلات', 'type': 'أصول', 'balance': 12000.0},
       {'code': '1201', 'name': 'ذمم العملاء', 'type': 'أصول', 'balance': 0.0},
@@ -172,8 +191,7 @@ class DbHelper {
       await db.insert('accounts', a, conflictAlgorithm: ConflictAlgorithm.ignore);
     }
 
-    // العملات الأساسية
-    final currencies = [
+    final currencies = <_SqlRow>[
       {'code': 'USD', 'name': 'دولار أمريكي', 'rate': 1.0, 'is_base': 1},
       {'code': 'YER', 'name': 'ريال يمني', 'rate': 535.0, 'is_base': 0},
       {'code': 'SAR', 'name': 'ريال سعودي', 'rate': 3.75, 'is_base': 0},
@@ -186,7 +204,7 @@ class DbHelper {
   }
 
   Future<void> _seedUsersAndSettings(Database db) async {
-    final defaultSettings = {
+    const defaultSettings = <String, String>{
       'company_name': 'أونكس نبراس - Onyx Nebras ERP',
       'phone': '735114406',
       'address': 'صنعاء - اليمن',
@@ -205,7 +223,7 @@ class DbHelper {
       );
     }
 
-    final defaultUsers = [
+    final defaultUsers = <_SqlRow>[
       {
         'name': 'المدير المالي',
         'username': 'admin',
@@ -252,12 +270,12 @@ class DbHelper {
   }
 
   // ---- الإعدادات (app_settings) ----
-  Future getAllSettings() async {
+  Future<_JsonMap> getAllSettings() async {
     final db = await database;
     final rows = await db.query('app_settings');
-    final Map result = {};
+    final _JsonMap result = {};
     for (final r in rows) {
-      result['${r['key']}'] = '${r['value']}';
+      result['${r['key'] ?? ''}'] = '${r['value'] ?? ''}';
     }
     return result;
   }
@@ -276,130 +294,181 @@ class DbHelper {
   }
 
   // ---- المستخدمين والصلاحيات (users) ----
-  Future<List> getUsers() async {
+  Future<_JsonList> getUsers() async {
     final db = await database;
-    return await db.query('users', orderBy: 'id ASC');
+    final rows = await db.query('users', orderBy: 'id ASC');
+    return _toJsonList(rows);
   }
 
-  Future authenticateUser(String username, String password) async {
+  Future<_JsonMap?> authenticateUser(String username, String password) async {
     final db = await database;
     final rows = await db.query(
       'users',
-      where: 'username = ? AND password = ? AND active = 1',
+      where: 'LOWER(username) = LOWER(?) AND password = ? AND active = 1',
       whereArgs: [username.trim(), password.trim()],
       limit: 1,
     );
     if (rows.isEmpty) return null;
+
     final now = DateTime.now();
-    final loginStr = '${now.day}/${now.month}/${now.year} ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
+    final loginStr =
+        '${now.day}/${now.month}/${now.year} ${now.hour}:${now.minute.toString().padLeft(2, '0')}';
     await db.update(
       'users',
       {'last_login': loginStr},
       where: 'id = ?',
       whereArgs: [rows.first['id']],
     );
-    return rows.first;
+
+    final user = _JsonMap.from(rows.first);
+    user['last_login'] = loginStr;
+    return user;
   }
 
   Future<void> insertUser(Map data) async {
     final db = await database;
-    await db.insert('users', Map.from(data), conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert(
+      'users',
+      _SqlRow.from(data),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<void> updateUser(int id, Map data) async {
     final db = await database;
-    await db.update('users', Map.from(data), where: 'id = ?', whereArgs: [id]);
+    await db.update(
+      'users',
+      _SqlRow.from(data),
+      where: 'id = ?',
+      whereArgs: [id],
+    );
   }
 
   // ---- الحسابات ----
-  Future<List> getAccounts() async {
+  Future<_JsonList> getAccounts() async {
     final db = await database;
-    return await db.query('accounts', orderBy: 'code ASC');
+    final rows = await db.query('accounts', orderBy: 'code ASC');
+    return _toJsonList(rows);
   }
 
   Future<void> insertAccount(Map data) async {
     final db = await database;
-    await db.insert('accounts', Map.from(data), conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert(
+      'accounts',
+      _SqlRow.from(data),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
-  Future<List> getAccountStatement(String accountCode) async {
+  Future<_JsonList> getAccountStatement(String accountCode) async {
     final db = await database;
-    return await db.query(
+    final rows = await db.query(
       'journal_entries',
       where: 'account_code = ?',
       whereArgs: [accountCode],
       orderBy: 'id ASC',
     );
+    return _toJsonList(rows);
   }
 
   // ---- الأصناف والمخازن ----
-  Future<List> getItems() async {
+  Future<_JsonList> getItems() async {
     final db = await database;
-    return await db.query('items', orderBy: 'name ASC');
+    final rows = await db.query('items', orderBy: 'name ASC');
+    return _toJsonList(rows);
   }
 
   Future<void> insertItem(Map data) async {
     final db = await database;
-    await db.insert('items', Map.from(data), conflictAlgorithm: ConflictAlgorithm.replace);
+    await db.insert(
+      'items',
+      _SqlRow.from(data),
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
-  Future<List> getItemMovement(String barcode) async {
+  Future<_JsonList> getItemMovement(String barcode) async {
     final db = await database;
-    return await db.rawQuery('''
+    final rows = await db.rawQuery('''
       SELECT ii.*, i.kind, i.party_name, i.date
       FROM invoice_items ii
       INNER JOIN invoices i ON i.invoice_no = ii.invoice_no
       WHERE ii.barcode = ?
       ORDER BY ii.id DESC
     ''', [barcode]);
+    return _toJsonList(rows);
   }
 
   // ---- الفواتير ----
-  Future<List> getInvoices(String kind) async {
+  Future<_JsonList> getInvoices(String kind) async {
     final db = await database;
-    return await db.query('invoices', where: 'kind = ?', whereArgs: [kind], orderBy: 'rowid DESC');
+    final rows = await db.query(
+      'invoices',
+      where: 'kind = ?',
+      whereArgs: [kind],
+      orderBy: 'rowid DESC',
+    );
+    return _toJsonList(rows);
   }
 
-  Future<List> getInvoiceItems(String invoiceNo) async {
+  Future<_JsonList> getInvoiceItems(String invoiceNo) async {
     final db = await database;
-    return await db.query('invoice_items', where: 'invoice_no = ?', whereArgs: [invoiceNo]);
+    final rows = await db.query(
+      'invoice_items',
+      where: 'invoice_no = ?',
+      whereArgs: [invoiceNo],
+    );
+    return _toJsonList(rows);
   }
 
   Future<void> insertDetailedInvoice(Map invoice, List lines) async {
     final db = await database;
-    final kind = '${invoice['kind']}';
-    final invoiceNo = '${invoice['invoice_no']}';
-    final total = (invoice['total'] as num?)?.toDouble() ?? 0.0;
-    final date = '${invoice['date']}';
+    final kind = '${invoice['kind'] ?? 'sale'}';
+    final invoiceNo = '${invoice['invoice_no'] ?? ''}';
+    final total = _toDouble(invoice['total']);
+    final date = '${invoice['date'] ?? ''}';
     final payment = '${invoice['payment_method'] ?? 'نقدي'}';
-    final party = '${invoice['party_name']}';
+    final party = '${invoice['party_name'] ?? 'عميل نقدي'}';
 
     await db.transaction((txn) async {
-      await txn.insert('invoices', Map.from(invoice), conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert(
+        'invoices',
+        _SqlRow.from(invoice),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
 
       for (final l in lines) {
-        final barcode = '${l['barcode']}';
-        final qty = (l['qty'] as num?)?.toInt() ?? 1;
+        if (l is! Map) continue;
+        final barcode = '${l['barcode'] ?? ''}';
+        final qty = _toInt(l['qty'] ?? 1);
         await txn.insert('invoice_items', {
           'invoice_no': invoiceNo,
           'barcode': barcode,
-          'item_name': '${l['item_name']}',
+          'item_name': '${l['item_name'] ?? ''}',
           'qty': qty,
-          'price': (l['price'] as num?)?.toDouble() ?? 0.0,
-          'discount': (l['discount'] as num?)?.toDouble() ?? 0.0,
-          'line_total': (l['line_total'] as num?)?.toDouble() ?? 0.0,
+          'price': _toDouble(l['price']),
+          'discount': _toDouble(l['discount']),
+          'line_total': _toDouble(l['line_total']),
         });
 
         if (kind == 'sale') {
-          await txn.rawUpdate('UPDATE items SET qty = qty - ? WHERE barcode = ?', [qty, barcode]);
+          await txn.rawUpdate(
+            'UPDATE items SET qty = qty - ? WHERE barcode = ?',
+            [qty, barcode],
+          );
         } else {
-          await txn.rawUpdate('UPDATE items SET qty = qty + ? WHERE barcode = ?', [qty, barcode]);
+          await txn.rawUpdate(
+            'UPDATE items SET qty = qty + ? WHERE barcode = ?',
+            [qty, barcode],
+          );
         }
       }
 
-      final entryNo = 'JE-${DateTime.now().millisecondsSinceEpoch.toString().substring(6)}';
+      final entryNo = 'JE-${DateTime.now().microsecondsSinceEpoch}';
       if (kind == 'sale') {
-        final debitAcc = payment == 'آجل' ? '1201' : (payment == 'تحويل بنكي' ? '1102' : '1101');
+        final debitAcc = payment == 'آجل'
+            ? '1201'
+            : (payment == 'تحويل بنكي' ? '1102' : '1101');
         await txn.insert('journal_entries', {
           'entry_no': entryNo,
           'date': date,
@@ -418,10 +487,18 @@ class DbHelper {
           'credit': total,
           'note': 'إيراد فاتورة $invoiceNo',
         });
-        await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [total, debitAcc]);
-        await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [total, '4101']);
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [total, debitAcc],
+        );
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [total, '4101'],
+        );
       } else {
-        final creditAcc = payment == 'آجل' ? '2101' : (payment == 'تحويل بنكي' ? '1102' : '1101');
+        final creditAcc = payment == 'آجل'
+            ? '2101'
+            : (payment == 'تحويل بنكي' ? '1102' : '1101');
         await txn.insert('journal_entries', {
           'entry_no': entryNo,
           'date': date,
@@ -440,41 +517,68 @@ class DbHelper {
           'credit': total,
           'note': 'سداد/استحقاق فاتورة $invoiceNo',
         });
-        await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [total, '5101']);
-        await txn.rawUpdate('UPDATE accounts SET balance = balance - ? WHERE code = ?', [total, creditAcc]);
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [total, '5101'],
+        );
+        if (creditAcc == '2101') {
+          // ذمم الموردين (خصوم): تزيد عند الشراء بالآجل
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+            [total, creditAcc],
+          );
+        } else {
+          // الصندوق / البنك (أصول): ينقص عند السداد النقدي أو البنكي
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+            [total, creditAcc],
+          );
+        }
       }
     });
   }
 
   // ---- السندات ----
-  Future<List> getVouchers() async {
+  Future<_JsonList> getVouchers() async {
     final db = await database;
-    return await db.query('vouchers', orderBy: 'rowid DESC');
+    final rows = await db.query('vouchers', orderBy: 'rowid DESC');
+    return _toJsonList(rows);
   }
 
   Future<void> insertVoucher(Map data) async {
     final db = await database;
-    final amount = (data['amount'] as num?)?.toDouble() ?? 0.0;
+    final amount = _toDouble(data['amount']);
     final isReceipt = data['type'] == 'سند قبض';
     await db.transaction((txn) async {
-      await txn.insert('vouchers', Map.from(data), conflictAlgorithm: ConflictAlgorithm.replace);
+      await txn.insert(
+        'vouchers',
+        _SqlRow.from(data),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
       if (isReceipt) {
-        await txn.rawUpdate('UPDATE accounts SET balance = balance + ? WHERE code = ?', [amount, '1101']);
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [amount, '1101'],
+        );
       } else {
-        await txn.rawUpdate('UPDATE accounts SET balance = balance - ? WHERE code = ?', [amount, '1101']);
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [amount, '1101'],
+        );
       }
     });
   }
 
   // ---- التقارير والعملات ----
-  Future<List> getJournalEntries() async {
+  Future<_JsonList> getJournalEntries() async {
     final db = await database;
-    return await db.query('journal_entries', orderBy: 'id DESC');
+    final rows = await db.query('journal_entries', orderBy: 'id DESC');
+    return _toJsonList(rows);
   }
 
-  Future<List> getTrialBalance() async {
+  Future<_JsonList> getTrialBalance() async {
     final db = await database;
-    return await db.rawQuery('''
+    final rows = await db.rawQuery('''
       SELECT a.code, a.name, a.type, a.balance,
              COALESCE(SUM(j.debit), 0) AS total_debit,
              COALESCE(SUM(j.credit), 0) AS total_credit
@@ -483,31 +587,46 @@ class DbHelper {
       GROUP BY a.code
       ORDER BY a.code ASC
     ''');
+    return _toJsonList(rows);
   }
 
-  Future<List> getCurrencies() async {
+  Future<_JsonList> getCurrencies() async {
     final db = await database;
-    return await db.query('currencies', orderBy: 'is_base DESC, code ASC');
+    final rows = await db.query('currencies', orderBy: 'is_base DESC, code ASC');
+    return _toJsonList(rows);
   }
 
   Future<void> updateCurrencyRate(String code, double rate) async {
     final db = await database;
-    await db.update('currencies', {'rate': rate}, where: 'code = ?', whereArgs: [code]);
+    await db.update(
+      'currencies',
+      {'rate': rate},
+      where: 'code = ?',
+      whereArgs: [code],
+    );
   }
 
-  Future getDailyClosingReport(String dateStr) async {
+  Future<_JsonMap> getDailyClosingReport(String dateStr) async {
     final db = await database;
-    final sales = await db.query('invoices', where: 'kind = ? AND date = ?', whereArgs: ['sale', dateStr]);
-    final vouchers = await db.query('vouchers', where: 'date = ?', whereArgs: [dateStr]);
+    final sales = await db.query(
+      'invoices',
+      where: 'kind = ? AND date = ?',
+      whereArgs: ['sale', dateStr],
+    );
+    final vouchers = await db.query(
+      'vouchers',
+      where: 'date = ?',
+      whereArgs: [dateStr],
+    );
 
     double totalSales = 0;
     double cashSales = 0;
     double creditSales = 0;
     double bankSales = 0;
     for (final s in sales) {
-      final t = (s['total'] as num?)?.toDouble() ?? 0.0;
+      final t = _toDouble(s['total']);
       totalSales += t;
-      final pm = '${s['payment_method']}';
+      final pm = '${s['payment_method'] ?? 'نقدي'}';
       if (pm == 'آجل') {
         creditSales += t;
       } else if (pm == 'تحويل بنكي') {
@@ -520,7 +639,7 @@ class DbHelper {
     double receipts = 0;
     double payments = 0;
     for (final v in vouchers) {
-      final a = (v['amount'] as num?)?.toDouble() ?? 0.0;
+      final a = _toDouble(v['amount']);
       if (v['type'] == 'سند قبض') {
         receipts += a;
       } else {
@@ -541,75 +660,111 @@ class DbHelper {
     };
   }
 
-  Future getDashboardSummary() async {
+  Future<_JsonMap> getDashboardSummary() async {
     final db = await database;
-    final salesRows = await db.rawQuery("SELECT COALESCE(SUM(total), 0) AS s FROM invoices WHERE kind = 'sale'");
-    final purRows = await db.rawQuery("SELECT COALESCE(SUM(total), 0) AS s FROM invoices WHERE kind = 'purchase'");
-    final cashRows = await db.rawQuery("SELECT COALESCE(SUM(balance), 0) AS s FROM accounts WHERE code IN ('1101', '1102')");
-    final recent = await db.rawQuery('SELECT * FROM invoices ORDER BY rowid DESC LIMIT 6');
+    final salesRows = await db.rawQuery(
+      "SELECT COALESCE(SUM(total), 0) AS s FROM invoices WHERE kind = 'sale'",
+    );
+    final purRows = await db.rawQuery(
+      "SELECT COALESCE(SUM(total), 0) AS s FROM invoices WHERE kind = 'purchase'",
+    );
+    final cashRows = await db.rawQuery(
+      "SELECT COALESCE(SUM(balance), 0) AS s FROM accounts WHERE code IN ('1101', '1102')",
+    );
+    final recent = await db.rawQuery(
+      'SELECT * FROM invoices ORDER BY rowid DESC LIMIT 6',
+    );
 
-    final sales = (salesRows.first['s'] as num?)?.toDouble() ?? 0.0;
-    final expenses = (purRows.first['s'] as num?)?.toDouble() ?? 0.0;
-    final cash = (cashRows.first['s'] as num?)?.toDouble() ?? 0.0;
+    final sales = salesRows.isEmpty ? 0.0 : _toDouble(salesRows.first['s']);
+    final expenses = purRows.isEmpty ? 0.0 : _toDouble(purRows.first['s']);
+    final cash = cashRows.isEmpty ? 0.0 : _toDouble(cashRows.first['s']);
 
     return {
       'sales': sales,
       'expenses': expenses,
       'profit': sales - expenses,
       'cash': cash,
-      'recent': recent,
+      'recent': _toJsonList(recent),
     };
   }
 
   // ---- النسخ الاحتياطي والاستعادة الفعلية لـ SQLite ----
   Future<String> backupDatabase() async {
+    final db = await database;
+    try {
+      await db.rawQuery('PRAGMA wal_checkpoint(FULL)');
+    } catch (_) {
+      // بعض منصات التشغيل لا تحتاج Checkpoint صريح
+    }
+
     final sourcePath = await getDatabaseFilePath();
     final backupDirPath = await getBackupDirectoryPath();
     final now = DateTime.now();
-    final stamp = '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
+    final stamp =
+        '${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}_${now.hour.toString().padLeft(2, '0')}${now.minute.toString().padLeft(2, '0')}';
     final destPath = p.join(backupDirPath, 'onyx_backup_$stamp.db');
 
-    final sourceFile = File(sourcePath);
-    if (!await sourceFile.exists()) {
-      await database;
-    }
     await File(sourcePath).copy(destPath);
     return destPath;
   }
 
-  Future<List> listBackups() async {
-    final backupDirPath = await getBackupDirectoryPath();
-    final dir = Directory(backupDirPath);
-    final files = dir.listSync().whereType<File>().where((f) => f.path.endsWith('.db')).toList();
-    files.sort((a, b) => b.path.compareTo(a.path));
-    return files.map((f) {
-      return {
-        'name': p.basename(f.path),
-        'path': f.path,
-        'size_kb': (f.lengthSync() / 1024).toStringAsFixed(1),
-      };
-    }).toList();
+  Future<_JsonList> listBackups() async {
+    try {
+      final backupDirPath = await getBackupDirectoryPath();
+      final dir = Directory(backupDirPath);
+      if (!await dir.exists()) return [];
+      final files = dir
+          .listSync()
+          .whereType<File>()
+          .where((f) => f.path.endsWith('.db'))
+          .toList();
+      files.sort((a, b) => b.path.compareTo(a.path));
+      return files.map((f) {
+        return <_JsonMap>[
+          {
+            'name': p.basename(f.path),
+            'path': f.path,
+            'size_kb': (f.lengthSync() / 1024).toStringAsFixed(1),
+          }
+        ].first;
+      }).toList();
+    } catch (_) {
+      return [];
+    }
   }
 
   Future<bool> restoreDatabase(String backupFilePath) async {
     final backupFile = File(backupFilePath);
     if (!await backupFile.exists()) return false;
+    if (await backupFile.length() == 0) return false;
+
     final destPath = await getDatabaseFilePath();
     if (_db != null) {
       await _db!.close();
       _db = null;
     }
+
+    try {
+      final walFile = File('$destPath-wal');
+      final shmFile = File('$destPath-shm');
+      if (await walFile.exists()) await walFile.delete();
+      if (await shmFile.exists()) await shmFile.delete();
+    } catch (_) {
+      // تجاهل إن لم توجد ملفات WAL/SHM مؤقتة
+    }
+
     await backupFile.copy(destPath);
     _db = await _initDb();
     return true;
   }
+
   // ---- توليد رقم تسلسلي / باركود بالترتيب ----
   Future<String> generateNextSequentialCode({String prefix = 'ONX'}) async {
     final db = await database;
     final rows = await db.query('items', columns: ['barcode']);
     int maxNum = 0;
     for (final r in rows) {
-      final code = '${r['barcode']}';
+      final code = '${r['barcode'] ?? ''}';
       if (code.startsWith('$prefix-')) {
         final part = code.substring(prefix.length + 1);
         final numVal = int.tryParse(part) ?? 0;
