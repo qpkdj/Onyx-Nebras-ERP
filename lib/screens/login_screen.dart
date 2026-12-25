@@ -3,6 +3,10 @@ import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'dashboard_screen.dart';
 
+typedef JsonMap = Map<String, dynamic>;
+typedef BoolMap = Map<String, bool>;
+typedef SqlRow = Map<String, Object?>;
+
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -18,7 +22,7 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _obscurePassword = true;
   bool _loading = false;
   bool _usePinLogin = false;
-  List> _users = >[];
+  List<JsonMap> _users = [];
 
   @override
   void initState() {
@@ -63,9 +67,12 @@ class _LoginScreenState extends State<LoginScreen> {
 
       final countRes =
           await db.rawQuery('SELECT COUNT(*) as c FROM erp_users');
-      final count = (countRes.first['c'] as int?) ?? 0;
+      final count = countRes.isEmpty
+          ? 0
+          : (countRes.first['c'] as num?)?.toInt() ?? 0;
+
       if (count == 0) {
-        await db.insert('erp_users', <String, Object>{
+        final SqlRow defaultAdmin = {
           'full_name': 'المدير العام',
           'username': 'admin',
           'password': '1234',
@@ -73,32 +80,33 @@ class _LoginScreenState extends State<LoginScreen> {
           'role': 'مدير عام',
           'is_active': 1,
           'created_at': DateTime.now().toIso8601String(),
-        });
+        };
+        await db.insert('erp_users', defaultAdmin);
       }
 
       final rows = await db.query(
         'erp_users',
         where: 'is_active = ?',
-        whereArgs: <Object>[1],
+        whereArgs: [1],
         orderBy: 'id ASC',
       );
 
       if (!mounted) return;
       setState(() {
-        _users = rows.map((e) => Map<String, dynamic>.from(e)).toList();
+        _users = rows.map((e) => JsonMap.from(e)).toList();
       });
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _users = >[];
+        _users = [];
       });
     }
   }
 
-  Future> _loadRolePermissions(String role) async {
+  Future<BoolMap> _loadRolePermissions(String role) async {
     final normalized = role.trim().toLowerCase();
     if (normalized.contains('مدير') || normalized == 'admin') {
-      return <String, bool>{
+      final BoolMap allAllowed = {
         'dashboard': true,
         'accounts': true,
         'sales': true,
@@ -109,16 +117,17 @@ class _LoginScreenState extends State<LoginScreen> {
         'users': true,
         'settings': true,
       };
+      return allAllowed;
     }
 
     final db = await DbHelper.instance.database;
     final rows = await db.query(
       'role_permissions',
       where: 'role = ?',
-      whereArgs: <Object>[role],
+      whereArgs: [role],
     );
 
-    final perms = <String, bool>{
+    final BoolMap perms = {
       'dashboard': true,
       'accounts': false,
       'sales': false,
@@ -143,7 +152,7 @@ class _LoginScreenState extends State<LoginScreen> {
     return perms;
   }
 
-  Future?> _authenticateFromErpUsers({
+  Future<JsonMap?> _authenticateFromErpUsers({
     required String username,
     required String password,
     required String pin,
@@ -151,30 +160,30 @@ class _LoginScreenState extends State<LoginScreen> {
   }) async {
     final db = await DbHelper.instance.database;
 
-    List> rows;
+    List<SqlRow> rows;
     if (byPin) {
       rows = await db.query(
         'erp_users',
         where: 'pin = ? AND is_active = ?',
-        whereArgs: <Object>[pin, 1],
+        whereArgs: [pin, 1],
         limit: 1,
       );
     } else {
       rows = await db.query(
         'erp_users',
         where: 'LOWER(username) = LOWER(?) AND password = ? AND is_active = ?',
-        whereArgs: <Object>[username, password, 1],
+        whereArgs: [username, password, 1],
         limit: 1,
       );
     }
 
     if (rows.isEmpty) return null;
 
-    final userRow = Map<String, dynamic>.from(rows.first);
+    final userRow = JsonMap.from(rows.first);
     final role = '${userRow['role'] ?? 'مستخدم'}';
     final perms = await _loadRolePermissions(role);
 
-    return <String, dynamic>{
+    final JsonMap result = {
       'id': userRow['id'],
       'full_name': '${userRow['full_name'] ?? userRow['username'] ?? ''}',
       'username': '${userRow['username'] ?? ''}',
@@ -182,6 +191,7 @@ class _LoginScreenState extends State<LoginScreen> {
       'is_active': userRow['is_active'] ?? 1,
       'permissions': perms,
     };
+    return result;
   }
 
   Future<void> _submitLogin() async {
@@ -204,25 +214,26 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _loading = true);
 
     try {
-      Map<String, dynamic>? user = await _authenticateFromErpUsers(
+      JsonMap? user = await _authenticateFromErpUsers(
         username: username,
         password: password,
         pin: pin,
         byPin: _usePinLogin,
       );
 
-      // احتياط لحساب المدير الافتراضي إذا لم يُنشأ الجدول أو كان فارغاً
+      // احتياط لحساب المدير الافتراضي إذا كان الجدول غير جاهز
       if (user == null &&
           !_usePinLogin &&
           username.toLowerCase() == 'admin' &&
           password == '1234') {
-        user = <String, dynamic>{
+        final adminPerms = await _loadRolePermissions('مدير عام');
+        user = {
           'id': 1,
           'full_name': 'المدير العام',
           'username': 'admin',
           'role': 'مدير عام',
           'is_active': 1,
-          'permissions': await _loadRolePermissions('مدير عام'),
+          'permissions': adminPerms,
         };
       }
 
@@ -238,10 +249,11 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
 
+      final JsonMap activeUser = user;
       setState(() => _loading = false);
       Navigator.of(context).pushReplacement(
-        MaterialPageRoute<void>(
-          builder: (_) => DashboardScreen(currentUser: user!),
+        MaterialPageRoute(
+          builder: (_) => DashboardScreen(currentUser: activeUser),
         ),
       );
     } catch (e) {
@@ -289,7 +301,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     color: surfaceColor,
                     borderRadius: BorderRadius.circular(20),
                     border: Border.all(color: borderColor),
-                    boxShadow: <BoxShadow>[
+                    boxShadow: [
                       BoxShadow(
                         color: Colors.black.withOpacity(isDark ? 0.35 : 0.06),
                         blurRadius: 24,
@@ -299,7 +311,7 @@ class _LoginScreenState extends State<LoginScreen> {
                   ),
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
-                    children: <Widget>[
+                    children: [
                       Container(
                         padding: const EdgeInsets.all(3),
                         decoration: BoxDecoration(
@@ -351,7 +363,7 @@ class _LoginScreenState extends State<LoginScreen> {
                           border: Border.all(color: borderColor),
                         ),
                         child: Row(
-                          children: <Widget>[
+                          children: [
                             Expanded(
                               child: InkWell(
                                 borderRadius: BorderRadius.circular(9),
@@ -412,7 +424,7 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      if (!_usePinLogin) ...<Widget>[
+                      if (!_usePinLogin) ...[
                         TextField(
                           controller: _userCtrl,
                           textInputAction: TextInputAction.next,
@@ -442,7 +454,7 @@ class _LoginScreenState extends State<LoginScreen> {
                             ),
                           ),
                         ),
-                      ] else ...<Widget>[
+                      ] else ...[
                         TextField(
                           controller: _pinCtrl,
                           obscureText: true,
@@ -486,7 +498,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                 ),
                         ),
                       ),
-                      if (_users.isNotEmpty) ...<Widget>[
+                      if (_users.isNotEmpty) ...[
                         const SizedBox(height: 16),
                         Align(
                           alignment: Alignment.centerRight,
