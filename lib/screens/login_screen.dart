@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:sqflite/sqflite.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'dashboard_screen.dart';
@@ -6,6 +7,11 @@ import 'dashboard_screen.dart';
 typedef JsonMap = Map<String, dynamic>;
 typedef BoolMap = Map<String, bool>;
 typedef SqlRow = Map<String, Object?>;
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
 
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
@@ -38,51 +44,56 @@ class _LoginScreenState extends State<LoginScreen> {
     super.dispose();
   }
 
+  Future<void> _ensureAuthTables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS erp_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        full_name TEXT NOT NULL DEFAULT '',
+        username TEXT UNIQUE NOT NULL,
+        password TEXT NOT NULL,
+        pin TEXT NOT NULL DEFAULT '1234',
+        role TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS role_permissions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role TEXT NOT NULL,
+        permission_key TEXT NOT NULL,
+        allowed INTEGER NOT NULL DEFAULT 1,
+        UNIQUE(role, permission_key)
+      )
+    ''');
+
+    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM erp_users');
+    final count =
+        countRes.isEmpty ? 0 : (countRes.first['c'] as num?)?.toInt() ?? 0;
+
+    if (count == 0) {
+      final SqlRow defaultAdmin = {
+        'full_name': 'المدير العام',
+        'username': 'admin',
+        'password': '1234',
+        'pin': '1234',
+        'role': 'مدير عام',
+        'is_active': 1,
+        'created_at': DateTime.now().toIso8601String(),
+      };
+      await db.insert(
+        'erp_users',
+        defaultAdmin,
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+  }
+
   Future<void> _initAuthTablesAndLoad() async {
     try {
       final db = await DbHelper.instance.database;
-
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS erp_users (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          full_name TEXT NOT NULL DEFAULT '',
-          username TEXT UNIQUE NOT NULL,
-          password TEXT NOT NULL,
-          pin TEXT NOT NULL DEFAULT '1234',
-          role TEXT NOT NULL,
-          is_active INTEGER NOT NULL DEFAULT 1,
-          created_at TEXT NOT NULL
-        )
-      ''');
-
-      await db.execute('''
-        CREATE TABLE IF NOT EXISTS role_permissions (
-          id INTEGER PRIMARY KEY AUTOINCREMENT,
-          role TEXT NOT NULL,
-          permission_key TEXT NOT NULL,
-          allowed INTEGER NOT NULL DEFAULT 1,
-          UNIQUE(role, permission_key)
-        )
-      ''');
-
-      final countRes =
-          await db.rawQuery('SELECT COUNT(*) as c FROM erp_users');
-      final count = countRes.isEmpty
-          ? 0
-          : (countRes.first['c'] as num?)?.toInt() ?? 0;
-
-      if (count == 0) {
-        final SqlRow defaultAdmin = {
-          'full_name': 'المدير العام',
-          'username': 'admin',
-          'password': '1234',
-          'pin': '1234',
-          'role': 'مدير عام',
-          'is_active': 1,
-          'created_at': DateTime.now().toIso8601String(),
-        };
-        await db.insert('erp_users', defaultAdmin);
-      }
+      await _ensureAuthTables(db);
 
       final rows = await db.query(
         'erp_users',
@@ -103,9 +114,16 @@ class _LoginScreenState extends State<LoginScreen> {
     }
   }
 
-  Future<BoolMap> _loadRolePermissions(String role) async {
-    final normalized = role.trim().toLowerCase();
-    if (normalized.contains('مدير') || normalized == 'admin') {
+  Future<BoolMap> _loadRolePermissions(
+    String role, {
+    String username = '',
+  }) async {
+    final normalizedRole = role.trim().toLowerCase();
+    final normalizedUser = username.trim().toLowerCase();
+
+    if (normalizedRole == 'مدير عام' ||
+        normalizedRole == 'admin' ||
+        normalizedUser == 'admin') {
       final BoolMap allAllowed = {
         'dashboard': true,
         'accounts': true,
@@ -120,13 +138,6 @@ class _LoginScreenState extends State<LoginScreen> {
       return allAllowed;
     }
 
-    final db = await DbHelper.instance.database;
-    final rows = await db.query(
-      'role_permissions',
-      where: 'role = ?',
-      whereArgs: [role],
-    );
-
     final BoolMap perms = {
       'dashboard': true,
       'accounts': false,
@@ -139,16 +150,28 @@ class _LoginScreenState extends State<LoginScreen> {
       'settings': false,
     };
 
-    for (final row in rows) {
-      final key = '${row['permission_key'] ?? ''}';
-      if (perms.containsKey(key)) {
-        final allowedVal = row['allowed'];
-        perms[key] = allowedVal == 1 ||
-            allowedVal == true ||
-            '$allowedVal' == '1' ||
-            '$allowedVal'.toLowerCase() == 'true';
+    try {
+      final db = await DbHelper.instance.database;
+      final rows = await db.query(
+        'role_permissions',
+        where: 'role = ?',
+        whereArgs: [role],
+      );
+
+      for (final row in rows) {
+        final key = '${row['permission_key'] ?? ''}';
+        if (perms.containsKey(key)) {
+          final allowedVal = row['allowed'];
+          perms[key] = allowedVal == 1 ||
+              allowedVal == true ||
+              '$allowedVal' == '1' ||
+              '$allowedVal'.toLowerCase() == 'true';
+        }
       }
+    } catch (_) {
+      // في حال تعذر قراءة الصلاحيات يبقى الدخول محصوراً بالرئيسية فقط
     }
+
     return perms;
   }
 
@@ -159,6 +182,7 @@ class _LoginScreenState extends State<LoginScreen> {
     required bool byPin,
   }) async {
     final db = await DbHelper.instance.database;
+    await _ensureAuthTables(db);
 
     List<SqlRow> rows;
     if (byPin) {
@@ -181,12 +205,16 @@ class _LoginScreenState extends State<LoginScreen> {
 
     final userRow = JsonMap.from(rows.first);
     final role = '${userRow['role'] ?? 'مستخدم'}';
-    final perms = await _loadRolePermissions(role);
+    final resolvedUsername = '${userRow['username'] ?? ''}';
+    final perms = await _loadRolePermissions(
+      role,
+      username: resolvedUsername,
+    );
 
     final JsonMap result = {
       'id': userRow['id'],
-      'full_name': '${userRow['full_name'] ?? userRow['username'] ?? ''}',
-      'username': '${userRow['username'] ?? ''}',
+      'full_name': '${userRow['full_name'] ?? resolvedUsername}',
+      'username': resolvedUsername,
       'role': role,
       'is_active': userRow['is_active'] ?? 1,
       'permissions': perms,
@@ -221,20 +249,37 @@ class _LoginScreenState extends State<LoginScreen> {
         byPin: _usePinLogin,
       );
 
-      // احتياط لحساب المدير الافتراضي إذا كان الجدول غير جاهز
+      // احتياط لحساب المدير الافتراضي فقط إذا لم يوجد صف admin أصلاً في الجدول
       if (user == null &&
           !_usePinLogin &&
           username.toLowerCase() == 'admin' &&
           password == '1234') {
-        final adminPerms = await _loadRolePermissions('مدير عام');
-        user = {
-          'id': 1,
-          'full_name': 'المدير العام',
-          'username': 'admin',
-          'role': 'مدير عام',
-          'is_active': 1,
-          'permissions': adminPerms,
-        };
+        try {
+          final db = await DbHelper.instance.database;
+          final existingAdmin = await db.query(
+            'erp_users',
+            columns: ['id'],
+            where: 'LOWER(username) = ?',
+            whereArgs: ['admin'],
+            limit: 1,
+          );
+          if (existingAdmin.isEmpty) {
+            final adminPerms = await _loadRolePermissions(
+              'مدير عام',
+              username: 'admin',
+            );
+            user = {
+              'id': 1,
+              'full_name': 'المدير العام',
+              'username': 'admin',
+              'role': 'مدير عام',
+              'is_active': 1,
+              'permissions': adminPerms,
+            };
+          }
+        } catch (_) {
+          // تجاهل والاعتماد على رسالة الخطأ المعتادة
+        }
       }
 
       if (!mounted) return;
@@ -252,7 +297,7 @@ class _LoginScreenState extends State<LoginScreen> {
       final JsonMap activeUser = user;
       setState(() => _loading = false);
       Navigator.of(context).pushReplacement(
-        MaterialPageRoute(
+        MaterialPageRoute<void>(
           builder: (_) => DashboardScreen(currentUser: activeUser),
         ),
       );
@@ -276,7 +321,7 @@ class _LoginScreenState extends State<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
-    final width = MediaQuery.of(context).size.width;
+    final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 820;
 
     final bgColor = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -303,7 +348,7 @@ class _LoginScreenState extends State<LoginScreen> {
                     border: Border.all(color: borderColor),
                     boxShadow: [
                       BoxShadow(
-                        color: Colors.black.withOpacity(isDark ? 0.35 : 0.06),
+                        color: _tint(Colors.black, isDark ? 0.35 : 0.06),
                         blurRadius: 24,
                         offset: const Offset(0, 10),
                       ),
@@ -325,10 +370,10 @@ class _LoginScreenState extends State<LoginScreen> {
                             width: 68,
                             height: 68,
                             fit: BoxFit.cover,
-                            errorBuilder: (_, __, ___) => Container(
+                            errorBuilder: (ctx, err, stack) => Container(
                               width: 68,
                               height: 68,
-                              color: AppTheme.sidebarBg,
+                              color: const Color(0xFF061B1F),
                               child: const Icon(
                                 Icons.layers_rounded,
                                 color: AppTheme.lightGold,
