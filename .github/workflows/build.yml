@@ -89,11 +89,12 @@ jobs:
 
           if [ -f "android/app/build.gradle.kts" ]; then
             sed -i -E 's/compileSdk[[:space:]]*=[[:space:]]*(flutter\.compileSdkVersion|[0-9]+)/compileSdk = 36/g' android/app/build.gradle.kts
-            sed -i -E 's/compileSdkVersion\((flutter\.compileSdkVersion|[0-9]+)\)/compileSdk = 36/g' android/app/build.gradle.kts
+            sed -i -E 's/compileSdkVersion\([[:space:]]*(flutter\.compileSdkVersion|[0-9]+)[[:space:]]*\)/compileSdk = 36/g' android/app/build.gradle.kts
             echo "--- android/app/build.gradle.kts compileSdk ---"
             grep -n "compileSdk" android/app/build.gradle.kts || true
           elif [ -f "android/app/build.gradle" ]; then
             sed -i -E 's/(compileSdk|compileSdkVersion)[[:space:]]*=?[[:space:]]*(flutter\.compileSdkVersion|[0-9]+)/compileSdk 36/g' android/app/build.gradle
+            sed -i -E 's/compileSdkVersion[[:space:]]*\([[:space:]]*(flutter\.compileSdkVersion|[0-9]+)[[:space:]]*\)/compileSdk 36/g' android/app/build.gradle
             echo "--- android/app/build.gradle compileSdk ---"
             grep -n "compileSdk" android/app/build.gradle || true
           fi
@@ -101,88 +102,89 @@ jobs:
           python3 - <<'PY'
           import os
           import re
+          import textwrap
 
           marker = "ONYX_FORCE_COMPILE_SDK"
 
-          kts_snippet = """
-          // ONYX_FORCE_COMPILE_SDK
-          subprojects {
-              val subproject = this
-              val forceCompileSdk: () -> Unit = {
-                  val androidExt = subproject.extensions.findByName("android")
-                  if (androidExt != null) {
-                      try {
-                          val getter = androidExt.javaClass.methods.firstOrNull {
-                              it.name == "getCompileSdk" && it.parameterCount == 0
-                          }
-                          val current = getter?.invoke(androidExt) as? Int
-                          if (current == null || current < 36) {
-                              val setter = androidExt.javaClass.methods.firstOrNull {
-                                  it.name == "setCompileSdk" &&
-                                      it.parameterCount == 1 &&
-                                      (it.parameterTypes[0] == Int::class.javaObjectType ||
-                                          it.parameterTypes[0] == Int::class.javaPrimitiveType)
-                              }
-                              if (setter != null) {
-                                  setter.invoke(androidExt, 36)
-                              } else {
-                                  val legacy = androidExt.javaClass.methods.firstOrNull {
-                                      it.name == "compileSdkVersion" &&
-                                          it.parameterCount == 1 &&
-                                          it.parameterTypes[0] == Int::class.javaPrimitiveType
-                                  }
-                                  legacy?.invoke(androidExt, 36)
-                              }
-                          }
-                      } catch (e: Exception) {
-                          subproject.logger.warn("ONYX_FORCE_COMPILE_SDK skipped for " + subproject.name + ": " + e.message)
-                      }
-                  }
-              }
-
-              if (subproject.state.executed) {
-                  forceCompileSdk()
-              } else {
-                  subproject.afterEvaluate {
-                      forceCompileSdk()
-                  }
-              }
-          }
-          """
-
-          groovy_snippet = """
-          // ONYX_FORCE_COMPILE_SDK
-          subprojects { subproject ->
-              def forceCompileSdk = {
-                  def androidExt = subproject.extensions.findByName("android")
-                  if (androidExt != null) {
-                      try {
-                          def current = null
+          kts_snippet = textwrap.dedent("""\
+              // ONYX_FORCE_COMPILE_SDK
+              subprojects {
+                  val subproject = this
+                  val forceCompileSdk: () -> Unit = {
+                      val androidExt = subproject.extensions.findByName("android")
+                      if (androidExt != null) {
                           try {
-                              current = androidExt.compileSdk
-                          } catch (ignored) {}
-                          if (current == null || (current instanceof Number && current < 36)) {
-                              try {
-                                  androidExt.compileSdk = 36
-                              } catch (ignored) {
-                                  androidExt.compileSdkVersion 36
+                              val getter = androidExt.javaClass.methods.firstOrNull {
+                                  it.name == "getCompileSdk" && it.parameterCount == 0
                               }
+                              val current = getter?.invoke(androidExt) as? Int
+                              if (current == null || current < 36) {
+                                  val setter = androidExt.javaClass.methods.firstOrNull {
+                                      it.name == "setCompileSdk" &&
+                                          it.parameterCount == 1 &&
+                                          (it.parameterTypes[0] == Int::class.javaObjectType ||
+                                              it.parameterTypes[0] == Int::class.javaPrimitiveType)
+                                  }
+                                  if (setter != null) {
+                                      setter.invoke(androidExt, 36)
+                                  } else {
+                                      val legacy = androidExt.javaClass.methods.firstOrNull {
+                                          it.name == "compileSdkVersion" &&
+                                              it.parameterCount == 1 &&
+                                              it.parameterTypes[0] == Int::class.javaPrimitiveType
+                                      }
+                                      legacy?.invoke(androidExt, 36)
+                                  }
+                              }
+                          } catch (e: Exception) {
+                              subproject.logger.warn("ONYX_FORCE_COMPILE_SDK skipped for " + subproject.name + ": " + e.message)
                           }
-                      } catch (Exception e) {
-                          subproject.logger.warn("ONYX_FORCE_COMPILE_SDK skipped for " + subproject.name + ": " + e.message)
+                      }
+                  }
+
+                  if (subproject.state.executed) {
+                      forceCompileSdk()
+                  } else {
+                      subproject.afterEvaluate {
+                          forceCompileSdk()
                       }
                   }
               }
+          """)
 
-              if (subproject.state.executed) {
-                  forceCompileSdk()
-              } else {
-                  subproject.afterEvaluate {
+          groovy_snippet = textwrap.dedent("""\
+              // ONYX_FORCE_COMPILE_SDK
+              subprojects { subproject ->
+                  def forceCompileSdk = {
+                      def androidExt = subproject.extensions.findByName("android")
+                      if (androidExt != null) {
+                          try {
+                              def current = null
+                              try {
+                                  current = androidExt.compileSdk
+                              } catch (ignored) {}
+                              if (current == null || (current instanceof Number && current < 36)) {
+                                  try {
+                                      androidExt.compileSdk = 36
+                                  } catch (ignored) {
+                                      androidExt.compileSdkVersion 36
+                                  }
+                              }
+                          } catch (Exception e) {
+                              subproject.logger.warn("ONYX_FORCE_COMPILE_SDK skipped for " + subproject.name + ": " + e.message)
+                          }
+                      }
+                  }
+
+                  if (subproject.state.executed) {
                       forceCompileSdk()
+                  } else {
+                      subproject.afterEvaluate {
+                          forceCompileSdk()
+                      }
                   }
               }
-          }
-          """
+          """)
 
           def patch_file(path, snippet):
               if not os.path.isfile(path):
@@ -193,7 +195,7 @@ jobs:
                   print(f"{path} already patched with {marker}.")
                   return
               match = re.search(
-                  r"""(?m)^subprojects\s*\{[^}]*evaluationDependsOn\s*\(\s*["']:app["']\s*\)""",
+                  r"""(?m)^subprojects\s*\{[^}]*evaluationDependsOn\s*\(?\s*["']:app["']\s*\)?""",
                   content,
               )
               if match:
@@ -278,7 +280,17 @@ jobs:
 
       - name: Build Android APK (release)
         working-directory: ${{ steps.proj.outputs.dir }}
-        run: flutter build apk --release --no-pub
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ]; then
+            flutter build apk --release --no-pub --dart-define="SUPABASE_URL=$SUPABASE_URL" --dart-define="SUPABASE_ANON_KEY=$SUPABASE_ANON_KEY"
+          else
+            echo "::warning::SUPABASE_URL or SUPABASE_ANON_KEY secret is missing in GitHub Secrets! Server activation will stay unconfigured in this APK."
+            flutter build apk --release --no-pub
+          fi
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
@@ -412,7 +424,17 @@ jobs:
 
       - name: Build Windows Release
         working-directory: ${{ steps.proj.outputs.dir }}
-        run: flutter build windows --release --no-pub
+        shell: pwsh
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:SUPABASE_URL) -and -not [string]::IsNullOrWhiteSpace($env:SUPABASE_ANON_KEY)) {
+            flutter build windows --release --no-pub "--dart-define=SUPABASE_URL=$env:SUPABASE_URL" "--dart-define=SUPABASE_ANON_KEY=$env:SUPABASE_ANON_KEY"
+          } else {
+            Write-Warning "SUPABASE_URL or SUPABASE_ANON_KEY secret is missing in GitHub Secrets! Server activation will stay unconfigured in this Windows build."
+            flutter build windows --release --no-pub
+          }
 
       - name: Package Windows Release ZIP
         shell: pwsh
