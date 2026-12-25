@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import 'accounts_screen.dart';
 import 'sales_screen.dart';
 import 'inventory_screen.dart';
 import 'treasury_screen.dart';
@@ -9,6 +10,36 @@ import 'settings_screen.dart';
 import 'login_screen.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
+typedef _JsonList = List<_JsonMap>;
+
+double _toDouble(dynamic value) {
+  if (value == null) return 0.0;
+  if (value is num) return value.toDouble();
+  return double.tryParse('$value'.trim()) ?? 0.0;
+}
+
+int _toInt(dynamic value) {
+  if (value == null) return 0;
+  if (value is num) return value.toInt();
+  return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
+}
+
+_JsonList _toJsonList(dynamic raw) {
+  final _JsonList result = [];
+  if (raw is Iterable) {
+    for (final item in raw) {
+      if (item is Map) {
+        result.add(_JsonMap.from(item));
+      }
+    }
+  }
+  return result;
+}
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
 
 class _NavItem {
   final int index;
@@ -19,7 +50,7 @@ class _NavItem {
 }
 
 class DashboardScreen extends StatefulWidget {
-  final Map<String, dynamic> currentUser;
+  final _JsonMap currentUser;
 
   const DashboardScreen({
     super.key,
@@ -31,12 +62,18 @@ class DashboardScreen extends StatefulWidget {
 }
 
 class _DashboardScreenState extends State<DashboardScreen> {
+  static const LinearGradient _sidebarGradient = LinearGradient(
+    colors: [Color(0xFF061B1F), AppTheme.darkTeal, AppTheme.primaryTeal],
+    begin: Alignment.topRight,
+    end: Alignment.bottomLeft,
+  );
+
   int _selectedIndex = 0;
   int _itemsCount = 0;
   int _invoicesCount = 0;
   double _totalSales = 0.0;
   int _lowStockCount = 0;
-  List<_JsonMap> _recentInvoices = [];
+  _JsonList _recentInvoices = [];
 
   static const List<String> _sectionTitles = [
     'الرئيسية › النظام المحاسبي',
@@ -95,17 +132,31 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Future<void> _loadDashboardStats() async {
-    final items = await DbHelper.instance.getItems();
-    final invoices = await DbHelper.instance.getInvoices('sale');
+    _JsonList items = [];
+    _JsonList invoices = [];
+
+    try {
+      final rawItems = await DbHelper.instance.getItems();
+      items = _toJsonList(rawItems);
+    } catch (_) {
+      items = [];
+    }
+
+    try {
+      final rawInvoices = await DbHelper.instance.getInvoices('sale');
+      invoices = _toJsonList(rawInvoices);
+    } catch (_) {
+      invoices = [];
+    }
 
     double salesSum = 0.0;
     for (final inv in invoices) {
-      salesSum += (inv['total'] as num?)?.toDouble() ?? 0.0;
+      salesSum += _toDouble(inv['total']);
     }
 
     int lowCount = 0;
     for (final it in items) {
-      final qty = (it['qty'] as num?)?.toInt() ?? 0;
+      final qty = _toInt(it['qty']);
       if (qty <= 15) lowCount++;
     }
 
@@ -115,31 +166,41 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _invoicesCount = invoices.length;
       _totalSales = salesSum;
       _lowStockCount = lowCount;
-      _recentInvoices =
-          invoices.take(5).map((e) => _JsonMap.from(e as Map)).toList();
+      _recentInvoices = invoices.take(5).toList();
     });
   }
 
   Future<void> _toggleThemeMode() async {
     final nextDark = AppTheme.themeModeNotifier.value != ThemeMode.dark;
-    AppTheme.themeModeNotifier.value =
-        nextDark ? ThemeMode.dark : ThemeMode.light;
-    await DbHelper.instance.saveSettingsMap({
-      'dark_mode': nextDark ? '1' : '0',
-    });
+    AppTheme.setDarkMode(nextDark);
+    try {
+      await DbHelper.instance.saveSettingsMap({
+        'dark_mode': nextDark ? '1' : '0',
+      });
+    } catch (_) {
+      // تجاهل خطأ حفظ الإعداد مؤقتاً مع الإبقاء على التغيير الفوري في الواجهة
+    }
     if (mounted) setState(() {});
   }
 
   void _logout() {
-    Navigator.of(context).pushReplacement(
-      MaterialPageRoute(builder: (_) => const LoginScreen()),
+    Navigator.of(context).pushAndRemoveUntil(
+      MaterialPageRoute<void>(builder: (_) => const LoginScreen()),
+      (route) => false,
     );
+  }
+
+  String _currentSectionTitle() {
+    if (_selectedIndex >= 0 && _selectedIndex < _sectionTitles.length) {
+      return _sectionTitles[_selectedIndex];
+    }
+    return _sectionTitles.first;
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
-    final width = MediaQuery.of(context).size.width;
+    final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 950;
     final bgColor = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
@@ -198,7 +259,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
         allNavItems.where((item) => _hasPermission(item.index)).toList();
 
     return Container(
-      decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
+      decoration: const BoxDecoration(gradient: _sidebarGradient),
       child: SafeArea(
         child: Column(
           children: [
@@ -216,10 +277,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   width: 52,
                   height: 52,
                   fit: BoxFit.cover,
-                  errorBuilder: (_, __, ___) => Container(
+                  errorBuilder: (ctx, err, stack) => Container(
                     width: 52,
                     height: 52,
-                    color: AppTheme.sidebarBg,
+                    color: AppTheme.darkTeal,
                     child: const Icon(
                       Icons.layers_rounded,
                       color: AppTheme.lightGold,
@@ -252,8 +313,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
               child: ListView(
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 children: navItems
-                    .map((item) =>
-                        _navTile(item.index, item.title, item.icon, isWide))
+                    .map(
+                      (item) => _navTile(
+                        item.index,
+                        item.title,
+                        item.icon,
+                        isWide,
+                      ),
+                    )
                     .toList(),
               ),
             ),
@@ -261,9 +328,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
               margin: const EdgeInsets.all(10),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.06),
+                color: _tint(Colors.white, 0.06),
                 borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Colors.white.withOpacity(0.1)),
+                border: Border.all(color: _tint(Colors.white, 0.1)),
               ),
               child: Row(
                 children: [
@@ -272,7 +339,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     backgroundColor: AppTheme.accentGold,
                     child: Icon(
                       Icons.person_rounded,
-                      color: AppTheme.sidebarBg,
+                      color: AppTheme.darkTeal,
                       size: 18,
                     ),
                   ),
@@ -332,7 +399,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onTap: () {
           setState(() => _selectedIndex = index);
           if (index == 0) _loadDashboardStats();
-          if (!isWide) Navigator.of(context).pop();
+          if (!isWide && Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
         },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
@@ -340,7 +409,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             gradient: active ? AppTheme.tealGradient : null,
             borderRadius: BorderRadius.circular(12),
             border: active
-                ? Border.all(color: AppTheme.lightGold.withOpacity(0.4))
+                ? Border.all(color: _tint(AppTheme.lightGold, 0.4))
                 : null,
           ),
           child: Row(
@@ -398,7 +467,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Text(
-                  _sectionTitles[_selectedIndex],
+                  _currentSectionTitle(),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -416,6 +485,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ],
             ),
           ),
+          if (_selectedIndex == 0)
+            IconButton(
+              tooltip: 'تحديث الإحصائيات',
+              onPressed: _loadDashboardStats,
+              icon: Icon(
+                Icons.refresh_rounded,
+                color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                size: 20,
+              ),
+            ),
           IconButton(
             tooltip: isDark ? 'الوضع الفاتح' : 'الوضع الداكن',
             onPressed: _toggleThemeMode,
@@ -429,10 +508,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
               decoration: BoxDecoration(
-                color: AppTheme.primaryTeal.withOpacity(isDark ? 0.25 : 0.1),
+                color: _tint(AppTheme.primaryTeal, isDark ? 0.25 : 0.1),
                 borderRadius: BorderRadius.circular(10),
-                border:
-                    Border.all(color: AppTheme.primaryTeal.withOpacity(0.4)),
+                border: Border.all(color: _tint(AppTheme.primaryTeal, 0.4)),
               ),
               child: Text(
                 '2026',
@@ -449,6 +527,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   Widget _buildCurrentView(bool isDark, bool isWide) {
+    final currentTitle = _currentSectionTitle();
+
     if (!_hasPermission(_selectedIndex)) {
       return Container(
         width: double.infinity,
@@ -464,7 +544,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
             const SizedBox(height: 12),
             Text(
-              'لا تملك صلاحية الوصول إلى ${_sectionTitles[_selectedIndex]}',
+              'لا تملك صلاحية الوصول إلى $currentTitle',
               textAlign: TextAlign.center,
               style: TextStyle(
                 fontSize: 16,
@@ -489,6 +569,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     switch (_selectedIndex) {
       case 0:
         return _buildOverview(isDark, isWide);
+      case 1:
+        return const AccountsScreen();
       case 2:
         return const SalesScreen();
       case 4:
@@ -514,7 +596,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
               const SizedBox(height: 12),
               Text(
-                'قسم ${_sectionTitles[_selectedIndex]}',
+                'قسم $currentTitle',
                 textAlign: TextAlign.center,
                 style: TextStyle(
                   fontSize: 16.5,
@@ -635,10 +717,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 )
               else
                 ..._recentInvoices.map((inv) {
-                  final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
-                  final isPaid = inv['status'] == 'مدفوعة';
+                  final total = _toDouble(inv['total']);
+                  final status = '${inv['status'] ?? 'غير محدد'}';
+                  final isPaid = status == 'مدفوعة';
                   final statusColor =
                       isPaid ? AppTheme.successGreen : AppTheme.accentGold;
+                  final partyName = '${inv['party_name'] ?? 'عميل نقدي'}';
+                  final invoiceNo = '${inv['invoice_no'] ?? '-'}';
+                  final date = '${inv['date'] ?? '-'}';
+
                   return Container(
                     margin: const EdgeInsets.only(bottom: 10),
                     padding: EdgeInsets.symmetric(
@@ -654,7 +741,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       children: [
                         CircleAvatar(
                           radius: isWide ? 19 : 16,
-                          backgroundColor: statusColor.withOpacity(0.15),
+                          backgroundColor: _tint(statusColor, 0.15),
                           child: Icon(
                             Icons.receipt_long_rounded,
                             color: statusColor,
@@ -667,7 +754,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '${inv['party_name']}',
+                                partyName,
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
@@ -677,11 +764,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                 ),
                               ),
                               Text(
-                                '${inv['invoice_no']}  •  ${inv['date']}',
+                                '$invoiceNo  •  $date',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
-                                style:
-                                    TextStyle(fontSize: 10.5, color: mutedColor),
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  color: mutedColor,
+                                ),
                               ),
                             ],
                           ),
@@ -699,7 +788,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               ),
                             ),
                             Text(
-                              '${inv['status']}',
+                              status,
                               style: TextStyle(
                                 color: statusColor,
                                 fontSize: 10.5,
@@ -738,7 +827,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Container(
             padding: EdgeInsets.all(isWide ? 10 : 8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(12),
             ),
             child: Icon(icon, color: color, size: isWide ? 22 : 19),
