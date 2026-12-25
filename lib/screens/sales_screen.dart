@@ -1,13 +1,20 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
 
 class SalesScreen extends StatefulWidget {
   const SalesScreen({super.key});
@@ -22,6 +29,13 @@ class _SalesScreenState extends State<SalesScreen> {
   final _customerCtrl = TextEditingController(text: 'عميل نقدي');
   final _discountCtrl = TextEditingController(text: '0');
   final _paidCtrl = TextEditingController();
+
+  static pw.Font? _pdfRegularFont;
+  static pw.Font? _pdfBoldFont;
+  static bool _pdfFontsChecked = false;
+  static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
+  static final RegExp _code128Regex = RegExp(r'^[\x20-\x7E]+$');
+  static final RegExp _unsafeFileChars = RegExp(r'[\\/:*?"<>|]');
 
   int _activeTab = 0; // 0: نقطة البيع، 1: سجل الفواتير
   bool _loading = true;
@@ -105,7 +119,48 @@ class _SalesScreenState extends State<SalesScreen> {
     return _toDouble(raw);
   }
 
-  Future<_ColumnSet> _getTableColumns(dynamic db, String tableName) async {
+  Object _numOrInt(double value) {
+    return value == value.roundToDouble() ? value.toInt() : value;
+  }
+
+  static Future<void> _loadPdfFontsIfAvailable() async {
+    if (_pdfFontsChecked) return;
+    _pdfFontsChecked = true;
+
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      _pdfRegularFont = pw.Font.ttf(regData);
+    } catch (_) {
+      _pdfRegularFont = null;
+    }
+
+    try {
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      _pdfBoldFont = pw.Font.ttf(boldData);
+    } catch (_) {
+      _pdfBoldFont = _pdfRegularFont;
+    }
+  }
+
+  static pw.TextDirection _textDir(
+    String text, {
+    required bool hasArabicFont,
+  }) {
+    if (hasArabicFont && _arabicRegex.hasMatch(text)) {
+      return pw.TextDirection.rtl;
+    }
+    return pw.TextDirection.ltr;
+  }
+
+  static bool _isValidCode128(String data) {
+    final trimmed = data.trim();
+    return trimmed.isNotEmpty && _code128Regex.hasMatch(trimmed);
+  }
+
+  Future<_ColumnSet> _getTableColumns(
+    DatabaseExecutor db,
+    String tableName,
+  ) async {
     final _ColumnSet cols = {};
     try {
       final rows = await db.rawQuery('PRAGMA table_info($tableName)');
@@ -122,7 +177,7 @@ class _SalesScreenState extends State<SalesScreen> {
     return cols;
   }
 
-  Future<void> _ensureSalesTables(dynamic db) async {
+  Future<void> _ensureSalesTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS invoices (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -152,6 +207,53 @@ class _SalesScreenState extends State<SalesScreen> {
         total REAL NOT NULL
       )
     ''');
+  }
+
+  Future<void> _adjustItemStock({
+    required DatabaseExecutor txn,
+    required _ColumnSet itemCols,
+    required String stockCol,
+    required dynamic rawItemId,
+    required String barcode,
+    required String itemName,
+    required double delta,
+  }) async {
+    if (stockCol.isEmpty || delta == 0) return;
+
+    String whereCol = '';
+    Object? whereVal;
+
+    if (rawItemId != null && itemCols.contains('id')) {
+      whereCol = 'id';
+      whereVal = rawItemId;
+    } else if (barcode.isNotEmpty && itemCols.contains('barcode')) {
+      whereCol = 'barcode';
+      whereVal = barcode;
+    } else if (itemName.isNotEmpty && itemCols.contains('name')) {
+      whereCol = 'name';
+      whereVal = itemName;
+    }
+
+    if (whereCol.isEmpty || whereVal == null) return;
+
+    final found = await txn.query(
+      'items',
+      where: '$whereCol = ?',
+      whereArgs: [whereVal],
+      limit: 1,
+    );
+    if (found.isEmpty) return;
+
+    final curQty = _toDouble(found.first[stockCol]);
+    final nextQty = curQty + delta;
+    final clampedQty = nextQty < 0 ? 0.0 : nextQty;
+    final _SqlRow upd = {stockCol: _numOrInt(clampedQty)};
+    await txn.update(
+      'items',
+      upd,
+      where: '$whereCol = ?',
+      whereArgs: [whereVal],
+    );
   }
 
   Future<void> _loadAll() async {
@@ -275,7 +377,9 @@ class _SalesScreenState extends State<SalesScreen> {
       final statusOk = _statusFilter == 'الكل' || st == _statusFilter;
       if (!statusOk) return false;
       if (q.isEmpty) return true;
-      final hay = '${inv['invoice_no'] ?? ''} ${inv['party_name'] ?? ''} ${inv['payment_method'] ?? ''}'.toLowerCase();
+      final hay =
+          '${inv['invoice_no'] ?? ''} ${inv['party_name'] ?? ''} ${inv['payment_method'] ?? ''}'
+              .toLowerCase();
       return hay.contains(q);
     }).toList();
   }
@@ -330,21 +434,28 @@ class _SalesScreenState extends State<SalesScreen> {
         existingIndex = i;
         break;
       }
-      if (id == null && '${line['item_name']}' == name) {
+      if (id == null && code.isNotEmpty && '${line['barcode'] ?? ''}' == code) {
+        existingIndex = i;
+        break;
+      }
+      if (id == null && code.isEmpty && '${line['item_name']}' == name) {
         existingIndex = i;
         break;
       }
     }
 
-    setState(() {
-      if (existingIndex >= 0) {
-        final currentQty = _toDouble(_cart[existingIndex]['qty']);
-        if (currentQty + 1 > maxQty) {
-          _showSnack('تجاوزت الرصيد المتاح ($maxQty)', isError: true);
-          return;
-        }
+    if (existingIndex >= 0) {
+      final currentQty = _toDouble(_cart[existingIndex]['qty']);
+      if (currentQty + 1 > maxQty) {
+        _showSnack('تجاوزت الرصيد المتاح ($maxQty)', isError: true);
+        return;
+      }
+      setState(() {
         _cart[existingIndex]['qty'] = currentQty + 1;
-      } else {
+        _syncPaidField();
+      });
+    } else {
+      setState(() {
         final _JsonMap line = {
           'item_id': id,
           'item_name': name,
@@ -354,9 +465,9 @@ class _SalesScreenState extends State<SalesScreen> {
           'max_qty': maxQty,
         };
         _cart.add(line);
-      }
-      _syncPaidField();
-    });
+        _syncPaidField();
+      });
+    }
   }
 
   void _changeCartQty(int index, double delta) {
@@ -431,7 +542,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
     final now = DateTime.now();
     final invoiceNo =
-        'INV-${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-${now.millisecondsSinceEpoch % 100000}';
+        'INV-${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-${now.millisecondsSinceEpoch % 1000000}';
     final dateStr =
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
 
@@ -448,8 +559,9 @@ class _SalesScreenState extends State<SalesScreen> {
 
       await db.transaction((txn) async {
         final invCols = await _getTableColumns(txn, 'invoices');
-        final SqlRow invRow = {
+        final _SqlRow invRow = {
           'invoice_no': invoiceNo,
+          'kind': 'sale',
           'type': 'sale',
           'party_name': customerName,
           'date': dateStr,
@@ -458,12 +570,13 @@ class _SalesScreenState extends State<SalesScreen> {
           'total': total,
           'paid': paid,
           'remaining': remaining,
+          'currency': 'USD',
           'payment_method': _paymentMethod,
           'status': status,
         };
 
         if (invCols.isNotEmpty) {
-          final SqlRow filteredRow = {};
+          final _SqlRow filteredRow = {};
           for (final entry in invRow.entries) {
             if (invCols.contains(entry.key)) {
               filteredRow[entry.key] = entry.value;
@@ -474,6 +587,7 @@ class _SalesScreenState extends State<SalesScreen> {
           await txn.insert('invoices', invRow);
         }
 
+        final lineCols = await _getTableColumns(txn, 'invoice_items');
         final itemCols = await _getTableColumns(txn, 'items');
         String stockCol = '';
         if (itemCols.contains('qty')) {
@@ -489,37 +603,42 @@ class _SalesScreenState extends State<SalesScreen> {
           final price = _toDouble(line['price']);
           final lineTotal = qty * price;
           final rawItemId = line['item_id'];
+          final lineName = '${line['item_name'] ?? ''}';
+          final lineBarcode = '${line['barcode'] ?? ''}'.trim();
 
-          final SqlRow lineRow = {
+          final _SqlRow lineRow = {
             'invoice_no': invoiceNo,
             'item_id': rawItemId,
-            'item_name': '${line['item_name']}',
-            'barcode': '${line['barcode'] ?? ''}',
-            'qty': qty,
+            'item_name': lineName,
+            'barcode': lineBarcode,
+            'qty': _numOrInt(qty),
             'price': price,
+            'discount': 0.0,
             'total': lineTotal,
+            'line_total': lineTotal,
           };
-          await txn.insert('invoice_items', lineRow);
 
-          if (stockCol.isNotEmpty && rawItemId != null) {
-            final found = await txn.query(
-              'items',
-              where: 'id = ?',
-              whereArgs: [rawItemId],
-              limit: 1,
-            );
-            if (found.isNotEmpty) {
-              final curQty = _toDouble(found.first[stockCol]);
-              final nextQty = curQty - qty;
-              final SqlRow upd = {stockCol: nextQty < 0 ? 0.0 : nextQty};
-              await txn.update(
-                'items',
-                upd,
-                where: 'id = ?',
-                whereArgs: [rawItemId],
-              );
+          if (lineCols.isNotEmpty) {
+            final _SqlRow filteredLineRow = {};
+            for (final entry in lineRow.entries) {
+              if (lineCols.contains(entry.key)) {
+                filteredLineRow[entry.key] = entry.value;
+              }
             }
+            await txn.insert('invoice_items', filteredLineRow);
+          } else {
+            await txn.insert('invoice_items', lineRow);
           }
+
+          await _adjustItemStock(
+            txn: txn,
+            itemCols: itemCols,
+            stockCol: stockCol,
+            rawItemId: rawItemId,
+            barcode: lineBarcode,
+            itemName: lineName,
+            delta: -qty,
+          );
         }
       });
 
@@ -536,6 +655,7 @@ class _SalesScreenState extends State<SalesScreen> {
         'status': status,
       };
 
+      if (!mounted) return;
       _clearCart();
       await _loadAll();
 
@@ -598,7 +718,7 @@ class _SalesScreenState extends State<SalesScreen> {
                     ...lines.map((l) {
                       final qty = _toDouble(l['qty']);
                       final price = _toDouble(l['price']);
-                      final lt = _toDouble(l['total']);
+                      final lt = _toDouble(l['total'] ?? l['line_total']);
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 4),
                         child: Row(
@@ -655,8 +775,50 @@ class _SalesScreenState extends State<SalesScreen> {
     );
   }
 
+  pw.Widget _pdfInfoRow(
+    String label,
+    String value, {
+    bool bold = false,
+    required bool hasArabicFont,
+  }) {
+    return pw.Padding(
+      padding: const pw.EdgeInsets.symmetric(vertical: 1),
+      child: pw.Row(
+        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+        crossAxisAlignment: pw.CrossAxisAlignment.start,
+        children: [
+          pw.Text(label, style: const pw.TextStyle(fontSize: 8)),
+          pw.SizedBox(width: 8),
+          pw.Flexible(
+            child: pw.Text(
+              value,
+              textAlign: pw.TextAlign.right,
+              textDirection: _textDir(value, hasArabicFont: hasArabicFont),
+              style: pw.TextStyle(
+                fontSize: 8,
+                fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _printThermalReceipt(_JsonMap inv, List<_JsonMap> lines) async {
     try {
+      await _loadPdfFontsIfAvailable();
+
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(
+              base: baseFont,
+              bold: boldFont ?? baseFont,
+            )
+          : null;
+
       final doc = pw.Document();
       final invNo = '${inv['invoice_no'] ?? '-'}';
       final date = '${inv['date'] ?? '-'}';
@@ -665,8 +827,11 @@ class _SalesScreenState extends State<SalesScreen> {
       final subtotal = _toDouble(inv['subtotal']);
       final discount = _toDouble(inv['discount']);
       final total = _toDouble(inv['total']);
-      final paid = _toDouble(inv['paid']);
+      final paid = _toDouble(inv['paid'] ?? total);
       final remaining = _toDouble(inv['remaining']);
+      final safeInvNo = invNo.trim().replaceAll(_unsafeFileChars, '_');
+      final fileName =
+          'invoice_${safeInvNo.isEmpty ? 'receipt' : safeInvNo}.pdf';
 
       final List<pw.Widget> lineWidgets = [];
       for (final l in lines) {
@@ -679,13 +844,16 @@ class _SalesScreenState extends State<SalesScreen> {
             padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
             child: pw.Row(
               mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
                 pw.Expanded(
                   child: pw.Text(
                     name,
+                    textDirection: _textDir(name, hasArabicFont: hasArabicFont),
                     style: const pw.TextStyle(fontSize: 7.5),
                   ),
                 ),
+                pw.SizedBox(width: 6),
                 pw.Text(
                   '${q.toStringAsFixed(0)} x ${p.toStringAsFixed(2)} = ${t.toStringAsFixed(2)}',
                   style: const pw.TextStyle(fontSize: 7.5),
@@ -700,8 +868,10 @@ class _SalesScreenState extends State<SalesScreen> {
         pw.Page(
           pageFormat: PdfPageFormat.roll80,
           margin: const pw.EdgeInsets.all(10),
+          theme: theme,
           build: (pw.Context context) {
             return pw.Column(
+              mainAxisSize: pw.MainAxisSize.min,
               crossAxisAlignment: pw.CrossAxisAlignment.center,
               children: [
                 pw.Text(
@@ -717,39 +887,26 @@ class _SalesScreenState extends State<SalesScreen> {
                   style: const pw.TextStyle(fontSize: 8.5),
                 ),
                 pw.Divider(),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text('Invoice:', style: const pw.TextStyle(fontSize: 8)),
-                    pw.Text(
-                      invNo,
-                      style: pw.TextStyle(
-                        fontSize: 8,
-                        fontWeight: pw.FontWeight.bold,
-                      ),
-                    ),
-                  ],
+                _pdfInfoRow(
+                  'Invoice:',
+                  invNo,
+                  bold: true,
+                  hasArabicFont: hasArabicFont,
                 ),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text('Date:', style: const pw.TextStyle(fontSize: 8)),
-                    pw.Text(date, style: const pw.TextStyle(fontSize: 8)),
-                  ],
+                _pdfInfoRow(
+                  'Date:',
+                  date,
+                  hasArabicFont: hasArabicFont,
                 ),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text('Customer:', style: const pw.TextStyle(fontSize: 8)),
-                    pw.Text(party, style: const pw.TextStyle(fontSize: 8)),
-                  ],
+                _pdfInfoRow(
+                  'Customer:',
+                  party,
+                  hasArabicFont: hasArabicFont,
                 ),
-                pw.Row(
-                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-                  children: [
-                    pw.Text('Status:', style: const pw.TextStyle(fontSize: 8)),
-                    pw.Text(status, style: const pw.TextStyle(fontSize: 8)),
-                  ],
+                _pdfInfoRow(
+                  'Status:',
+                  status,
+                  hasArabicFont: hasArabicFont,
                 ),
                 if (lineWidgets.isNotEmpty) ...[
                   pw.Divider(),
@@ -765,6 +922,7 @@ class _SalesScreenState extends State<SalesScreen> {
                           ),
                         ),
                       ),
+                      pw.SizedBox(width: 6),
                       pw.Text(
                         'Qty x Price',
                         style: pw.TextStyle(
@@ -849,14 +1007,16 @@ class _SalesScreenState extends State<SalesScreen> {
                       ),
                     ],
                   ),
-                pw.SizedBox(height: 10),
-                pw.BarcodeWidget(
-                  barcode: pw.Barcode.code128(),
-                  data: invNo,
-                  width: 140,
-                  height: 36,
-                  drawText: false,
-                ),
+                if (_isValidCode128(invNo)) ...[
+                  pw.SizedBox(height: 10),
+                  pw.BarcodeWidget(
+                    barcode: pw.Barcode.code128(),
+                    data: invNo.trim(),
+                    width: 140,
+                    height: 36,
+                    drawText: false,
+                  ),
+                ],
                 pw.SizedBox(height: 6),
                 pw.Text(
                   'Thank you for your business!',
@@ -870,6 +1030,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: fileName,
       );
     } catch (e) {
       _showSnack('تعذر تشغيل الطباعة: $e', isError: true);
@@ -930,25 +1091,17 @@ class _SalesScreenState extends State<SalesScreen> {
 
         if (stockCol.isNotEmpty) {
           for (final l in lines) {
-            final itemId = l['item_id'];
             final soldQty = _toDouble(l['qty']);
-            if (itemId != null && soldQty > 0) {
-              final found = await txn.query(
-                'items',
-                where: 'id = ?',
-                whereArgs: [itemId],
-                limit: 1,
+            if (soldQty > 0) {
+              await _adjustItemStock(
+                txn: txn,
+                itemCols: itemCols,
+                stockCol: stockCol,
+                rawItemId: l['item_id'],
+                barcode: '${l['barcode'] ?? ''}'.trim(),
+                itemName: '${l['item_name'] ?? ''}'.trim(),
+                delta: soldQty,
               );
-              if (found.isNotEmpty) {
-                final curQty = _toDouble(found.first[stockCol]);
-                final SqlRow upd = {stockCol: curQty + soldQty};
-                await txn.update(
-                  'items',
-                  upd,
-                  where: 'id = ?',
-                  whereArgs: [itemId],
-                );
-              }
             }
           }
         }
@@ -1296,7 +1449,7 @@ class _SalesScreenState extends State<SalesScreen> {
                 crossAxisCount: isWide ? 3 : 2,
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 10,
-                mainAxisExtent: 108,
+                mainAxisExtent: 114,
               ),
               itemBuilder: (ctx, idx) {
                 final it = list[idx];
@@ -1320,7 +1473,7 @@ class _SalesScreenState extends State<SalesScreen> {
                       borderRadius: BorderRadius.circular(12),
                       border: Border.all(
                         color: outOfStock
-                            ? AppTheme.dangerRed.withOpacity(0.35)
+                            ? _tint(AppTheme.dangerRed, 0.35)
                             : borderColor,
                       ),
                     ),
@@ -1372,13 +1525,11 @@ class _SalesScreenState extends State<SalesScreen> {
                                 vertical: 2,
                               ),
                               decoration: BoxDecoration(
-                                color: stockColor.withOpacity(0.15),
+                                color: _tint(stockColor, 0.15),
                                 borderRadius: BorderRadius.circular(6),
                               ),
                               child: Text(
-                                outOfStock
-                                    ? 'نفد'
-                                    : '${_toInt(qty)} متاح',
+                                outOfStock ? 'نفد' : '${_toInt(qty)} متاح',
                                 style: TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.bold,
@@ -1458,7 +1609,7 @@ class _SalesScreenState extends State<SalesScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _cart.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final line = _cart[idx];
                 final qty = _toDouble(line['qty']);
@@ -1580,7 +1731,7 @@ class _SalesScreenState extends State<SalesScreen> {
               return ChoiceChip(
                 label: Text(method, style: const TextStyle(fontSize: 11)),
                 selected: selected,
-                selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                 onSelected: (_) {
                   setState(() {
                     _paymentMethod = method;
@@ -1727,7 +1878,7 @@ class _SalesScreenState extends State<SalesScreen> {
         width: 28,
         height: 28,
         decoration: BoxDecoration(
-          color: AppTheme.primaryTeal.withOpacity(0.14),
+          color: _tint(AppTheme.primaryTeal, 0.14),
           borderRadius: BorderRadius.circular(8),
         ),
         child: Icon(icon, size: 17, color: AppTheme.primaryTeal),
@@ -1819,7 +1970,7 @@ class _SalesScreenState extends State<SalesScreen> {
                   return ChoiceChip(
                     label: Text(st, style: const TextStyle(fontSize: 11.5)),
                     selected: active,
-                    selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                    selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                     onSelected: (_) => setState(() => _statusFilter = st),
                   );
                 }).toList(),
@@ -1842,7 +1993,7 @@ class _SalesScreenState extends State<SalesScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: list.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final inv = list[idx];
                 final total = _toDouble(inv['total']);
@@ -1867,7 +2018,7 @@ class _SalesScreenState extends State<SalesScreen> {
                     children: [
                       CircleAvatar(
                         radius: 18,
-                        backgroundColor: stColor.withOpacity(0.15),
+                        backgroundColor: _tint(stColor, 0.15),
                         child: Icon(
                           Icons.receipt_long_rounded,
                           color: stColor,
@@ -1968,7 +2119,7 @@ class _SalesScreenState extends State<SalesScreen> {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(icon, color: color, size: 19),
