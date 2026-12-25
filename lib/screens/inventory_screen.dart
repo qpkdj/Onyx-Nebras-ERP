@@ -1,13 +1,55 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
+
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
+
+Object _numOrInt(double value) {
+  if (value.isFinite && value == value.roundToDouble()) {
+    return value.toInt();
+  }
+  return value;
+}
+
+MapEntry<String, Object>? _resolveItemWhereKey(
+  _ColumnSet cols,
+  _JsonMap item, {
+  String nameCol = 'name',
+  String codeCol = 'barcode',
+}) {
+  if (cols.contains('id') && item['id'] != null) {
+    return MapEntry('id', item['id'] as Object);
+  }
+  if (codeCol.isNotEmpty && cols.contains(codeCol)) {
+    final code = '${item[codeCol] ?? ''}'.trim();
+    if (code.isNotEmpty) return MapEntry(codeCol, code);
+  }
+  if (cols.contains('barcode')) {
+    final bc = '${item['barcode'] ?? ''}'.trim();
+    if (bc.isNotEmpty) return MapEntry('barcode', bc);
+  }
+  if (nameCol.isNotEmpty && cols.contains(nameCol)) {
+    final nm = '${item[nameCol] ?? ''}'.trim();
+    if (nm.isNotEmpty) return MapEntry(nameCol, nm);
+  }
+  if (cols.contains('name')) {
+    final nm = '${item['name'] ?? item['item_name'] ?? ''}'.trim();
+    if (nm.isNotEmpty) return MapEntry('name', nm);
+  }
+  return null;
+}
 
 class InventoryScreen extends StatefulWidget {
   const InventoryScreen({super.key});
@@ -18,6 +60,12 @@ class InventoryScreen extends StatefulWidget {
 
 class _InventoryScreenState extends State<InventoryScreen> {
   final _searchCtrl = TextEditingController();
+
+  static pw.Font? _pdfRegularFont;
+  static pw.Font? _pdfBoldFont;
+  static bool _pdfFontsChecked = false;
+  static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
+  static final RegExp _code128Regex = RegExp(r'^[\x20-\x7E]+$');
 
   int _activeTab = 0; // 0: الأصناف، 1: المستودعات، 2: التسويات، 3: التحويلات
   bool _loading = true;
@@ -48,6 +96,35 @@ class _InventoryScreenState extends State<InventoryScreen> {
     super.dispose();
   }
 
+  static Future<void> _loadPdfFontsIfAvailable() async {
+    if (_pdfFontsChecked) return;
+    _pdfFontsChecked = true;
+
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      _pdfRegularFont = pw.Font.ttf(regData);
+    } catch (_) {
+      _pdfRegularFont = null;
+    }
+
+    try {
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      _pdfBoldFont = pw.Font.ttf(boldData);
+    } catch (_) {
+      _pdfBoldFont = _pdfRegularFont;
+    }
+  }
+
+  static pw.TextDirection _textDir(
+    String text, {
+    required bool hasArabicFont,
+  }) {
+    if (hasArabicFont && _arabicRegex.hasMatch(text)) {
+      return pw.TextDirection.rtl;
+    }
+    return pw.TextDirection.ltr;
+  }
+
   _JsonMap _toMap(dynamic raw) {
     if (raw is Map) {
       return _JsonMap.from(raw);
@@ -75,21 +152,6 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return '${now.year}-$m-$d $h:$min';
   }
 
-  String _refCode(String prefix) {
-    final now = DateTime.now();
-    final m = now.month.toString().padLeft(2, '0');
-    final d = now.day.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
-    return '$prefix-${now.year}$m$d-$suffix';
-  }
-
-  String _pickCol(_ColumnSet cols, List<String> candidates) {
-    for (final c in candidates) {
-      if (cols.contains(c)) return c;
-    }
-    return '';
-  }
-
   String _itemName(_JsonMap item) {
     final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
     return name.isEmpty ? 'صنف' : name;
@@ -100,7 +162,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   String _itemCategory(_JsonMap item) {
-    final cat = '${item['category'] ?? item['group_name'] ?? item['cat'] ?? ''}'.trim();
+    final cat =
+        '${item['category'] ?? item['group_name'] ?? item['cat'] ?? ''}'.trim();
     return cat.isEmpty ? 'عام' : cat;
   }
 
@@ -115,7 +178,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
   }
 
   double _itemCost(_JsonMap item) {
-    final raw = item['cost_price'] ?? item['buy_price'] ?? item['purchase_price'] ?? item['cost'];
+    final raw = item['cost_price'] ??
+        item['buy_price'] ??
+        item['purchase_price'] ??
+        item['cost'];
     return _toDouble(raw);
   }
 
@@ -138,10 +204,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   String _safeAsciiBarcode(_JsonMap item) {
     final raw = _itemCode(item);
-    final isAscii = RegExp(r'^[\x20-\x7E]+$').hasMatch(raw);
-    if (raw.isNotEmpty && isAscii) return raw;
-    final id = item['id'] ?? '000';
-    return 'ITEM-$id';
+    if (raw.isNotEmpty && _code128Regex.hasMatch(raw)) return raw;
+    final id = item['id'];
+    if (id != null) return 'ITEM-$id';
+    final hash = _itemName(item).hashCode.abs().toString();
+    return 'ITEM-${hash.length > 6 ? hash.substring(0, 6) : hash}';
   }
 
   String _pdfSafeText(String raw, String fallback) {
@@ -149,7 +216,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return cleaned.isEmpty ? fallback : cleaned;
   }
 
-  Future<_ColumnSet> _getTableColumns(dynamic db, String tableName) async {
+  Future<_ColumnSet> _getTableColumns(
+    DatabaseExecutor db,
+    String tableName,
+  ) async {
     final _ColumnSet cols = {};
     try {
       final rows = await db.rawQuery('PRAGMA table_info($tableName)');
@@ -166,7 +236,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return cols;
   }
 
-  Future<void> _ensureInventoryTables(dynamic db) async {
+  Future<void> _addColumnIfMissing(
+    DatabaseExecutor db,
+    _ColumnSet cols,
+    String table,
+    String colName,
+    String definition,
+  ) async {
+    if (cols.contains(colName)) return;
+    try {
+      await db.execute('ALTER TABLE $table ADD COLUMN $colName $definition');
+      cols.add(colName);
+    } catch (_) {
+      // تجاهل إن أُضيف العمود بالفعل
+    }
+  }
+
+  Future<void> _ensureInventoryTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -181,6 +267,22 @@ class _InventoryScreenState extends State<InventoryScreen> {
         warehouse TEXT DEFAULT 'المستودع الرئيسي'
       )
     ''');
+
+    // ترقية آمنة لجدول items المنشأ عبر db_helper.dart لحفظ الحقول الإضافية دون كسر price أو barcode
+    final itemCols = await _getTableColumns(db, 'items');
+    if (itemCols.isNotEmpty) {
+      await _addColumnIfMissing(db, itemCols, 'items', 'category', "TEXT DEFAULT 'عام'");
+      await _addColumnIfMissing(db, itemCols, 'items', 'unit', "TEXT DEFAULT 'حبة'");
+      await _addColumnIfMissing(db, itemCols, 'items', 'cost_price', 'REAL NOT NULL DEFAULT 0');
+      await _addColumnIfMissing(db, itemCols, 'items', 'min_qty', 'REAL NOT NULL DEFAULT 15');
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'warehouse',
+        "TEXT DEFAULT 'المستودع الرئيسي'",
+      );
+    }
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS warehouses (
@@ -230,7 +332,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         : ((_toMap(countRes.first)['c'] as num?)?.toInt() ?? 0);
 
     if (count == 0) {
-      final SqlRow mainWh = {
+      final _SqlRow mainWh = {
         'name': 'المستودع الرئيسي',
         'location': 'الفرع الرئيسي',
         'manager': 'أمين المخزن',
@@ -238,7 +340,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
         'notes': 'المستودع الافتراضي للنظام',
         'created_at': _formatNow(),
       };
-      await db.insert('warehouses', mainWh);
+      await db.insert(
+        'warehouses',
+        mainWh,
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
     }
   }
 
@@ -344,7 +450,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
       }
       if (!filterOk) return false;
       if (q.isEmpty) return true;
-      final hay = '${_itemName(it)} ${_itemCode(it)} ${_itemCategory(it)} ${_itemWarehouse(it)}'.toLowerCase();
+      final hay =
+          '${_itemName(it)} ${_itemCode(it)} ${_itemCategory(it)} ${_itemWarehouse(it)}'
+              .toLowerCase();
       return hay.contains(q);
     }).toList();
   }
@@ -396,12 +504,20 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
 
     if (confirmed != true) return;
-    final id = item['id'];
-    if (id == null) return;
 
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('items', where: 'id = ?', whereArgs: [id]);
+      final cols = await _getTableColumns(db, 'items');
+      final whereEntry = _resolveItemWhereKey(cols, item);
+      if (whereEntry == null) {
+        _showSnack('تعذر تحديد مفتاح الصنف لحذفه', isError: true);
+        return;
+      }
+      await db.delete(
+        'items',
+        where: '${whereEntry.key} = ?',
+        whereArgs: [whereEntry.value],
+      );
       await _loadAll();
       _showSnack('تم حذف الصنف بنجاح');
     } catch (e) {
@@ -427,8 +543,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   Future<void> _deleteWarehouse(_JsonMap wh) async {
     if (_warehouses.length <= 1) {
-      _showSnack('يجب الإبقاء على مستودع واحد على الأقل في النظام',
-          isError: true);
+      _showSnack(
+        'يجب الإبقاء على مستودع واحد على الأقل في النظام',
+        isError: true,
+      );
       return;
     }
     final name = '${wh['name'] ?? ''}';
@@ -473,8 +591,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   Future<void> _openAdjustmentDialog() async {
     if (_items.isEmpty) {
-      _showSnack('أضف صنفاً واحداً على الأقل قبل تنفيذ تسوية جردية',
-          isError: true);
+      _showSnack(
+        'أضف صنفاً واحداً على الأقل قبل تنفيذ تسوية جردية',
+        isError: true,
+      );
       return;
     }
     final saved = await showDialog<bool>(
@@ -521,7 +641,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
     if (confirmed != true) return;
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('stock_adjustments', where: 'id = ?', whereArgs: [adj['id']]);
+      await db.delete(
+        'stock_adjustments',
+        where: 'id = ?',
+        whereArgs: [adj['id']],
+      );
       await _loadAll();
       _showSnack('تم حذف سجل التسوية');
     } catch (e) {
@@ -535,8 +659,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
       return;
     }
     if (_warehouseNames.length < 2) {
-      _showSnack('أضف مستودعاً ثانياً على الأقل لإتمام التحويل بين المستودعات',
-          isError: true);
+      _showSnack(
+        'أضف مستودعاً ثانياً على الأقل لإتمام التحويل بين المستودعات',
+        isError: true,
+      );
       return;
     }
     final saved = await showDialog<bool>(
@@ -581,7 +707,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
     if (confirmed != true) return;
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('stock_transfers', where: 'id = ?', whereArgs: [tr['id']]);
+      await db.delete(
+        'stock_transfers',
+        where: 'id = ?',
+        whereArgs: [tr['id']],
+      );
       await _loadAll();
       _showSnack('تم حذف سجل التحويل');
     } catch (e) {
@@ -603,9 +733,20 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   Future<void> _printBarcodeLabelsPdf(_JsonMap item, int count) async {
     try {
-      final safeCount = count > 100 ? 100 : count;
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
+      final safeCount = count.clamp(1, 100);
       final code = _safeAsciiBarcode(item);
-      final labelName = _pdfSafeText(_itemName(item), 'Item #${item['id'] ?? ''}');
+      final rawName = _itemName(item);
+      final labelName = hasArabicFont
+          ? rawName
+          : _pdfSafeText(rawName, 'Item #${item['id'] ?? code}');
       final price = _itemSalePrice(item);
 
       final doc = pw.Document();
@@ -619,6 +760,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         doc.addPage(
           pw.Page(
             pageFormat: labelFormat,
+            theme: theme,
             build: (pw.Context ctx) {
               return pw.Column(
                 mainAxisAlignment: pw.MainAxisAlignment.center,
@@ -635,6 +777,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   pw.Text(
                     labelName,
                     maxLines: 1,
+                    textDirection: _textDir(
+                      labelName,
+                      hasArabicFont: hasArabicFont,
+                    ),
                     style: pw.TextStyle(
                       fontSize: 8,
                       fontWeight: pw.FontWeight.bold,
@@ -674,6 +820,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'barcode_$code.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة ملصقات الباركود: $e', isError: true);
@@ -682,6 +829,14 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   Future<void> _printInventoryReportPdf() async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
       final doc = pw.Document();
       final List<pw.TableRow> rows = [];
 
@@ -689,19 +844,22 @@ class _InventoryScreenState extends State<InventoryScreen> {
         pw.TableRow(
           decoration: const pw.BoxDecoration(color: PdfColors.grey300),
           children: [
-            _pdfCell('Barcode', bold: true),
-            _pdfCell('Item', bold: true),
-            _pdfCell('Qty', bold: true),
-            _pdfCell('Cost', bold: true),
-            _pdfCell('Sale', bold: true),
-            _pdfCell('Total Value', bold: true),
+            _pdfCell('Barcode', bold: true, hasArabicFont: hasArabicFont),
+            _pdfCell('Item', bold: true, hasArabicFont: hasArabicFont),
+            _pdfCell('Qty', bold: true, hasArabicFont: hasArabicFont),
+            _pdfCell('Cost', bold: true, hasArabicFont: hasArabicFont),
+            _pdfCell('Sale', bold: true, hasArabicFont: hasArabicFont),
+            _pdfCell('Total Value', bold: true, hasArabicFont: hasArabicFont),
           ],
         ),
       );
 
       for (final it in _filteredItems) {
         final code = _safeAsciiBarcode(it);
-        final name = _pdfSafeText(_itemName(it), 'Item #${it['id'] ?? ''}');
+        final rawName = _itemName(it);
+        final name = hasArabicFont
+            ? rawName
+            : _pdfSafeText(rawName, 'Item #${it['id'] ?? code}');
         final qty = _itemQty(it);
         final cost = _itemCost(it);
         final sale = _itemSalePrice(it);
@@ -710,12 +868,12 @@ class _InventoryScreenState extends State<InventoryScreen> {
         rows.add(
           pw.TableRow(
             children: [
-              _pdfCell(code),
-              _pdfCell(name),
-              _pdfCell(_formatQty(qty)),
-              _pdfCell('\$${cost.toStringAsFixed(2)}'),
-              _pdfCell('\$${sale.toStringAsFixed(2)}'),
-              _pdfCell('\$${val.toStringAsFixed(2)}'),
+              _pdfCell(code, hasArabicFont: hasArabicFont),
+              _pdfCell(name, hasArabicFont: hasArabicFont),
+              _pdfCell(_formatQty(qty), hasArabicFont: hasArabicFont),
+              _pdfCell('\$${cost.toStringAsFixed(2)}', hasArabicFont: hasArabicFont),
+              _pdfCell('\$${sale.toStringAsFixed(2)}', hasArabicFont: hasArabicFont),
+              _pdfCell('\$${val.toStringAsFixed(2)}', hasArabicFont: hasArabicFont),
             ],
           ),
         );
@@ -725,6 +883,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         pw.MultiPage(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) {
             return [
               pw.Text(
@@ -759,6 +918,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'inventory_report.pdf',
       );
     } catch (e) {
       _showSnack('تعذر تصدير تقرير الجرد PDF: $e', isError: true);
@@ -774,11 +934,27 @@ class _InventoryScreenState extends State<InventoryScreen> {
     required String note,
   }) async {
     try {
+      await _loadPdfFontsIfAvailable();
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
+          : null;
+
+      final safeItemName =
+          hasArabicFont ? itemName : _pdfSafeText(itemName, 'Item');
+      final safeNote = hasArabicFont ? note : _pdfSafeText(note, '-');
+      final safeRef = _code128Regex.hasMatch(refNo.trim())
+          ? refNo.trim()
+          : 'REF-001';
+
       final doc = pw.Document();
       doc.addPage(
         pw.Page(
           pageFormat: PdfPageFormat.a5,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) {
             return pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -799,23 +975,48 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   ),
                 ),
                 pw.Divider(height: 18),
-                pw.Text('Ref No: $refNo', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Ref No: $refNo',
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 4),
-                pw.Text('Date: $date', style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Date: $date',
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 4),
-                pw.Text('Item: ${_pdfSafeText(itemName, "Item")}',
-                    style: const pw.TextStyle(fontSize: 10)),
+                pw.Text(
+                  'Item: $safeItemName',
+                  textDirection: _textDir(
+                    safeItemName,
+                    hasArabicFont: hasArabicFont,
+                  ),
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
                 pw.SizedBox(height: 8),
-                pw.Text(details, style: const pw.TextStyle(fontSize: 10.5)),
+                pw.Text(
+                  details,
+                  textDirection: _textDir(
+                    details,
+                    hasArabicFont: hasArabicFont,
+                  ),
+                  style: const pw.TextStyle(fontSize: 10.5),
+                ),
                 if (note.trim().isNotEmpty) ...[
                   pw.SizedBox(height: 8),
-                  pw.Text('Note: ${_pdfSafeText(note, "-")}',
-                      style: const pw.TextStyle(fontSize: 9.5)),
+                  pw.Text(
+                    'Note: $safeNote',
+                    textDirection: _textDir(
+                      safeNote,
+                      hasArabicFont: hasArabicFont,
+                    ),
+                    style: const pw.TextStyle(fontSize: 9.5),
+                  ),
                 ],
                 pw.SizedBox(height: 24),
                 pw.BarcodeWidget(
                   barcode: pw.Barcode.code128(),
-                  data: RegExp(r'^[\x20-\x7E]+$').hasMatch(refNo) ? refNo : 'REF-001',
+                  data: safeRef,
                   width: 150,
                   height: 36,
                   drawText: false,
@@ -828,17 +1029,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
+        name: '$safeRef.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة السند: $e', isError: true);
     }
   }
 
-  pw.Widget _pdfCell(String text, {bool bold = false}) {
+  pw.Widget _pdfCell(
+    String text, {
+    bool bold = false,
+    required bool hasArabicFont,
+  }) {
     return pw.Padding(
       padding: const pw.EdgeInsets.all(5),
       child: pw.Text(
         text,
+        textDirection: _textDir(text, hasArabicFont: hasArabicFont),
         style: pw.TextStyle(
           fontSize: 8.5,
           fontWeight: bold ? pw.FontWeight.bold : pw.FontWeight.normal,
@@ -914,7 +1121,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   'قريب النفاد / نفد',
                   '$_lowOrOutCount',
                   Icons.warning_amber_rounded,
-                  _lowOrOutCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen,
+                  _lowOrOutCount > 0
+                      ? AppTheme.dangerRed
+                      : AppTheme.successGreen,
                   isDark,
                 ),
               ],
@@ -925,11 +1134,29 @@ class _InventoryScreenState extends State<InventoryScreen> {
             if (_activeTab == 0)
               _buildItemsTab(isDark, isWide, titleColor, mutedColor, borderColor)
             else if (_activeTab == 1)
-              _buildWarehousesTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildWarehousesTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else if (_activeTab == 2)
-              _buildAdjustmentsTab(isDark, isWide, titleColor, mutedColor, borderColor)
+              _buildAdjustmentsTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
             else
-              _buildTransfersTab(isDark, isWide, titleColor, mutedColor, borderColor),
+              _buildTransfersTab(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              ),
           ],
         );
       },
@@ -1030,10 +1257,30 @@ class _InventoryScreenState extends State<InventoryScreen> {
         spacing: 6,
         runSpacing: 6,
         children: [
-          _tabChip(0, 'الأصناف (${_items.length})', Icons.inventory_2_outlined, mutedColor),
-          _tabChip(1, 'المستودعات (${_warehouses.length})', Icons.warehouse_outlined, mutedColor),
-          _tabChip(2, 'التسويات (${_adjustments.length})', Icons.tune_rounded, mutedColor),
-          _tabChip(3, 'التحويلات (${_transfers.length})', Icons.swap_horiz_rounded, mutedColor),
+          _tabChip(
+            0,
+            'الأصناف (${_items.length})',
+            Icons.inventory_2_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            1,
+            'المستودعات (${_warehouses.length})',
+            Icons.warehouse_outlined,
+            mutedColor,
+          ),
+          _tabChip(
+            2,
+            'التسويات (${_adjustments.length})',
+            Icons.tune_rounded,
+            mutedColor,
+          ),
+          _tabChip(
+            3,
+            'التحويلات (${_transfers.length})',
+            Icons.swap_horiz_rounded,
+            mutedColor,
+          ),
         ],
       ),
     );
@@ -1123,7 +1370,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   return ChoiceChip(
                     label: Text(st, style: const TextStyle(fontSize: 11.5)),
                     selected: _stockFilter == st,
-                    selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                    selectedColor: _tint(AppTheme.primaryTeal, 0.24),
                     onSelected: (_) => setState(() => _stockFilter = st),
                   );
                 }).toList(),
@@ -1148,7 +1395,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: list.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final it = list[idx];
                 final name = _itemName(it);
@@ -1163,7 +1410,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
                 final stColor = qty <= 0
                     ? AppTheme.dangerRed
-                    : (qty <= minQty ? AppTheme.accentGold : AppTheme.successGreen);
+                    : (qty <= minQty
+                        ? AppTheme.accentGold
+                        : AppTheme.successGreen);
                 final stLabel = qty <= 0
                     ? 'نفد'
                     : (qty <= minQty ? 'قريب النفاد' : 'متوفر');
@@ -1185,7 +1434,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         children: [
                           CircleAvatar(
                             radius: 18,
-                            backgroundColor: stColor.withOpacity(0.15),
+                            backgroundColor: _tint(stColor, 0.15),
                             child: Icon(
                               Icons.inventory_2_rounded,
                               color: stColor,
@@ -1219,7 +1468,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
                                   '${code.isEmpty ? "بدون باركود" : "باركود: $code"}  •  $wh  •  الوحدة: $unit',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(fontSize: 11, color: mutedColor),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: mutedColor,
+                                  ),
                                 ),
                               ],
                             ),
@@ -1348,7 +1600,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
             itemCount: _warehouses.length,
-            separatorBuilder: (_, __) => const SizedBox(height: 8),
+            separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
             itemBuilder: (ctx, idx) {
               final wh = _warehouses[idx];
               final name = '${wh['name'] ?? ''}';
@@ -1379,7 +1631,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   children: [
                     CircleAvatar(
                       radius: 19,
-                      backgroundColor: AppTheme.primaryTeal.withOpacity(0.15),
+                      backgroundColor: _tint(AppTheme.primaryTeal, 0.15),
                       child: const Icon(
                         Icons.warehouse_rounded,
                         color: AppTheme.primaryTeal,
@@ -1410,8 +1662,16 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           Wrap(
                             spacing: 6,
                             children: [
-                              _badge('$itemCount صنف', AppTheme.brightTeal, isDark),
-                              _badge('الكمية: ${_formatQty(qtySum)}', AppTheme.accentGold, isDark),
+                              _badge(
+                                '$itemCount صنف',
+                                AppTheme.brightTeal,
+                                isDark,
+                              ),
+                              _badge(
+                                'الكمية: ${_formatQty(qtySum)}',
+                                AppTheme.accentGold,
+                                isDark,
+                              ),
                             ],
                           ),
                         ],
@@ -1423,7 +1683,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
                       icon: Icon(
                         Icons.edit_outlined,
                         size: 20,
-                        color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                        color: isDark
+                            ? AppTheme.lightGold
+                            : AppTheme.primaryTeal,
                       ),
                     ),
                     IconButton(
@@ -1496,7 +1758,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _adjustments.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final adj = _adjustments[idx];
                 final refNo = '${adj['ref_no'] ?? '-'}';
@@ -1508,7 +1770,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 final reason = '${adj['reason'] ?? ''}'.trim();
                 final date = '${adj['date'] ?? ''}';
                 final positive = changeQty >= 0;
-                final col = positive ? AppTheme.successGreen : AppTheme.dangerRed;
+                final col =
+                    positive ? AppTheme.successGreen : AppTheme.dangerRed;
 
                 return Container(
                   padding: EdgeInsets.symmetric(
@@ -1524,9 +1787,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
                     children: [
                       CircleAvatar(
                         radius: 18,
-                        backgroundColor: col.withOpacity(0.15),
+                        backgroundColor: _tint(col, 0.15),
                         child: Icon(
-                          positive ? Icons.trending_up_rounded : Icons.trending_down_rounded,
+                          positive
+                              ? Icons.trending_up_rounded
+                              : Icons.trending_down_rounded,
                           color: col,
                           size: 19,
                         ),
@@ -1555,12 +1820,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
                               '$refNo  •  $date  •  ${adj['warehouse_name'] ?? 'المستودع الرئيسي'}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
                             ),
                             if (reason.isNotEmpty)
                               Text(
                                 'السبب: $reason',
-                                style: TextStyle(fontSize: 11, color: mutedColor),
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: mutedColor,
+                                ),
                               ),
                           ],
                         ),
@@ -1589,13 +1860,16 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           refNo: refNo,
                           date: date,
                           itemName: itemName,
-                          details: 'Old Qty: ${_formatQty(oldQty)}   |   Change: ${positive ? "+" : ""}${_formatQty(changeQty)}   |   New Qty: ${_formatQty(newQty)}',
+                          details:
+                              'Old Qty: ${_formatQty(oldQty)}   |   Change: ${positive ? "+" : ""}${_formatQty(changeQty)}   |   New Qty: ${_formatQty(newQty)}',
                           note: reason,
                         ),
                         icon: Icon(
                           Icons.print_rounded,
                           size: 19,
-                          color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
                         ),
                       ),
                       IconButton(
@@ -1668,7 +1942,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
               itemCount: _transfers.length,
-              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final tr = _transfers[idx];
                 final refNo = '${tr['ref_no'] ?? '-'}';
@@ -1693,7 +1967,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                     children: [
                       CircleAvatar(
                         radius: 18,
-                        backgroundColor: AppTheme.brightTeal.withOpacity(0.16),
+                        backgroundColor: _tint(AppTheme.brightTeal, 0.16),
                         child: const Icon(
                           Icons.swap_horiz_rounded,
                           color: AppTheme.brightTeal,
@@ -1727,7 +2001,10 @@ class _InventoryScreenState extends State<InventoryScreen> {
                               '$refNo  •  $date${note.isEmpty ? "" : "  •  $note"}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 10.5, color: mutedColor),
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
                             ),
                           ],
                         ),
@@ -1742,18 +2019,31 @@ class _InventoryScreenState extends State<InventoryScreen> {
                       ),
                       IconButton(
                         tooltip: 'طباعة سند تحويل',
-                        onPressed: () => _printMovementPdf(
-                          title: 'Warehouse Transfer Voucher',
-                          refNo: refNo,
-                          date: date,
-                          itemName: itemName,
-                          details: 'From: ${_pdfSafeText(fromWh, "Warehouse A")}   ->   To: ${_pdfSafeText(toWh, "Warehouse B")}   |   Qty: ${_formatQty(qty)}',
-                          note: note,
-                        ),
+                        onPressed: () {
+                          final hasFont = _pdfRegularFont != null ||
+                              _pdfBoldFont != null;
+                          final safeFrom = hasFont
+                              ? fromWh
+                              : _pdfSafeText(fromWh, 'Warehouse A');
+                          final safeTo = hasFont
+                              ? toWh
+                              : _pdfSafeText(toWh, 'Warehouse B');
+                          _printMovementPdf(
+                            title: 'Warehouse Transfer Voucher',
+                            refNo: refNo,
+                            date: date,
+                            itemName: itemName,
+                            details:
+                                'From: $safeFrom   ->   To: $safeTo   |   Qty: ${_formatQty(qty)}',
+                            note: note,
+                          );
+                        },
                         icon: Icon(
                           Icons.print_rounded,
                           size: 19,
-                          color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
                         ),
                       ),
                       IconButton(
@@ -1779,9 +2069,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withOpacity(isDark ? 0.22 : 0.12),
+        color: _tint(color, isDark ? 0.22 : 0.12),
         borderRadius: BorderRadius.circular(7),
-        border: Border.all(color: color.withOpacity(0.4)),
+        border: Border.all(color: _tint(color, 0.4)),
       ),
       child: Text(
         text,
@@ -1812,7 +2102,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(icon, color: color, size: 19),
@@ -1900,7 +2190,11 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
     _unitCtrl = TextEditingController(
       text: '${e?['unit'] ?? 'حبة'}',
     );
-    final rawCost = e?['cost_price'] ?? e?['buy_price'] ?? e?['purchase_price'] ?? e?['cost'] ?? 0;
+    final rawCost = e?['cost_price'] ??
+        e?['buy_price'] ??
+        e?['purchase_price'] ??
+        e?['cost'] ??
+        0;
     final rawSale = e?['sale_price'] ?? e?['price'] ?? e?['unit_price'] ?? 0;
     final rawQty = e?['qty'] ?? e?['quantity'] ?? e?['stock'] ?? 0;
     final rawMin = e?['min_qty'] ?? e?['reorder_level'] ?? 15;
@@ -1910,7 +2204,8 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
     _qtyCtrl = TextEditingController(text: '$rawQty');
     _minCtrl = TextEditingController(text: '$rawMin');
 
-    final existingWh = '${e?['warehouse'] ?? e?['warehouse_name'] ?? ''}'.trim();
+    final existingWh =
+        '${e?['warehouse'] ?? e?['warehouse_name'] ?? ''}'.trim();
     final List<String> opts = [];
     for (final w in widget.warehouses) {
       if (!opts.contains(w)) opts.add(w);
@@ -1920,8 +2215,9 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
     }
     if (opts.isEmpty) opts.add('المستودع الرئيسي');
     _whOptions = opts;
-    _selectedWarehouse =
-        existingWh.isNotEmpty && opts.contains(existingWh) ? existingWh : opts.first;
+    _selectedWarehouse = existingWh.isNotEmpty && opts.contains(existingWh)
+        ? existingWh
+        : opts.first;
   }
 
   @override
@@ -1945,7 +2241,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
   }
 
   void _generateBarcode() {
-    final ts = DateTime.now().millisecondsSinceEpoch.toString();
+    final ts = DateTime.now().microsecondsSinceEpoch.toString();
     final tail = ts.length > 8 ? ts.substring(ts.length - 8) : ts;
     _codeCtrl.text = 'ONX$tail';
     setState(() {});
@@ -1966,7 +2262,9 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       return;
     }
     if (cost < 0 || sale < 0 || qty < 0) {
-      setState(() => _errorText = 'تحقق من صحة الأرقام المدخلة (لا تقبل قيماً سالبة)');
+      setState(
+        () => _errorText = 'تحقق من صحة الأرقام المدخلة (لا تقبل قيماً سالبة)',
+      );
       return;
     }
 
@@ -1979,16 +2277,22 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       final db = await DbHelper.instance.database;
       final rawCols = await db.rawQuery('PRAGMA table_info(items)');
       final _ColumnSet cols = {};
+      bool barcodeIsPk = false;
+
       for (final r in rawCols) {
         final colName = '${r['name'] ?? ''}'.trim();
         if (colName.isNotEmpty) cols.add(colName);
+        if (colName == 'barcode' && ((r['pk'] as num?)?.toInt() ?? 0) > 0) {
+          barcodeIsPk = true;
+        }
       }
 
       final nameCol = _pickCol(cols, ['name', 'item_name']);
       final codeCol = _pickCol(cols, ['barcode', 'code', 'sku']);
       final catCol = _pickCol(cols, ['category', 'group_name', 'cat']);
       final unitCol = _pickCol(cols, ['unit']);
-      final costCol = _pickCol(cols, ['cost_price', 'buy_price', 'purchase_price', 'cost']);
+      final costCol =
+          _pickCol(cols, ['cost_price', 'buy_price', 'purchase_price', 'cost']);
       final saleCol = _pickCol(cols, ['sale_price', 'price', 'unit_price']);
       final qtyCol = _pickCol(cols, ['qty', 'quantity', 'stock']);
       final minCol = _pickCol(cols, ['min_qty', 'reorder_level']);
@@ -1996,16 +2300,34 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       final createdCol = _pickCol(cols, ['created_at']);
       final updatedCol = _pickCol(cols, ['updated_at']);
 
-      if (code.isNotEmpty && codeCol.isNotEmpty) {
+      // إذا كان barcode مفتاحاً أساسياً (db_helper.dart) وتُرك فارغاً نولّد كوداً فريداً
+      String effectiveCode = code;
+      if (!_isEditing && barcodeIsPk && effectiveCode.isEmpty) {
+        final seq =
+            (DateTime.now().microsecondsSinceEpoch % 100000000).toString();
+        effectiveCode = 'ONX${seq.padLeft(8, '0')}';
+      }
+
+      if (effectiveCode.isNotEmpty && codeCol.isNotEmpty) {
         final dup = await db.query(
           'items',
           where: 'LOWER($codeCol) = LOWER(?)',
-          whereArgs: [code],
+          whereArgs: [effectiveCode],
         );
         if (dup.isNotEmpty) {
-          final foundId = dup.first['id'];
-          final selfId = widget.existing?['id'];
-          if (!_isEditing || foundId != selfId) {
+          bool isSameRow = false;
+          if (_isEditing) {
+            if (cols.contains('id') && widget.existing?['id'] != null) {
+              isSameRow = dup.first['id'] == widget.existing?['id'];
+            } else {
+              final oldCode =
+                  '${widget.existing?[codeCol] ?? ''}'.trim().toLowerCase();
+              isSameRow = oldCode.isNotEmpty &&
+                  oldCode == effectiveCode.toLowerCase();
+            }
+          }
+          if (!isSameRow) {
+            if (!mounted) return;
             setState(() {
               _saving = false;
               _errorText = 'الباركود مستخدم مسبقاً لصنف آخر';
@@ -2015,26 +2337,44 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         }
       }
 
-      final SqlRow values = {};
+      final _SqlRow values = {};
       if (nameCol.isNotEmpty) values[nameCol] = name;
-      if (codeCol.isNotEmpty) values[codeCol] = code;
+      if (codeCol.isNotEmpty && (_isEditing || effectiveCode.isNotEmpty)) {
+        values[codeCol] = effectiveCode;
+      } else if (codeCol.isNotEmpty && !barcodeIsPk) {
+        values[codeCol] = effectiveCode;
+      }
       if (catCol.isNotEmpty) values[catCol] = cat;
       if (unitCol.isNotEmpty) values[unitCol] = unit;
       if (costCol.isNotEmpty) values[costCol] = cost;
       if (saleCol.isNotEmpty) values[saleCol] = sale;
-      if (qtyCol.isNotEmpty) values[qtyCol] = qty;
-      if (minCol.isNotEmpty) values[minCol] = minQty < 0 ? 15.0 : minQty;
+      if (qtyCol.isNotEmpty) values[qtyCol] = _numOrInt(qty);
+      if (minCol.isNotEmpty) values[minCol] = _numOrInt(minQty < 0 ? 15 : minQty);
       if (whCol.isNotEmpty) values[whCol] = _selectedWarehouse;
       if (updatedCol.isNotEmpty) {
         values[updatedCol] = DateTime.now().toIso8601String();
       }
 
       if (_isEditing) {
+        final whereEntry = _resolveItemWhereKey(
+          cols,
+          widget.existing!,
+          nameCol: nameCol,
+          codeCol: codeCol,
+        );
+        if (whereEntry == null) {
+          if (!mounted) return;
+          setState(() {
+            _saving = false;
+            _errorText = 'تعذر تحديد مفتاح الصنف للتحديث';
+          });
+          return;
+        }
         await db.update(
           'items',
           values,
-          where: 'id = ?',
-          whereArgs: [widget.existing?['id']],
+          where: '${whereEntry.key} = ?',
+          whereArgs: [whereEntry.value],
         );
       } else {
         if (createdCol.isNotEmpty) {
@@ -2075,10 +2415,10 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: AppTheme.dangerRed.withOpacity(0.12),
+                      color: _tint(AppTheme.dangerRed, 0.12),
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(
-                        color: AppTheme.dangerRed.withOpacity(0.4),
+                        color: _tint(AppTheme.dangerRed, 0.4),
                       ),
                     ),
                     child: Text(
@@ -2136,16 +2476,24 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                     Expanded(
                       child: TextField(
                         controller: _costCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(labelText: 'سعر التكلفة (\$)'),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'سعر التكلفة (\$)',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: TextField(
                         controller: _saleCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(labelText: 'سعر البيع (\$)'),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'سعر البيع (\$)',
+                        ),
                       ),
                     ),
                   ],
@@ -2156,16 +2504,24 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                     Expanded(
                       child: TextField(
                         controller: _qtyCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(labelText: 'الرصيد الحالي'),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'الرصيد الحالي',
+                        ),
                       ),
                     ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: TextField(
                         controller: _minCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                        decoration: const InputDecoration(labelText: 'حد التنبيه'),
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const InputDecoration(
+                          labelText: 'حد التنبيه',
+                        ),
                       ),
                     ),
                   ],
@@ -2276,6 +2632,7 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
       );
       if (dup.isNotEmpty) {
         if (!_isEditing || dup.first['id'] != widget.existing?['id']) {
+          if (!mounted) return;
           setState(() {
             _saving = false;
             _errorText = 'يوجد مستودع مسجل بهذا الاسم مسبقاً';
@@ -2288,7 +2645,7 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
       final dateStr =
           '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
 
-      final SqlRow values = {
+      final _SqlRow values = {
         'name': name,
         'location': _locCtrl.text.trim(),
         'manager': _mgrCtrl.text.trim(),
@@ -2297,12 +2654,34 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
       };
 
       if (_isEditing) {
-        await db.update(
-          'warehouses',
-          values,
-          where: 'id = ?',
-          whereArgs: [widget.existing?['id']],
-        );
+        final oldName = '${widget.existing?['name'] ?? ''}'.trim();
+        await db.transaction((txn) async {
+          await txn.update(
+            'warehouses',
+            values,
+            where: 'id = ?',
+            whereArgs: [widget.existing?['id']],
+          );
+          if (oldName.isNotEmpty && oldName != name) {
+            final rawCols = await txn.rawQuery('PRAGMA table_info(items)');
+            String whCol = '';
+            for (final r in rawCols) {
+              final cn = '${r['name'] ?? ''}'.trim();
+              if (cn == 'warehouse' || cn == 'warehouse_name') {
+                whCol = cn;
+                break;
+              }
+            }
+            if (whCol.isNotEmpty) {
+              await txn.update(
+                'items',
+                {whCol: name},
+                where: '$whCol = ?',
+                whereArgs: [oldName],
+              );
+            }
+          }
+        });
       } else {
         values['created_at'] = dateStr;
         await db.insert('warehouses', values);
@@ -2422,9 +2801,17 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
   @override
   void initState() {
     super.initState();
-    _selectedWarehouse = widget.warehouses.isNotEmpty
-        ? widget.warehouses.first
-        : 'المستودع الرئيسي';
+    final firstWh = widget.items.isNotEmpty
+        ? '${widget.items.first['warehouse'] ?? widget.items.first['warehouse_name'] ?? ''}'
+            .trim()
+        : '';
+    if (firstWh.isNotEmpty && widget.warehouses.contains(firstWh)) {
+      _selectedWarehouse = firstWh;
+    } else {
+      _selectedWarehouse = widget.warehouses.isNotEmpty
+          ? widget.warehouses.first
+          : 'المستودع الرئيسي';
+    }
   }
 
   @override
@@ -2472,7 +2859,8 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
     final d = now.day.toString().padLeft(2, '0');
     final h = now.hour.toString().padLeft(2, '0');
     final min = now.minute.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
+    final suffix =
+        (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
     final refNo = 'ADJ-${now.year}$m$d-$suffix';
     final dateStr = '${now.year}-$m-$d $h:$min';
 
@@ -2500,12 +2888,20 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
           stockCol = 'stock';
         }
 
-        if (stockCol.isNotEmpty && itemId != null) {
-          final SqlRow upd = {stockCol: newQty};
-          await txn.update('items', upd, where: 'id = ?', whereArgs: [itemId]);
+        final whereEntry = _resolveItemWhereKey(cols, item);
+        if (stockCol.isEmpty || whereEntry == null) {
+          throw StateError('تعذر تحديد مفتاح الصنف أو عمود الكمية');
         }
 
-        final SqlRow logRow = {
+        final _SqlRow upd = {stockCol: _numOrInt(newQty)};
+        await txn.update(
+          'items',
+          upd,
+          where: '${whereEntry.key} = ?',
+          whereArgs: [whereEntry.value],
+        );
+
+        final _SqlRow logRow = {
           'ref_no': refNo,
           'item_id': itemId,
           'item_name': itemName,
@@ -2623,7 +3019,9 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _qtyCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: InputDecoration(
                     labelText: _adjType == 'تعيين رصيد فعلي'
                         ? 'الرصيد الفعلي بعد الجرد'
@@ -2633,7 +3031,9 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _reasonCtrl,
-                  decoration: const InputDecoration(labelText: 'السبب / الملاحظة'),
+                  decoration: const InputDecoration(
+                    labelText: 'السبب / الملاحظة',
+                  ),
                 ),
               ],
             ),
@@ -2716,7 +3116,8 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     }
 
     final item = widget.items[_selectedItemIndex];
-    final currentQty = _toDouble(item['qty'] ?? item['quantity'] ?? item['stock']);
+    final currentQty =
+        _toDouble(item['qty'] ?? item['quantity'] ?? item['stock']);
     if (qty > currentQty) {
       setState(() => _errorText = 'الكمية تتجاوز الرصيد المتاح ($currentQty)');
       return;
@@ -2730,7 +3131,8 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     final d = now.day.toString().padLeft(2, '0');
     final h = now.hour.toString().padLeft(2, '0');
     final min = now.minute.toString().padLeft(2, '0');
-    final suffix = (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
+    final suffix =
+        (now.millisecondsSinceEpoch % 100000).toString().padLeft(5, '0');
     final refNo = 'TRF-${now.year}$m$d-$suffix';
     final dateStr = '${now.year}-$m-$d $h:$min';
 
@@ -2742,7 +3144,7 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     try {
       final db = await DbHelper.instance.database;
       await db.transaction((txn) async {
-        final SqlRow logRow = {
+        final _SqlRow logRow = {
           'ref_no': refNo,
           'item_id': itemId,
           'item_name': itemName,
@@ -2755,19 +3157,26 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
         await txn.insert('stock_transfers', logRow);
 
         // عند تحويل كامل الرصيد نحدّث موقع المستودع في جدول الأصناف إن وُجد العمود
-        if (qty >= currentQty && itemId != null) {
+        if (qty >= currentQty) {
           final rawCols = await txn.rawQuery('PRAGMA table_info(items)');
+          final _ColumnSet cols = {};
           String whCol = '';
           for (final r in rawCols) {
             final cn = '${r['name'] ?? ''}'.trim();
+            if (cn.isNotEmpty) cols.add(cn);
             if (cn == 'warehouse' || cn == 'warehouse_name') {
               whCol = cn;
-              break;
             }
           }
-          if (whCol.isNotEmpty) {
-            final SqlRow upd = {whCol: _toWh};
-            await txn.update('items', upd, where: 'id = ?', whereArgs: [itemId]);
+          final whereEntry = _resolveItemWhereKey(cols, item);
+          if (whCol.isNotEmpty && whereEntry != null) {
+            final _SqlRow upd = {whCol: _toWh};
+            await txn.update(
+              'items',
+              upd,
+              where: '${whereEntry.key} = ?',
+              whereArgs: [whereEntry.value],
+            );
           }
         }
       });
@@ -2871,7 +3280,9 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
                 const SizedBox(height: 10),
                 TextField(
                   controller: _qtyCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
                   decoration: const InputDecoration(labelText: 'الكمية المحولة'),
                 ),
                 const SizedBox(height: 10),
@@ -2934,10 +3345,14 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('الصنف: ${widget.itemName}',
-                style: const TextStyle(fontWeight: FontWeight.bold)),
-            Text('رمز الباركود: ${widget.barcodeValue}',
-                style: const TextStyle(fontSize: 12)),
+            Text(
+              'الصنف: ${widget.itemName}',
+              style: const TextStyle(fontWeight: FontWeight.bold),
+            ),
+            Text(
+              'رمز الباركود: ${widget.barcodeValue}',
+              style: const TextStyle(fontSize: 12),
+            ),
             const SizedBox(height: 12),
             TextField(
               controller: _countCtrl,
@@ -2961,8 +3376,8 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
               foregroundColor: Colors.white,
             ),
             onPressed: () {
-              final count = int.tryParse(_countCtrl.text.trim()) ?? 1;
-              Navigator.of(context).pop(count <= 0 ? 1 : count);
+              final rawCount = int.tryParse(_countCtrl.text.trim()) ?? 1;
+              Navigator.of(context).pop(rawCount.clamp(1, 100));
             },
             icon: const Icon(Icons.print_rounded, size: 17),
             label: const Text('طباعة'),
