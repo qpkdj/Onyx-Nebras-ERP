@@ -1,5 +1,5 @@
-name: onyx_nebras_erp # مهم: أبقِ الاسم الحالي كما هو إذا كانت ملفات lib/ تستخدم اسماً آخر في الاستيراد
-description: "Onyx Nebras ERP - Offline-First Accounting & POS (Android & Windows)"
+name: onyx_nebras_erp
+description: "Onyx Nebras ERP - Offline-First Accounting and POS"
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -11,58 +11,23 @@ dependencies:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
-
-  # الأيقونات الأساسية
   cupertino_icons:
-
-  # قاعدة البيانات المحلية (SQLite) على Android وWindows
   sqflite:
   sqflite_common_ffi:
-
-  # المسارات والإعدادات المحلية
   path:
   path_provider:
   shared_preferences:
-
-  # اختيار وتصدير الملفات والطباعة الحرارية وPDF
   file_picker: '>=8.0.0'
   pdf:
   printing:
-
-  # تنسيق التواريخ والأرقام (بدون تحديد رقم لتتوافق تلقائياً مع flutter_localizations)
   intl:
-
-  # --- حزم اختيارية / مشروطة ---
-  # أزل علامة # فقط عن الحزمة التي يستوردها أحد ملفاتك داخل lib/ أو إذا احتجت إليها:
-  # onyx_core:
-  #   path: ../../packages/onyx_core
-  # sqlite3_flutter_libs:     # فعّلها فقط إذا ظهر خطأ فقدان sqlite3.dll على Windows
-  # crypto:                   # لتشفير كلمات المرور (SHA-256) في شاشة الدخول والمستخدمين
-  # mobile_scanner:           # لقراءة الباركود بالكاميرا على Android
-  # barcode_widget:           # لعرض الباركود مباشرةً داخل واجهات Flutter
-  # share_plus:               # لمشاركة الفواتير والتقارير على Android
-  # image_picker:             # لاختيار صور الأصناف أو الشعار
-  # url_launcher:             # لفتح روابط خارجية أو واتساب الدعم
-  # supabase_flutter:         # للمزامنة السحابية لاحقاً إن كانت شاشة تستخدمه
-  # window_manager:           # للتحكم بحجم وحواف نافذة Windows
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints:
-  # flutter_launcher_icons:   # فعّلها فقط إذا كنت تولّد الأيقونات تلقائياً
 
 flutter:
   uses-material-design: true
-
-  # تأكد من وجود مجلد assets/images/ فعلياً في المستودع (وإلا علّق السطرين أدناه مؤقتاً)
   assets:
     - assets/images/
-
-  # لإضافة خط عربي محلي مستقبلاً (مع تغيير customFontFamily في app_theme.dart إلى 'Cairo'):
-  # fonts:
-  #   - family: Cairo
-  #     fonts:
-  #       - asset: assets/fonts/Cairo-Regular.ttf
-  #       - asset: assets/fonts/Cairo-Bold.ttf
-  #         weight: 700
