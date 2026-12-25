@@ -69,7 +69,7 @@ jobs:
         shell: bash
         run: |
           if [ ! -f "android/app/build.gradle" ] && [ ! -f "android/app/build.gradle.kts" ]; then
-            echo "android/app/build.gradle not found — generating Android files..."
+            echo "android/app/build.gradle not found - generating Android files..."
             PKG_NAME=$(grep -E '^name:' pubspec.yaml | head -n1 | sed -E 's/^name:[[:space:]]*//' | tr -d "\"' \r\n")
             if [ -z "$PKG_NAME" ]; then
               PKG_NAME="onyx_nebras_erp"
@@ -88,6 +88,59 @@ jobs:
           fi
 
           ls -la android/app
+
+      - name: Apply custom app icon (Android)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          ICON_SRC=""
+          for candidate in "assets/images/logo.png" "assets/images/icon.png" "assets/logo.png" "assets/icon.png"; do
+            if [ -f "$candidate" ]; then
+              ICON_SRC="$candidate"
+              break
+            fi
+          done
+
+          if [ -z "$ICON_SRC" ]; then
+            echo "::warning::Custom icon not found (expected assets/images/logo.png). Keeping default icon."
+            exit 0
+          fi
+
+          echo "Applying Android icon from: $ICON_SRC"
+          PY_BIN="python3"
+          if ! python3 -c "import PIL" >/dev/null 2>&1; then
+            python3 -m venv /tmp/icon_venv
+            /tmp/icon_venv/bin/pip install --quiet pillow
+            PY_BIN="/tmp/icon_venv/bin/python"
+          fi
+
+          ICON_SRC="$ICON_SRC" "$PY_BIN" - <<'PY'
+          import os
+          from PIL import Image
+
+          src = os.environ["ICON_SRC"]
+          img = Image.open(src).convert("RGBA")
+
+          side = max(img.width, img.height)
+          square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+          square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+
+          resampling = getattr(Image, "Resampling", Image).LANCZOS
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+          for folder, px in sizes.items():
+              out_dir = os.path.join("android", "app", "src", "main", "res", folder)
+              os.makedirs(out_dir, exist_ok=True)
+              resized = square.resize((px, px), resampling)
+              resized.save(os.path.join(out_dir, "ic_launcher.png"), format="PNG")
+          print("Android launcher icons updated successfully.")
+          PY
+          rm -rf /tmp/icon_venv
 
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
@@ -148,7 +201,7 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path "windows/CMakeLists.txt")) {
-            Write-Host "windows/ folder missing — generating Windows runner files..."
+            Write-Host "windows/ folder missing - generating Windows runner files..."
             $nameLine = Get-Content "pubspec.yaml" | Where-Object { $_ -match '^name:' } | Select-Object -First 1
             $pkgName = if ($nameLine) { ($nameLine -replace '^name:\s*', '').Trim(" `"'`r`n") } else { "onyx_nebras_erp" }
             $tpl = Join-Path $env:RUNNER_TEMP "tpl_windows"
@@ -161,6 +214,56 @@ jobs:
             }
             Remove-Item -Recurse -Force $tpl
           }
+
+      - name: Apply custom app icon (Windows)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: pwsh
+        run: |
+          $iconCandidates = @(
+            "assets/images/logo.png",
+            "assets/images/app_icon.ico",
+            "assets/images/icon.png",
+            "assets/logo.png",
+            "assets/app_icon.ico"
+          )
+          $iconSrc = $iconCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+          if (-not $iconSrc) {
+            Write-Warning "Custom icon not found (expected assets/images/logo.png). Keeping default icon."
+            exit 0
+          }
+
+          Write-Host "Applying Windows icon from: $iconSrc"
+          $outIco = "windows/runner/resources/app_icon.ico"
+          New-Item -ItemType Directory -Force -Path (Split-Path $outIco) | Out-Null
+
+          python -c "import PIL" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            python -m pip install --quiet pillow
+          }
+
+          $env:ICON_SRC = $iconSrc
+          $env:OUT_ICO = $outIco
+          @'
+          import os
+          from PIL import Image
+
+          src = os.environ["ICON_SRC"]
+          out = os.environ["OUT_ICO"]
+          img = Image.open(src).convert("RGBA")
+
+          side = max(img.width, img.height)
+          square = Image.new("RGBA", (side, side), (0, 0, 0, 0))
+          square.paste(img, ((side - img.width) // 2, (side - img.height) // 2))
+
+          resampling = getattr(Image, "Resampling", Image).LANCZOS
+          if square.width < 256:
+              square = square.resize((256, 256), resampling)
+
+          sizes = [(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)]
+          square.save(out, format="ICO", sizes=sizes)
+          print("Windows app_icon.ico updated successfully.")
+          '@ | python -
 
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
