@@ -6,6 +6,11 @@ typedef _JsonMap = Map<String, dynamic>;
 typedef _BoolMap = Map<String, bool>;
 typedef _SqlRow = Map<String, Object?>;
 
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
+
 class _ModuleInfo {
   final String key;
   final String label;
@@ -50,9 +55,17 @@ class _UsersScreenState extends State<UsersScreen> {
 
   static const List<_ModuleInfo> _modules = [
     _ModuleInfo('dashboard', 'الرئيسية ولوحة التحكم', Icons.home_outlined),
-    _ModuleInfo('accounts', 'الحسابات العامة', Icons.account_balance_wallet_outlined),
+    _ModuleInfo(
+      'accounts',
+      'الحسابات العامة',
+      Icons.account_balance_wallet_outlined,
+    ),
     _ModuleInfo('sales', 'المبيعات والفواتير', Icons.receipt_long_outlined),
-    _ModuleInfo('purchases', 'المشتريات والموردين', Icons.shopping_cart_outlined),
+    _ModuleInfo(
+      'purchases',
+      'المشتريات والموردين',
+      Icons.shopping_cart_outlined,
+    ),
     _ModuleInfo('inventory', 'المخازن والمستودعات', Icons.inventory_2_outlined),
     _ModuleInfo('treasury', 'الخزينة والبنوك', Icons.account_balance_outlined),
     _ModuleInfo('reports', 'القوائم والتقارير المالية', Icons.analytics_outlined),
@@ -231,16 +244,18 @@ class _UsersScreenState extends State<UsersScreen> {
 
     try {
       final db = await DbHelper.instance.database;
-      for (final m in _modules) {
-        final allowed = m.key == 'dashboard' || (_rolePerms[m.key] == true);
-        await db.rawInsert(
-          '''
-          INSERT OR REPLACE INTO role_permissions (role, permission_key, allowed)
-          VALUES (?, ?, ?)
-          ''',
-          [_selectedRole, m.key, allowed ? 1 : 0],
-        );
-      }
+      await db.transaction((txn) async {
+        for (final m in _modules) {
+          final allowed = m.key == 'dashboard' || (_rolePerms[m.key] == true);
+          await txn.rawInsert(
+            '''
+            INSERT OR REPLACE INTO role_permissions (role, permission_key, allowed)
+            VALUES (?, ?, ?)
+            ''',
+            [_selectedRole, m.key, allowed ? 1 : 0],
+          );
+        }
+      });
 
       if (!mounted) return;
       setState(() => _savingPerms = false);
@@ -278,8 +293,10 @@ class _UsersScreenState extends State<UsersScreen> {
     final currentUname = '${widget.currentUser['username'] ?? ''}'.toLowerCase();
 
     if (uname == 'admin' || uname == currentUname) {
-      _showSnack('لا يمكن إيقاف حساب المدير الرئيسي أو الحساب الحالي',
-          isError: true);
+      _showSnack(
+        'لا يمكن إيقاف حساب المدير الرئيسي أو الحساب الحالي',
+        isError: true,
+      );
       return;
     }
 
@@ -289,7 +306,7 @@ class _UsersScreenState extends State<UsersScreen> {
     final isActive = _isUserActive(user);
     try {
       final db = await DbHelper.instance.database;
-      final SqlRow values = {'is_active': isActive ? 0 : 1};
+      final _SqlRow values = {'is_active': isActive ? 0 : 1};
       await db.update('erp_users', values, where: 'id = ?', whereArgs: [id]);
       await _reloadUsers();
       _showSnack(isActive ? 'تم إيقاف الحساب' : 'تم تفعيل الحساب');
@@ -303,8 +320,10 @@ class _UsersScreenState extends State<UsersScreen> {
     final currentUname = '${widget.currentUser['username'] ?? ''}'.toLowerCase();
 
     if (uname == 'admin' || uname == currentUname) {
-      _showSnack('لا يمكن حذف حساب المدير الرئيسي أو الحساب الحالي',
-          isError: true);
+      _showSnack(
+        'لا يمكن حذف حساب المدير الرئيسي أو الحساب الحالي',
+        isError: true,
+      );
       return;
     }
 
@@ -751,8 +770,8 @@ class _UsersScreenState extends State<UsersScreen> {
           CircleAvatar(
             radius: 20,
             backgroundColor: isMainAdmin
-                ? AppTheme.accentGold.withOpacity(0.22)
-                : AppTheme.primaryTeal.withOpacity(0.16),
+                ? _tint(AppTheme.accentGold, 0.22)
+                : _tint(AppTheme.primaryTeal, 0.16),
             child: Icon(
               isMainAdmin ? Icons.shield_rounded : Icons.person_rounded,
               color: isMainAdmin ? AppTheme.accentGold : AppTheme.primaryTeal,
@@ -800,9 +819,9 @@ class _UsersScreenState extends State<UsersScreen> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
       decoration: BoxDecoration(
-        color: color.withOpacity(isDark ? 0.22 : 0.12),
+        color: _tint(color, isDark ? 0.22 : 0.12),
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: color.withOpacity(0.4)),
+        border: Border.all(color: _tint(color, 0.4)),
       ),
       child: Text(
         text,
@@ -847,10 +866,18 @@ class _UsersScreenState extends State<UsersScreen> {
             children: _roles.map((r) {
               final selected = _selectedRole == r;
               return ChoiceChip(
-                label: Text(r),
+                label: Text(
+                  r,
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: selected
+                        ? (isDark ? AppTheme.lightGold : AppTheme.primaryTeal)
+                        : mutedColor,
+                  ),
+                ),
                 selected: selected,
                 onSelected: (_) => _loadRolePermissions(r),
-                selectedColor: AppTheme.primaryTeal.withOpacity(0.22),
+                selectedColor: _tint(AppTheme.primaryTeal, 0.22),
               );
             }).toList(),
           ),
@@ -860,14 +887,16 @@ class _UsersScreenState extends State<UsersScreen> {
               width: double.infinity,
               padding: const EdgeInsets.all(14),
               decoration: BoxDecoration(
-                color: AppTheme.accentGold.withOpacity(isDark ? 0.16 : 0.1),
+                color: _tint(AppTheme.accentGold, isDark ? 0.16 : 0.1),
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: AppTheme.accentGold.withOpacity(0.45)),
+                border: Border.all(color: _tint(AppTheme.accentGold, 0.45)),
               ),
               child: Row(
                 children: [
-                  const Icon(Icons.verified_user_rounded,
-                      color: AppTheme.accentGold),
+                  const Icon(
+                    Icons.verified_user_rounded,
+                    color: AppTheme.accentGold,
+                  ),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -941,7 +970,7 @@ class _UsersScreenState extends State<UsersScreen> {
                     borderRadius: BorderRadius.circular(12),
                     border: Border.all(
                       color: enabled
-                          ? AppTheme.primaryTeal.withOpacity(0.5)
+                          ? _tint(AppTheme.primaryTeal, 0.5)
                           : borderColor,
                     ),
                   ),
@@ -967,7 +996,7 @@ class _UsersScreenState extends State<UsersScreen> {
                       ),
                       Switch(
                         value: enabled,
-                        activeColor: AppTheme.primaryTeal,
+                        activeThumbColor: AppTheme.primaryTeal,
                         onChanged: isDashboard
                             ? null
                             : (val) {
@@ -1034,7 +1063,7 @@ class _UsersScreenState extends State<UsersScreen> {
           Container(
             padding: const EdgeInsets.all(8),
             decoration: BoxDecoration(
-              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              color: _tint(color, isDark ? 0.2 : 0.12),
               borderRadius: BorderRadius.circular(10),
             ),
             child: Icon(icon, color: color, size: 19),
@@ -1191,7 +1220,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
           }
         }
 
-        final SqlRow values = {
+        final _SqlRow values = {
           'full_name': fullName,
           'username': username,
           'pin': pin,
@@ -1203,7 +1232,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
         }
         await db.update('erp_users', values, where: 'id = ?', whereArgs: [id]);
       } else {
-        final SqlRow values = {
+        final _SqlRow values = {
           'full_name': fullName,
           'username': username,
           'password': password,
@@ -1255,10 +1284,10 @@ class _UserFormDialogState extends State<_UserFormDialog> {
                     width: double.infinity,
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: AppTheme.dangerRed.withOpacity(0.12),
+                      color: _tint(AppTheme.dangerRed, 0.12),
                       borderRadius: BorderRadius.circular(10),
                       border: Border.all(
-                        color: AppTheme.dangerRed.withOpacity(0.4),
+                        color: _tint(AppTheme.dangerRed, 0.4),
                       ),
                     ),
                     child: Text(
@@ -1347,7 +1376,7 @@ class _UserFormDialogState extends State<_UserFormDialog> {
                     style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold),
                   ),
                   value: _isActive,
-                  activeColor: AppTheme.primaryTeal,
+                  activeThumbColor: AppTheme.primaryTeal,
                   onChanged: isLockedAccount
                       ? null
                       : (v) => setState(() => _isActive = v),
