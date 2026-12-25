@@ -720,13 +720,11 @@ class DbHelper {
           .toList();
       files.sort((a, b) => b.path.compareTo(a.path));
       return files.map((f) {
-        return <_JsonMap>[
-          {
-            'name': p.basename(f.path),
-            'path': f.path,
-            'size_kb': (f.lengthSync() / 1024).toStringAsFixed(1),
-          }
-        ].first;
+        return _JsonMap.from({
+          'name': p.basename(f.path),
+          'path': f.path,
+          'size_kb': (f.lengthSync() / 1024).toStringAsFixed(1),
+        });
       }).toList();
     } catch (_) {
       return [];
