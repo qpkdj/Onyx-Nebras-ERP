@@ -3,8 +3,10 @@ import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import 'accounts_screen.dart';
 import 'sales_screen.dart';
+import 'purchases_screen.dart';
 import 'inventory_screen.dart';
 import 'treasury_screen.dart';
+import 'reports_screen.dart';
 import 'users_screen.dart';
 import 'settings_screen.dart';
 import 'login_screen.dart';
@@ -573,10 +575,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return const AccountsScreen();
       case 2:
         return const SalesScreen();
+      case 3:
+        return const PurchasesScreen();
       case 4:
         return const InventoryScreen();
       case 5:
         return const TreasuryScreen();
+      case 6:
+        return const ReportsScreen();
       case 7:
         return UsersScreen(currentUser: widget.currentUser);
       case 8:
