@@ -1,197 +1,147 @@
-name: Build Onyx Nebras Ultra ERP (Android Only)
+name: Onyx Nebras Build (Android & Windows)
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, develop ]
   workflow_dispatch:
+    inputs:
+      app_dir:
+        description: 'مجلد مشروع Flutter (اتركه فارغاً للاكتشاف التلقائي)'
+        required: false
+        default: ''
+      target:
+        description: 'هدف البناء: all أو android أو windows'
+        required: false
+        default: 'all'
 
 permissions:
   contents: read
 
-jobs:
-  build_android:
-    name: Build Android APK
-    runs-on: ubuntu-latest
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
+env:
+  FLUTTER_VERSION: '3.50.4'
+  JAVA_VERSION: '17'
+
+jobs:
+  build-android:
+    if: ${{ github.event.inputs.target != 'windows' }}
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v5
+      - name: Setup Java
+        uses: actions/setup-java@v4
         with:
           distribution: 'temurin'
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
-      - name: Set up Flutter
+      - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
           channel: 'stable'
           cache: true
 
-      - name: Generate Android folder if missing
+      - name: Resolve project directory
+        id: proj
+        shell: bash
         run: |
-          if [ ! -d "android" ]; then
-            flutter create . --platforms=android
+          CUSTOM_DIR="${{ github.event.inputs.app_dir }}"
+          if [ -n "$CUSTOM_DIR" ] && [ -f "$CUSTOM_DIR/pubspec.yaml" ]; then
+            APP_DIR="$CUSTOM_DIR"
+          elif [ -f "pubspec.yaml" ]; then
+            APP_DIR="."
+          elif [ -f "apps/1_onyx_nebras_erp/pubspec.yaml" ]; then
+            APP_DIR="apps/1_onyx_nebras_erp"
+          else
+            echo "::error::pubspec.yaml not found in root or apps/1_onyx_nebras_erp"
+            exit 1
           fi
+          echo "Using project directory: $APP_DIR"
+          echo "dir=$APP_DIR" >> "$GITHUB_OUTPUT"
 
-      - name: Repair truncated Dart generic types in lib
-        run: |
-          python3 - << 'EOF'
-          import pathlib, re
-
-          lib_dir = pathlib.Path("lib")
-          if not lib_dir.exists():
-              raise SystemExit(0)
-
-          patterns = [
-              (re.compile(r'^\s*(final\s+)?List>\s+([A-Za-z0-9_]+)\s*=\s*>?\[\];', re.M),
-               lambda m: f"  {m.group(1) or ''}List> {m.group(2)} = [];"),
-              (re.compile(r'\bList>\s+rows;'), 'List> rows;'),
-              (re.compile(r'\bList>\s+tbRows\b'), 'List> tbRows'),
-              (re.compile(r'\bList>\s+movements\b'), 'List> movements'),
-              (re.compile(r'\bList>\s+entries\b'), 'List> entries'),
-              (re.compile(r'\bstatic\s+const\s+List>\s+(_sectionTitles|_paymentMethods|_roles|_sectors)\b'),
-               r'static const List<String> \1'),
-              (re.compile(r'\bstatic\s+const\s+List>\s+_modules\b'),
-               r'static const List<({String key, String label, IconData icon})> _modules'),
-              (re.compile(r'\bfinal\s+Map>\s+_invoiceLinesMap\b'),
-               r'final Map<String, List>> _invoiceLinesMap'),
-              (re.compile(r'\bMap>\s+linesCache\b'),
-               r'Map<String, List>> linesCache'),
-              (re.compile(r'\bMap>\s+'), 'Map<String, dynamic> '),
-              (re.compile(r'\bas\s+Map>'), 'as Map<String, dynamic>'),
-              (re.compile(r'\bas\s+List>'), 'as List<dynamic>'),
-              (re.compile(r'\bList>'), 'List>'),
-              (re.compile(r'\bFuture\?>\s+(_authenticateFromErpUsers)'), r'Future?> \1'),
-              (re.compile(r'\bFuture>\s+(_loadRolePermissions)'), r'Future> \1'),
-              (re.compile(r'\bFuture>\s+([A-Za-z0-9_]+)\s*\('), r'Future<List>> \1('),
-              (re.compile(r'^\s*Future\s+([A-Za-z0-9_]+)\s*\(', re.M), r'  Future<void> \1('),
-              (re.compile(r'=\s*>\[\];'), '= [];'),
-          ]
-
-          for path in lib_dir.rglob("*.dart"):
-              text = path.read_text(encoding="utf-8")
-              orig = text
-              for pat, repl in patterns:
-                  text = pat.sub(repl, text)
-              if path.name == "dashboard_screen.dart":
-                  text = text.replace("return const SettingsScreen();", "return SettingsScreen();")
-              if text != orig:
-                  path.write_text(text, encoding="utf-8")
-                  print(f"Repaired: {path}")
-          EOF
-
-      - name: Set compileSdk = 36 automatically
-        run: |
-          python3 - << 'EOF'
-          import os, re
-
-          for app_gradle in ["android/app/build.gradle", "android/app/build.gradle.kts"]:
-              if os.path.exists(app_gradle):
-                  with open(app_gradle, "r", encoding="utf-8") as f:
-                      content = f.read()
-
-                  content = re.sub(
-                      r"compileSdk\s*=\s*36\s+36\s*=\s*flutter\.ndkVersion",
-                      "compileSdk = 36\n    ndkVersion = flutter.ndkVersion",
-                      content,
-                  )
-                  content = re.sub(r"(?m)^([ \t]*)compileSdkVersion[ \t]+[^\r\n]+", r"\1compileSdkVersion 36", content)
-                  content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]*=[ \t]*[^\r\n]+", r"\1compileSdk = 36", content)
-                  content = re.sub(r"(?m)^([ \t]*)compileSdk[ \t]+flutter\.compileSdkVersion[^\r\n]*", r"\1compileSdk 36", content)
-
-                  with open(app_gradle, "w", encoding="utf-8") as f:
-                      f.write(content)
-                  print(f"Updated compileSdk to 36 in {app_gradle}")
-
-          root_gradle = "android/build.gradle"
-          if os.path.exists(root_gradle):
-              with open(root_gradle, "r", encoding="utf-8") as f:
-                  rc = f.read()
-              sub_block = """
-          subprojects {
-              afterEvaluate { project ->
-                  if (project.hasProperty('android')) {
-                      project.android {
-                          compileSdk = 36
-                      }
-                  }
-              }
-          }
-          """
-              if "compileSdk = 36" not in rc and "compileSdkVersion 36" not in rc:
-                  with open(root_gradle, "a", encoding="utf-8") as f:
-                      f.write("\n" + sub_block)
-                  print("Enforced compileSdk 36 across subprojects in android/build.gradle")
-          EOF
-
-      - name: Set App Label & Inject Camera/Mic/Bluetooth permissions into AndroidManifest.xml
-        run: |
-          python3 - << 'EOF'
-          import re
-
-          path = "android/app/src/main/AndroidManifest.xml"
-          with open(path, "r", encoding="utf-8") as f:
-              content = f.read()
-
-          content, count = re.subn(
-              r'android:label="[^"]*"',
-              'android:label="أونكس نبراس"',
-              content,
-              count=1
-          )
-          print("App label updated" if count else "Warning: android:label not found")
-
-          perms = """    <uses-permission android:name="android.permission.CAMERA" />
-              <uses-feature android:name="android.hardware.camera" android:required="false" />
-              <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
-              <uses-permission android:name="android.permission.RECORD_AUDIO" />
-              <uses-permission android:name="android.permission.INTERNET" />
-              <uses-permission android:name="android.permission.BLUETOOTH" />
-              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
-              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-              <queries>
-                  <intent>
-                      <action android:name="android.speech.RecognitionService" />
-                  </intent>
-              </queries>"""
-
-          if "android.permission.CAMERA" not in content:
-              content = content.replace("<application", perms + "\n    <application", 1)
-
-          with open(path, "w", encoding="utf-8") as f:
-              f.write(content)
-          EOF
-
-      - name: Apply custom app icon from assets/images/logo.png
-        run: |
-          python3 - << 'EOF'
-          import os, shutil
-
-          src = "assets/images/logo.png"
-          if not os.path.exists(src):
-              print("Warning: assets/images/logo.png not found!")
-              raise SystemExit(0)
-
-          res_dir = "android/app/src/main/res"
-          if os.path.isdir(res_dir):
-              for folder in os.listdir(res_dir):
-                  if folder.startswith("mipmap-"):
-                      target = os.path.join(res_dir, folder, "ic_launcher.png")
-                      if os.path.isdir(os.path.dirname(target)):
-                          shutil.copyfile(src, target)
-                          print(f"Replaced icon: {target}")
-          EOF
-
-      - name: Get Flutter dependencies
+      - name: Flutter pub get
+        working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
 
-      - name: Build Android Release APK
-        run: flutter build apk --release
+      - name: Flutter analyze (report only)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter analyze --no-pub || true
 
-      - name: Upload Android APK
+      - name: Build Android APK (release)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build apk --release --no-pub
+
+      - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: onyx-nebras-erp-android-apk
-          path: build/app/outputs/flutter-apk/app-release.apk
+          name: onyx-nebras-android-apk
+          path: ${{ steps.proj.outputs.dir }}/build/app/outputs/flutter-apk/app-release.apk
+          if-no-files-found: error
+
+  build-windows:
+    if: ${{ github.event.inputs.target != 'android' }}
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: 'stable'
+          cache: true
+
+      - name: Resolve project directory
+        id: proj
+        shell: pwsh
+        run: |
+          $customDir = "${{ github.event.inputs.app_dir }}"
+          if (-not [string]::IsNullOrWhiteSpace($customDir) -and (Test-Path "$customDir/pubspec.yaml")) {
+            $appDir = $customDir
+          } elseif (Test-Path "pubspec.yaml") {
+            $appDir = "."
+          } elseif (Test-Path "apps/1_onyx_nebras_erp/pubspec.yaml") {
+            $appDir = "apps/1_onyx_nebras_erp"
+          } else {
+            Write-Error "pubspec.yaml not found in root or apps/1_onyx_nebras_erp"
+            exit 1
+          }
+          Write-Host "Using project directory: $appDir"
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "dir=$appDir"
+
+      - name: Enable Windows desktop
+        run: flutter config --enable-windows-desktop
+
+      - name: Flutter pub get
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter pub get
+
+      - name: Build Windows Release
+        working-directory: ${{ steps.proj.outputs.dir }}
+        run: flutter build windows --release --no-pub
+
+      - name: Package Windows Release ZIP
+        shell: pwsh
+        run: |
+          $outDir = "${{ steps.proj.outputs.dir }}/build/windows/x64/runner/Release"
+          if (-not (Test-Path $outDir)) {
+            $outDir = "${{ steps.proj.outputs.dir }}/build/windows/runner/Release"
+          }
+          if (-not (Test-Path $outDir)) {
+            Write-Error "Windows Release output folder not found."
+            exit 1
+          }
+          Compress-Archive -Path "$outDir\*" -DestinationPath "onyx-nebras-windows-release.zip" -Force
+
+      - name: Upload Windows ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: onyx-nebras-windows-release
+          path: onyx-nebras-windows-release.zip
+          if-no-files-found: error
