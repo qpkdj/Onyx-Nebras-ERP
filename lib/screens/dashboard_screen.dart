@@ -8,6 +8,16 @@ import 'users_screen.dart';
 import 'settings_screen.dart';
 import 'login_screen.dart';
 
+typedef _JsonMap = Map<String, dynamic>;
+
+class _NavItem {
+  final int index;
+  final String title;
+  final IconData icon;
+
+  const _NavItem(this.index, this.title, this.icon);
+}
+
 class DashboardScreen extends StatefulWidget {
   final Map<String, dynamic> currentUser;
 
@@ -26,9 +36,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
   int _invoicesCount = 0;
   double _totalSales = 0.0;
   int _lowStockCount = 0;
-  List> _recentInvoices = >[];
+  List<_JsonMap> _recentInvoices = [];
 
-  static const List<String> _sectionTitles = <String>[
+  static const List<String> _sectionTitles = [
     'الرئيسية › النظام المحاسبي',
     'الحسابات العامة',
     'المبيعات والفواتير',
@@ -41,7 +51,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   ];
 
   /// مفاتيح الصلاحيات المقابلة لكل تبويبة في جدول role_permissions
-  static const Map<int, String> _permissionKeys = <int, String>{
+  static const Map<int, String> _permissionKeys = {
     0: 'dashboard',
     1: 'accounts',
     2: 'sales',
@@ -79,7 +89,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
     if (key == null || !rawPerms.containsKey(key)) return false;
 
     final val = rawPerms[key];
-    return val == true || '$val' == '1';
+    return val == true ||
+        '$val' == '1' ||
+        '$val'.toLowerCase() == 'true';
   }
 
   Future<void> _loadDashboardStats() async {
@@ -103,10 +115,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
       _invoicesCount = invoices.length;
       _totalSales = salesSum;
       _lowStockCount = lowCount;
-      _recentInvoices = invoices
-          .take(5)
-          .map((e) => Map<String, dynamic>.from(e as Map))
-          .toList();
+      _recentInvoices =
+          invoices.take(5).map((e) => _JsonMap.from(e as Map)).toList();
     });
   }
 
@@ -114,7 +124,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final nextDark = AppTheme.themeModeNotifier.value != ThemeMode.dark;
     AppTheme.themeModeNotifier.value =
         nextDark ? ThemeMode.dark : ThemeMode.light;
-    await DbHelper.instance.saveSettingsMap(<String, String>{
+    await DbHelper.instance.saveSettingsMap({
       'dark_mode': nextDark ? '1' : '0',
     });
     if (mounted) setState(() {});
@@ -172,17 +182,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final userName = '${widget.currentUser['username'] ?? 'admin'}';
     final userRole = '${widget.currentUser['role'] ?? 'المدير المالي'}';
 
-    final navItems = <({int index, String title, IconData icon})>[
-      (index: 0, title: 'الرئيسية', icon: Icons.home_outlined),
-      (index: 1, title: 'الحسابات العامة', icon: Icons.account_balance_wallet_outlined),
-      (index: 2, title: 'المبيعات والفواتير', icon: Icons.receipt_long_outlined),
-      (index: 3, title: 'المشتريات والموردين', icon: Icons.shopping_cart_outlined),
-      (index: 4, title: 'المخازن والمستودعات', icon: Icons.inventory_2_outlined),
-      (index: 5, title: 'الخزينة والبنوك', icon: Icons.account_balance_outlined),
-      (index: 6, title: 'القوائم والتقارير المالية', icon: Icons.analytics_outlined),
-      (index: 7, title: 'إدارة المستخدمين', icon: Icons.people_outline_rounded),
-      (index: 8, title: 'الإعدادات', icon: Icons.settings_outlined),
-    ].where((item) => _hasPermission(item.index)).toList();
+    const allNavItems = [
+      _NavItem(0, 'الرئيسية', Icons.home_outlined),
+      _NavItem(1, 'الحسابات العامة', Icons.account_balance_wallet_outlined),
+      _NavItem(2, 'المبيعات والفواتير', Icons.receipt_long_outlined),
+      _NavItem(3, 'المشتريات والموردين', Icons.shopping_cart_outlined),
+      _NavItem(4, 'المخازن والمستودعات', Icons.inventory_2_outlined),
+      _NavItem(5, 'الخزينة والبنوك', Icons.account_balance_outlined),
+      _NavItem(6, 'القوائم والتقارير المالية', Icons.analytics_outlined),
+      _NavItem(7, 'إدارة المستخدمين', Icons.people_outline_rounded),
+      _NavItem(8, 'الإعدادات', Icons.settings_outlined),
+    ];
+
+    final navItems =
+        allNavItems.where((item) => _hasPermission(item.index)).toList();
 
     return Container(
       decoration: const BoxDecoration(gradient: AppTheme.darkExecutiveGradient),
@@ -485,7 +498,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       case 7:
         return UsersScreen(currentUser: widget.currentUser);
       case 8:
-        return const SettingsScreen();
+        return SettingsScreen();
       default:
         return Container(
           width: double.infinity,
