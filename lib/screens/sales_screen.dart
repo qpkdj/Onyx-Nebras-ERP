@@ -1,7 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
-import '../services/thermal_printer_service.dart';
+
+typedef _JsonMap = Map<String, dynamic>;
+typedef _SqlRow = Map<String, Object?>;
+typedef _ColumnSet = Set<String>;
 
 class SalesScreen extends StatefulWidget {
   const SalesScreen({super.key});
@@ -11,117 +17,388 @@ class SalesScreen extends StatefulWidget {
 }
 
 class _SalesScreenState extends State<SalesScreen> {
-  // 0: نقطة البيع (POS), 1: سجل الفواتير
-  int _activeTab = 0;
-
-  List _items = [];
-  List _invoices = [];
-  final List> _cart = [];
-
-  bool _loading = true;
-  String _itemSearch = '';
-  String _invoiceSearch = '';
-  int _invoiceStatusFilter = 0; // 0: الكل, 1: مدفوعة, 2: آجل
-
-  final _itemSearchCtrl = TextEditingController();
-  final _invoiceSearchCtrl = TextEditingController();
+  final _searchCtrl = TextEditingController();
+  final _invSearchCtrl = TextEditingController();
   final _customerCtrl = TextEditingController(text: 'عميل نقدي');
   final _discountCtrl = TextEditingController(text: '0');
   final _paidCtrl = TextEditingController();
 
-  String _paymentMethod = 'نقدي';
-  String _invoiceStatus = 'مدفوعة';
+  int _activeTab = 0; // 0: نقطة البيع، 1: سجل الفواتير
+  bool _loading = true;
+  bool _saving = false;
+  bool _paidTouchedManually = false;
+
+  String _itemQuery = '';
+  String _invoiceQuery = '';
+  String _statusFilter = 'الكل';
+  String _paymentMethod = 'نقداً';
+
+  List<_JsonMap> _items = [];
+  List<_JsonMap> _invoices = [];
+  final List<_JsonMap> _cart = [];
 
   static const List<String> _paymentMethods = [
-    'نقدي',
+    'نقداً',
     'تحويل بنكي',
-    'فيزا / ماستركارد',
-    'آجل (ذمم)',
+    'بطاقة Visa / Mastercard',
+    'آجل',
+  ];
+
+  static const List<String> _statusFilters = [
+    'الكل',
+    'مدفوعة',
+    'جزئية',
+    'آجلة',
   ];
 
   @override
   void initState() {
     super.initState();
-    _loadData();
+    _loadAll();
   }
 
   @override
   void dispose() {
-    _itemSearchCtrl.dispose();
-    _invoiceSearchCtrl.dispose();
+    _searchCtrl.dispose();
+    _invSearchCtrl.dispose();
     _customerCtrl.dispose();
     _discountCtrl.dispose();
     _paidCtrl.dispose();
     super.dispose();
   }
 
-  Future<void> _loadData() async {
-    final items = await DbHelper.instance.getItems();
-    final invs = await DbHelper.instance.getInvoices('sale');
-    if (!mounted) return;
-    setState(() {
-      _items = items;
-      _invoices = invs;
-      _loading = false;
-    });
+  _JsonMap _toMap(dynamic raw) {
+    if (raw is Map) {
+      return _JsonMap.from(raw);
+    }
+    return {};
   }
 
-  double get _subTotal {
+  double _toDouble(dynamic value) {
+    if (value == null) return 0.0;
+    if (value is num) return value.toDouble();
+    return double.tryParse('$value'.trim()) ?? 0.0;
+  }
+
+  int _toInt(dynamic value) {
+    if (value == null) return 0;
+    if (value is num) return value.toInt();
+    return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
+  }
+
+  String _itemName(_JsonMap item) {
+    final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
+    return name.isEmpty ? 'صنف' : name;
+  }
+
+  String _itemCode(_JsonMap item) {
+    return '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
+  }
+
+  double _itemPrice(_JsonMap item) {
+    final raw = item['sale_price'] ?? item['price'] ?? item['unit_price'];
+    return _toDouble(raw);
+  }
+
+  double _itemQty(_JsonMap item) {
+    final raw = item['qty'] ?? item['quantity'] ?? item['stock'];
+    return _toDouble(raw);
+  }
+
+  Future<_ColumnSet> _getTableColumns(dynamic db, String tableName) async {
+    final _ColumnSet cols = {};
+    try {
+      final rows = await db.rawQuery('PRAGMA table_info($tableName)');
+      for (final r in rows) {
+        final m = _toMap(r);
+        final colName = '${m['name'] ?? ''}'.trim();
+        if (colName.isNotEmpty) {
+          cols.add(colName);
+        }
+      }
+    } catch (_) {
+      return cols;
+    }
+    return cols;
+  }
+
+  Future<void> _ensureSalesTables(dynamic db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS invoices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        invoice_no TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'sale',
+        party_name TEXT NOT NULL,
+        date TEXT NOT NULL,
+        subtotal REAL NOT NULL DEFAULT 0,
+        discount REAL NOT NULL DEFAULT 0,
+        total REAL NOT NULL DEFAULT 0,
+        paid REAL NOT NULL DEFAULT 0,
+        remaining REAL NOT NULL DEFAULT 0,
+        payment_method TEXT NOT NULL DEFAULT 'نقداً',
+        status TEXT NOT NULL DEFAULT 'مدفوعة'
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS invoice_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        invoice_no TEXT NOT NULL,
+        item_id INTEGER,
+        item_name TEXT NOT NULL,
+        barcode TEXT DEFAULT '',
+        qty REAL NOT NULL,
+        price REAL NOT NULL,
+        total REAL NOT NULL
+      )
+    ''');
+  }
+
+  Future<void> _loadAll() async {
+    try {
+      final db = await DbHelper.instance.database;
+      await _ensureSalesTables(db);
+
+      final rawItems = await DbHelper.instance.getItems();
+      final rawInvoices = await DbHelper.instance.getInvoices('sale');
+
+      final List<_JsonMap> parsedItems = [];
+      for (final it in rawItems) {
+        parsedItems.add(_toMap(it));
+      }
+
+      final List<_JsonMap> parsedInvoices = [];
+      for (final inv in rawInvoices) {
+        parsedInvoices.add(_toMap(inv));
+      }
+
+      if (!mounted) return;
+      setState(() {
+        _items = parsedItems;
+        _invoices = parsedInvoices;
+        _loading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      _showSnack('تعذر تحميل بيانات المبيعات: $e', isError: true);
+    }
+  }
+
+  double get _cartSubtotal {
     double sum = 0.0;
-    for (final c in _cart) {
-      sum += (c['price'] as double) * (c['qty'] as int);
+    for (final line in _cart) {
+      sum += _toDouble(line['qty']) * _toDouble(line['price']);
     }
     return sum;
   }
 
-  double get _discount => (double.tryParse(_discountCtrl.text.trim()) ?? 0.0).clamp(0.0, _subTotal);
-  double get _netTotal => (_subTotal - _discount).clamp(0.0, double.infinity);
+  double get _discountValue {
+    final val = _toDouble(_discountCtrl.text);
+    if (val < 0) return 0.0;
+    if (val > _cartSubtotal) return _cartSubtotal;
+    return val;
+  }
 
-  void _addToCart(Map item) {
-    final barcode = '${item['barcode']}';
-    final name = '${item['name']}';
-    final price = (item['price'] as num?)?.toDouble() ?? 0.0;
-    final stock = (item['qty'] as num?)?.toInt() ?? 0;
+  double get _netTotal {
+    final net = _cartSubtotal - _discountValue;
+    return net < 0 ? 0.0 : net;
+  }
 
-    if (stock <= 0) {
-      _showMsg('الصنف ($name) نفد من المخزن!', AppTheme.dangerRed);
+  double get _paidValue {
+    if (_paymentMethod == 'آجل' && !_paidTouchedManually) {
+      return 0.0;
+    }
+    if (!_paidTouchedManually) {
+      return _netTotal;
+    }
+    final val = _toDouble(_paidCtrl.text);
+    return val < 0 ? 0.0 : val;
+  }
+
+  double get _remainingValue {
+    final rem = _netTotal - _paidValue;
+    return rem > 0 ? rem : 0.0;
+  }
+
+  double get _changeValue {
+    final chg = _paidValue - _netTotal;
+    return chg > 0 ? chg : 0.0;
+  }
+
+  String get _computedStatus {
+    if (_netTotal <= 0) return 'مدفوعة';
+    if (_paidValue <= 0.001) return 'آجلة';
+    if (_paidValue + 0.001 < _netTotal) return 'جزئية';
+    return 'مدفوعة';
+  }
+
+  double get _totalSalesSum {
+    double sum = 0.0;
+    for (final inv in _invoices) {
+      sum += _toDouble(inv['total']);
+    }
+    return sum;
+  }
+
+  int get _paidInvoicesCount {
+    int count = 0;
+    for (final inv in _invoices) {
+      if ('${inv['status'] ?? ''}' == 'مدفوعة') count++;
+    }
+    return count;
+  }
+
+  int get _creditInvoicesCount {
+    int count = 0;
+    for (final inv in _invoices) {
+      final st = '${inv['status'] ?? ''}';
+      if (st == 'آجلة' || st == 'جزئية') count++;
+    }
+    return count;
+  }
+
+  List<_JsonMap> get _filteredItems {
+    final q = _itemQuery.trim().toLowerCase();
+    if (q.isEmpty) return _items;
+    return _items.where((it) {
+      final name = _itemName(it).toLowerCase();
+      final code = _itemCode(it).toLowerCase();
+      return name.contains(q) || code.contains(q);
+    }).toList();
+  }
+
+  List<_JsonMap> get _filteredInvoices {
+    final q = _invoiceQuery.trim().toLowerCase();
+    return _invoices.where((inv) {
+      final st = '${inv['status'] ?? ''}';
+      final statusOk = _statusFilter == 'الكل' || st == _statusFilter;
+      if (!statusOk) return false;
+      if (q.isEmpty) return true;
+      final hay = '${inv['invoice_no'] ?? ''} ${inv['party_name'] ?? ''} ${inv['payment_method'] ?? ''}'.toLowerCase();
+      return hay.contains(q);
+    }).toList();
+  }
+
+  void _syncPaidField() {
+    if (_paidTouchedManually) return;
+    if (_paymentMethod == 'آجل') {
+      _paidCtrl.text = '0';
+    } else {
+      _paidCtrl.text = _netTotal.toStringAsFixed(2);
+    }
+  }
+
+  void _onSearchSubmitted(String value) {
+    final code = value.trim().toLowerCase();
+    if (code.isEmpty) return;
+
+    for (final it in _items) {
+      final barcode = _itemCode(it).toLowerCase();
+      final name = _itemName(it).toLowerCase();
+      if (barcode.isNotEmpty && barcode == code) {
+        _addItemToCart(it);
+        _searchCtrl.clear();
+        setState(() => _itemQuery = '');
+        return;
+      }
+      if (name == code) {
+        _addItemToCart(it);
+        _searchCtrl.clear();
+        setState(() => _itemQuery = '');
+        return;
+      }
+    }
+  }
+
+  void _addItemToCart(_JsonMap item) {
+    final id = item['id'];
+    final name = _itemName(item);
+    final code = _itemCode(item);
+    final price = _itemPrice(item);
+    final maxQty = _itemQty(item);
+
+    if (maxQty <= 0) {
+      _showSnack('الكمية غير متوفرة حالياً للصنف "$name"', isError: true);
       return;
     }
 
-    final idx = _cart.indexWhere((c) => c['barcode'] == barcode);
+    int existingIndex = -1;
+    for (int i = 0; i < _cart.length; i++) {
+      final line = _cart[i];
+      if (id != null && line['item_id'] == id) {
+        existingIndex = i;
+        break;
+      }
+      if (id == null && '${line['item_name']}' == name) {
+        existingIndex = i;
+        break;
+      }
+    }
+
     setState(() {
-      if (idx >= 0) {
-        final nextQty = (_cart[idx]['qty'] as int) + 1;
-        if (nextQty > stock) {
-          _showMsg('الكمية المتاحة من ($name) هي $stock فقط', AppTheme.accentGold);
+      if (existingIndex >= 0) {
+        final currentQty = _toDouble(_cart[existingIndex]['qty']);
+        if (currentQty + 1 > maxQty) {
+          _showSnack('تجاوزت الرصيد المتاح ($maxQty)', isError: true);
           return;
         }
-        _cart[idx]['qty'] = nextQty;
+        _cart[existingIndex]['qty'] = currentQty + 1;
       } else {
-        _cart.add({
-          'barcode': barcode,
-          'name': name,
+        final _JsonMap line = {
+          'item_id': id,
+          'item_name': name,
+          'barcode': code,
           'price': price,
-          'qty': 1,
-          'stock': stock,
-        });
+          'qty': 1.0,
+          'max_qty': maxQty,
+        };
+        _cart.add(line);
       }
+      _syncPaidField();
     });
   }
 
-  void _updateCartQty(int index, int delta) {
-    final item = _cart[index];
-    final nextQty = (item['qty'] as int) + delta;
-    final maxStock = item['stock'] as int;
+  void _changeCartQty(int index, double delta) {
+    if (index < 0 || index >= _cart.length) return;
+    final line = _cart[index];
+    final current = _toDouble(line['qty']);
+    final maxQty = _toDouble(line['max_qty']);
+    final next = current + delta;
+
+    if (next <= 0) {
+      setState(() {
+        _cart.removeAt(index);
+        _syncPaidField();
+      });
+      return;
+    }
+
+    if (maxQty > 0 && next > maxQty) {
+      _showSnack('الكمية المتاحة بالمخزن هي $maxQty فقط', isError: true);
+      return;
+    }
 
     setState(() {
-      if (nextQty <= 0) {
-        _cart.removeAt(index);
-      } else if (nextQty > maxStock) {
-        _showMsg('الكمية المتاحة هي $maxStock فقط', AppTheme.accentGold);
-      } else {
-        item['qty'] = nextQty;
-      }
+      line['qty'] = next;
+      _syncPaidField();
+    });
+  }
+
+  Future<void> _editCartLinePrice(int index) async {
+    if (index < 0 || index >= _cart.length) return;
+    final line = _cart[index];
+    final newPrice = await showDialog<double>(
+      context: context,
+      builder: (ctx) => _EditPriceDialog(
+        itemName: '${line['item_name']}',
+        currentPrice: _toDouble(line['price']),
+      ),
+    );
+    if (newPrice == null || !mounted) return;
+    setState(() {
+      _cart[index]['price'] = newPrice;
+      _syncPaidField();
     });
   }
 
@@ -129,255 +406,951 @@ class _SalesScreenState extends State<SalesScreen> {
     setState(() {
       _cart.clear();
       _discountCtrl.text = '0';
-      _paidCtrl.clear();
       _customerCtrl.text = 'عميل نقدي';
-      _paymentMethod = 'نقدي';
-      _invoiceStatus = 'مدفوعة';
+      _paymentMethod = 'نقداً';
+      _paidTouchedManually = false;
+      _paidCtrl.text = '0.00';
     });
   }
 
-  Future<void> _checkout({bool printAfter = false}) async {
+  Future<void> _saveInvoice({required bool printAfter}) async {
     if (_cart.isEmpty) {
-      _showMsg('السلة فارغة، أضف أصنافاً أولاً', AppTheme.accentGold);
+      _showSnack('أضف صنفاً واحداً على الأقل إلى السلة أولاً', isError: true);
       return;
     }
 
-    final customer = _customerCtrl.text.trim().isEmpty ? 'عميل نقدي' : _customerCtrl.text.trim();
-    final now = DateTime.now();
-    final invoiceNo = 'INV-${now.millisecondsSinceEpoch.toString().substring(6)}';
-    final dateStr = '${now.day}/${now.month}/${now.year}';
-    final status = _paymentMethod == 'آجل (ذمم)' ? 'آجل' : _invoiceStatus;
+    final customerName = _customerCtrl.text.trim().isEmpty
+        ? 'عميل نقدي'
+        : _customerCtrl.text.trim();
+    final subtotal = _cartSubtotal;
+    final discount = _discountValue;
     final total = _netTotal;
-    final disc = _discount;
+    final paid = _paidValue > total ? total : _paidValue;
+    final remaining = _remainingValue;
+    final status = _computedStatus;
 
-    final db = await DbHelper.instance.database;
+    final now = DateTime.now();
+    final invoiceNo =
+        'INV-${now.year}${now.month.toString().padLeft(2, '0')}${now.day.toString().padLeft(2, '0')}-${now.millisecondsSinceEpoch % 100000}';
+    final dateStr =
+        '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
 
-    await db.transaction((txn) async {
-      await txn.insert('invoices', {
-        'invoice_no': invoiceNo,
-        'type': 'sale',
-        'party_name': customer,
-        'date': dateStr,
-        'total': total,
-        'discount': disc,
-        'payment_method': _paymentMethod,
-        'status': status,
-      });
-
-      for (final c in _cart) {
-        final barcode = '${c['barcode']}';
-        final qty = c['qty'] as int;
-        final price = c['price'] as double;
-        await txn.insert('invoice_items', {
-          'invoice_no': invoiceNo,
-          'barcode': barcode,
-          'name': '${c['name']}',
-          'qty': qty,
-          'price': price,
-          'line_total': qty * price,
-        });
-        await txn.rawUpdate(
-          'UPDATE items SET qty = CASE WHEN qty - ? < 0 THEN 0 ELSE qty - ? END WHERE barcode = ?',
-          [qty, qty, barcode],
-        );
-      }
-    });
-
-    final savedLines = _cart
-        .map((c) => {
-              'name': c['name'],
-              'qty': c['qty'],
-              'price': c['price'],
-              'line_total': (c['qty'] as int) * (c['price'] as double),
-            })
-        .toList();
-
-    if (printAfter) {
-      await ThermalPrinterService.printInvoice(
-        invoiceNo: invoiceNo,
-        customerName: customer,
-        date: dateStr,
-        total: total,
-        status: status,
-        lines: savedLines,
-      );
+    final List<_JsonMap> linesSnapshot = [];
+    for (final l in _cart) {
+      linesSnapshot.add(_JsonMap.from(l));
     }
 
-    _clearCart();
-    await _loadData();
-    _showMsg('تم حفظ فاتورة المبيعات $invoiceNo بنجاح', AppTheme.successGreen);
+    setState(() => _saving = true);
+
+    try {
+      final db = await DbHelper.instance.database;
+      await _ensureSalesTables(db);
+
+      await db.transaction((txn) async {
+        final invCols = await _getTableColumns(txn, 'invoices');
+        final SqlRow invRow = {
+          'invoice_no': invoiceNo,
+          'type': 'sale',
+          'party_name': customerName,
+          'date': dateStr,
+          'subtotal': subtotal,
+          'discount': discount,
+          'total': total,
+          'paid': paid,
+          'remaining': remaining,
+          'payment_method': _paymentMethod,
+          'status': status,
+        };
+
+        if (invCols.isNotEmpty) {
+          final SqlRow filteredRow = {};
+          for (final entry in invRow.entries) {
+            if (invCols.contains(entry.key)) {
+              filteredRow[entry.key] = entry.value;
+            }
+          }
+          await txn.insert('invoices', filteredRow);
+        } else {
+          await txn.insert('invoices', invRow);
+        }
+
+        final itemCols = await _getTableColumns(txn, 'items');
+        String stockCol = '';
+        if (itemCols.contains('qty')) {
+          stockCol = 'qty';
+        } else if (itemCols.contains('quantity')) {
+          stockCol = 'quantity';
+        } else if (itemCols.contains('stock')) {
+          stockCol = 'stock';
+        }
+
+        for (final line in linesSnapshot) {
+          final qty = _toDouble(line['qty']);
+          final price = _toDouble(line['price']);
+          final lineTotal = qty * price;
+          final rawItemId = line['item_id'];
+
+          final SqlRow lineRow = {
+            'invoice_no': invoiceNo,
+            'item_id': rawItemId,
+            'item_name': '${line['item_name']}',
+            'barcode': '${line['barcode'] ?? ''}',
+            'qty': qty,
+            'price': price,
+            'total': lineTotal,
+          };
+          await txn.insert('invoice_items', lineRow);
+
+          if (stockCol.isNotEmpty && rawItemId != null) {
+            final found = await txn.query(
+              'items',
+              where: 'id = ?',
+              whereArgs: [rawItemId],
+              limit: 1,
+            );
+            if (found.isNotEmpty) {
+              final curQty = _toDouble(found.first[stockCol]);
+              final nextQty = curQty - qty;
+              final SqlRow upd = {stockCol: nextQty < 0 ? 0.0 : nextQty};
+              await txn.update(
+                'items',
+                upd,
+                where: 'id = ?',
+                whereArgs: [rawItemId],
+              );
+            }
+          }
+        }
+      });
+
+      final _JsonMap invoiceData = {
+        'invoice_no': invoiceNo,
+        'party_name': customerName,
+        'date': dateStr,
+        'subtotal': subtotal,
+        'discount': discount,
+        'total': total,
+        'paid': paid,
+        'remaining': remaining,
+        'payment_method': _paymentMethod,
+        'status': status,
+      };
+
+      _clearCart();
+      await _loadAll();
+
+      if (!mounted) return;
+      setState(() => _saving = false);
+      _showSnack('تم حفظ الفاتورة ($invoiceNo) وخصم الكميات بنجاح');
+
+      if (printAfter) {
+        await _printThermalReceipt(invoiceData, linesSnapshot);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _saving = false);
+      _showSnack('تعذر حفظ الفاتورة: $e', isError: true);
+    }
   }
 
-  void _showMsg(String text, Color color) {
+  Future<void> _showInvoiceDetails(_JsonMap invoice) async {
+    final invoiceNo = '${invoice['invoice_no'] ?? ''}';
+    List<_JsonMap> lines = [];
+
+    try {
+      final db = await DbHelper.instance.database;
+      await _ensureSalesTables(db);
+      final rows = await db.query(
+        'invoice_items',
+        where: 'invoice_no = ?',
+        whereArgs: [invoiceNo],
+        orderBy: 'id ASC',
+      );
+      for (final r in rows) {
+        lines.add(_toMap(r));
+      }
+    } catch (_) {
+      lines = [];
+    }
+
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: Text('تفاصيل الفاتورة $invoiceNo'),
+          content: SizedBox(
+            width: 420,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('العميل: ${invoice['party_name'] ?? 'عميل نقدي'}'),
+                  Text('التاريخ: ${invoice['date'] ?? '-'}'),
+                  Text('طريقة الدفع: ${invoice['payment_method'] ?? 'نقداً'}'),
+                  Text('الحالة: ${invoice['status'] ?? '-'}'),
+                  const Divider(height: 18),
+                  if (lines.isEmpty)
+                    const Text('لا توجد أصناف تفصيلية مسجلة لهذه الفاتورة.')
+                  else
+                    ...lines.map((l) {
+                      final qty = _toDouble(l['qty']);
+                      final price = _toDouble(l['price']);
+                      final lt = _toDouble(l['total']);
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 4),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${l['item_name'] ?? ''}',
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 12.5,
+                                ),
+                              ),
+                            ),
+                            Text(
+                              '${qty.toStringAsFixed(qty == qty.roundToDouble() ? 0 : 2)} x ${price.toStringAsFixed(2)} = ${lt.toStringAsFixed(2)}',
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ],
+                        ),
+                      );
+                    }),
+                  const Divider(height: 18),
+                  Text(
+                    'الإجمالي: \$${_toDouble(invoice['total']).toStringAsFixed(2)}',
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w800,
+                      fontSize: 15,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(),
+              child: const Text('إغلاق'),
+            ),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryTeal,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () async {
+                Navigator.of(ctx).pop();
+                await _printThermalReceipt(invoice, lines);
+              },
+              icon: const Icon(Icons.print_rounded, size: 17),
+              label: const Text('طباعة حرارية'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _printThermalReceipt(_JsonMap inv, List<_JsonMap> lines) async {
+    try {
+      final doc = pw.Document();
+      final invNo = '${inv['invoice_no'] ?? '-'}';
+      final date = '${inv['date'] ?? '-'}';
+      final party = '${inv['party_name'] ?? 'Customer'}';
+      final status = '${inv['status'] ?? 'Paid'}';
+      final subtotal = _toDouble(inv['subtotal']);
+      final discount = _toDouble(inv['discount']);
+      final total = _toDouble(inv['total']);
+      final paid = _toDouble(inv['paid']);
+      final remaining = _toDouble(inv['remaining']);
+
+      final List<pw.Widget> lineWidgets = [];
+      for (final l in lines) {
+        final q = _toDouble(l['qty']);
+        final p = _toDouble(l['price']);
+        final t = q * p;
+        final name = '${l['item_name'] ?? 'Item'}';
+        lineWidgets.add(
+          pw.Padding(
+            padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
+            child: pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              children: [
+                pw.Expanded(
+                  child: pw.Text(
+                    name,
+                    style: const pw.TextStyle(fontSize: 7.5),
+                  ),
+                ),
+                pw.Text(
+                  '${q.toStringAsFixed(0)} x ${p.toStringAsFixed(2)} = ${t.toStringAsFixed(2)}',
+                  style: const pw.TextStyle(fontSize: 7.5),
+                ),
+              ],
+            ),
+          ),
+        );
+      }
+
+      doc.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.roll80,
+          margin: const pw.EdgeInsets.all(10),
+          build: (pw.Context context) {
+            return pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.center,
+              children: [
+                pw.Text(
+                  'ONYX NEBRAS ERP',
+                  style: pw.TextStyle(
+                    fontSize: 13,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+                pw.SizedBox(height: 2),
+                pw.Text(
+                  'Sales Receipt / Detailed Invoice',
+                  style: const pw.TextStyle(fontSize: 8.5),
+                ),
+                pw.Divider(),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Invoice:', style: const pw.TextStyle(fontSize: 8)),
+                    pw.Text(
+                      invNo,
+                      style: pw.TextStyle(
+                        fontSize: 8,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Date:', style: const pw.TextStyle(fontSize: 8)),
+                    pw.Text(date, style: const pw.TextStyle(fontSize: 8)),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Customer:', style: const pw.TextStyle(fontSize: 8)),
+                    pw.Text(party, style: const pw.TextStyle(fontSize: 8)),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Status:', style: const pw.TextStyle(fontSize: 8)),
+                    pw.Text(status, style: const pw.TextStyle(fontSize: 8)),
+                  ],
+                ),
+                if (lineWidgets.isNotEmpty) ...[
+                  pw.Divider(),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Expanded(
+                        child: pw.Text(
+                          'Item',
+                          style: pw.TextStyle(
+                            fontSize: 8,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
+                        ),
+                      ),
+                      pw.Text(
+                        'Qty x Price',
+                        style: pw.TextStyle(
+                          fontSize: 8,
+                          fontWeight: pw.FontWeight.bold,
+                        ),
+                      ),
+                    ],
+                  ),
+                  pw.SizedBox(height: 3),
+                  ...lineWidgets,
+                ],
+                pw.Divider(),
+                if (discount > 0) ...[
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'Subtotal:',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                      pw.Text(
+                        '\$${subtotal.toStringAsFixed(2)}',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                    ],
+                  ),
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'Discount:',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                      pw.Text(
+                        '-\$${discount.toStringAsFixed(2)}',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                    ],
+                  ),
+                ],
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text(
+                      'TOTAL:',
+                      style: pw.TextStyle(
+                        fontSize: 12,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                    pw.Text(
+                      '\$${total.toStringAsFixed(2)}',
+                      style: pw.TextStyle(
+                        fontSize: 12,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  children: [
+                    pw.Text('Paid:', style: const pw.TextStyle(fontSize: 8)),
+                    pw.Text(
+                      '\$${paid.toStringAsFixed(2)}',
+                      style: const pw.TextStyle(fontSize: 8),
+                    ),
+                  ],
+                ),
+                if (remaining > 0)
+                  pw.Row(
+                    mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                    children: [
+                      pw.Text(
+                        'Remaining:',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                      pw.Text(
+                        '\$${remaining.toStringAsFixed(2)}',
+                        style: const pw.TextStyle(fontSize: 8),
+                      ),
+                    ],
+                  ),
+                pw.SizedBox(height: 10),
+                pw.BarcodeWidget(
+                  barcode: pw.Barcode.code128(),
+                  data: invNo,
+                  width: 140,
+                  height: 36,
+                  drawText: false,
+                ),
+                pw.SizedBox(height: 6),
+                pw.Text(
+                  'Thank you for your business!',
+                  style: const pw.TextStyle(fontSize: 8.5),
+                ),
+              ],
+            );
+          },
+        ),
+      );
+
+      await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => doc.save(),
+      );
+    } catch (e) {
+      _showSnack('تعذر تشغيل الطباعة: $e', isError: true);
+    }
+  }
+
+  Future<void> _deleteInvoice(_JsonMap invoice) async {
+    final invoiceNo = '${invoice['invoice_no'] ?? ''}';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('تأكيد حذف الفاتورة'),
+          content: Text(
+            'سيتم حذف الفاتورة ($invoiceNo) وإرجاع كميات الأصناف إلى المخزن. هل تريد المتابعة؟',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.dangerRed,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('حذف واسترجاع'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      final db = await DbHelper.instance.database;
+      await _ensureSalesTables(db);
+
+      await db.transaction((txn) async {
+        final itemCols = await _getTableColumns(txn, 'items');
+        String stockCol = '';
+        if (itemCols.contains('qty')) {
+          stockCol = 'qty';
+        } else if (itemCols.contains('quantity')) {
+          stockCol = 'quantity';
+        } else if (itemCols.contains('stock')) {
+          stockCol = 'stock';
+        }
+
+        final lines = await txn.query(
+          'invoice_items',
+          where: 'invoice_no = ?',
+          whereArgs: [invoiceNo],
+        );
+
+        if (stockCol.isNotEmpty) {
+          for (final l in lines) {
+            final itemId = l['item_id'];
+            final soldQty = _toDouble(l['qty']);
+            if (itemId != null && soldQty > 0) {
+              final found = await txn.query(
+                'items',
+                where: 'id = ?',
+                whereArgs: [itemId],
+                limit: 1,
+              );
+              if (found.isNotEmpty) {
+                final curQty = _toDouble(found.first[stockCol]);
+                final SqlRow upd = {stockCol: curQty + soldQty};
+                await txn.update(
+                  'items',
+                  upd,
+                  where: 'id = ?',
+                  whereArgs: [itemId],
+                );
+              }
+            }
+          }
+        }
+
+        await txn.delete(
+          'invoice_items',
+          where: 'invoice_no = ?',
+          whereArgs: [invoiceNo],
+        );
+
+        final invId = invoice['id'];
+        if (invId != null) {
+          await txn.delete('invoices', where: 'id = ?', whereArgs: [invId]);
+        } else {
+          await txn.delete(
+            'invoices',
+            where: 'invoice_no = ?',
+            whereArgs: [invoiceNo],
+          );
+        }
+      });
+
+      await _loadAll();
+      _showSnack('تم حذف الفاتورة واسترجاع الكميات للمخزن');
+    } catch (e) {
+      _showSnack('تعذر حذف الفاتورة: $e', isError: true);
+    }
+  }
+
+  void _showSnack(String message, {bool isError = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(backgroundColor: color, content: Text(text)),
+      SnackBar(
+        backgroundColor: isError ? AppTheme.dangerRed : AppTheme.primaryTeal,
+        content: Text(message),
+      ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
-    final isWide = MediaQuery.of(context).size.width >= 950;
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
-    if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 60),
-        child: Center(child: CircularProgressIndicator()),
-      );
-    }
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final isWide = constraints.maxWidth >= 900;
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          spacing: 10,
-          runSpacing: 10,
+        if (_loading) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 60),
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            _buildHeader(isDark, isWide, titleColor, mutedColor),
+            const SizedBox(height: 12),
+            GridView.count(
+              crossAxisCount: isWide ? 4 : 2,
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+              childAspectRatio: isWide ? 2.3 : 1.8,
               children: [
-                Text(
-                  'المبيعات والفواتير (POS)',
-                  style: TextStyle(fontSize: isWide ? 20 : 17.5, fontWeight: FontWeight.w800, color: titleColor),
+                _statCard(
+                  'إجمالي المبيعات',
+                  '\$${_totalSalesSum.toStringAsFixed(2)}',
+                  Icons.payments_rounded,
+                  AppTheme.primaryTeal,
+                  isDark,
                 ),
-                Text(
-                  'نقطة بيع سريعة • دفع متعدد • خصم آلي من المخزون • طباعة حرارية',
-                  style: TextStyle(fontSize: 11.5, color: mutedColor),
+                _statCard(
+                  'عدد الفواتير',
+                  '${_invoices.length}',
+                  Icons.receipt_long_rounded,
+                  AppTheme.brightTeal,
+                  isDark,
+                ),
+                _statCard(
+                  'فواتير مدفوعة',
+                  '$_paidInvoicesCount',
+                  Icons.check_circle_outline_rounded,
+                  AppTheme.successGreen,
+                  isDark,
+                ),
+                _statCard(
+                  'آجلة / جزئية',
+                  '$_creditInvoicesCount',
+                  Icons.pending_actions_rounded,
+                  _creditInvoicesCount > 0
+                      ? AppTheme.accentGold
+                      : AppTheme.primaryTeal,
+                  isDark,
                 ),
               ],
             ),
-            Container(
-              padding: const EdgeInsets.all(4),
-              decoration: BoxDecoration(
-                color: surfaceColor,
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: borderColor),
+            const SizedBox(height: 12),
+            _buildTabSwitch(isDark, borderColor, mutedColor),
+            const SizedBox(height: 12),
+            if (_activeTab == 0)
+              _buildPosSection(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
+              )
+            else
+              _buildHistorySection(
+                isDark,
+                isWide,
+                titleColor,
+                mutedColor,
+                borderColor,
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _tabPill('نقطة البيع', Icons.point_of_sale_rounded, 0, isDark),
-                  _tabPill('سجل الفواتير (${_invoices.length})', Icons.receipt_long_rounded, 1, isDark),
-                ],
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildHeader(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+  ) {
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 18 : 14),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Wrap(
+        spacing: 12,
+        runSpacing: 10,
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'المبيعات ونقطة البيع (POS)',
+                style: TextStyle(
+                  fontSize: isWide ? 18 : 15.5,
+                  fontWeight: FontWeight.w800,
+                  color: titleColor,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                'دعم الباركود • الخصم • الدفع النقدي والبطاقات والآجل • طباعة 80mm',
+                style: TextStyle(fontSize: 11.5, color: mutedColor),
+              ),
+            ],
+          ),
+          OutlinedButton.icon(
+            onPressed: _loadAll,
+            icon: const Icon(Icons.refresh_rounded, size: 17),
+            label: const Text('تحديث البيانات'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildTabSwitch(bool isDark, Color borderColor, Color mutedColor) {
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: isDark ? AppTheme.darkSurface : Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _tabPill(
+              index: 0,
+              label: 'نقطة البيع (${_cart.length})',
+              icon: Icons.point_of_sale_rounded,
+              mutedColor: mutedColor,
+            ),
+          ),
+          Expanded(
+            child: _tabPill(
+              index: 1,
+              label: 'سجل الفواتير (${_invoices.length})',
+              icon: Icons.history_rounded,
+              mutedColor: mutedColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _tabPill({
+    required int index,
+    required String label,
+    required IconData icon,
+    required Color mutedColor,
+  }) {
+    final active = _activeTab == index;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => setState(() => _activeTab = index),
+      child: Container(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 8),
+        decoration: BoxDecoration(
+          gradient: active ? AppTheme.tealGradient : null,
+          borderRadius: BorderRadius.circular(10),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(
+              icon,
+              size: 17,
+              color: active ? AppTheme.lightGold : mutedColor,
+            ),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.bold,
+                  color: active ? Colors.white : mutedColor,
+                ),
               ),
             ),
           ],
         ),
-        const SizedBox(height: 14),
-        if (_activeTab == 0)
-          _buildPosTab(isDark, isWide)
-        else
-          _buildInvoicesTab(isDark, isWide),
-      ],
+      ),
     );
   }
 
-  Widget _buildPosTab(bool isDark, bool isWide) {
+  Widget _buildPosSection(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+  ) {
+    final catalog = _buildCatalogCard(
+      isDark,
+      isWide,
+      titleColor,
+      mutedColor,
+      borderColor,
+    );
+    final cartPanel = _buildCartCard(
+      isDark,
+      isWide,
+      titleColor,
+      mutedColor,
+      borderColor,
+    );
+
     if (isWide) {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(flex: 3, child: _buildProductsCatalog(isDark, isWide)),
-          const SizedBox(width: 16),
-          Expanded(flex: 2, child: _buildCartPanel(isDark)),
+          Expanded(flex: 3, child: catalog),
+          const SizedBox(width: 14),
+          Expanded(flex: 2, child: cartPanel),
         ],
       );
     }
+
     return Column(
+      mainAxisSize: MainAxisSize.min,
       children: [
-        _buildCartPanel(isDark),
-        const SizedBox(height: 14),
-        _buildProductsCatalog(isDark, isWide),
+        catalog,
+        const SizedBox(height: 12),
+        cartPanel,
       ],
     );
   }
 
-  Widget _buildProductsCatalog(bool isDark, bool isWide) {
-    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
-    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
-    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
-
-    final filtered = _items.where((it) {
-      if (_itemSearch.isEmpty) return true;
-      final q = _itemSearch.toLowerCase();
-      return '${it['name']}'.toLowerCase().contains(q) || '${it['barcode']}'.toLowerCase().contains(q);
-    }).toList();
+  Widget _buildCatalogCard(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+  ) {
+    final list = _filteredItems;
+    final tileBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
     return Container(
+      width: double.infinity,
       padding: EdgeInsets.all(isWide ? 16 : 12),
       decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
           TextField(
-            controller: _itemSearchCtrl,
+            controller: _searchCtrl,
+            onChanged: (v) => setState(() => _itemQuery = v),
+            onSubmitted: _onSearchSubmitted,
             decoration: InputDecoration(
-              hintText: 'ابحث باسم الصنف أو امسح الباركود...',
-              contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              prefixIcon: Icon(Icons.qr_code_scanner_rounded, color: accentIcon, size: 20),
+              hintText: 'ابحث باسم الصنف أو امسح الباركود ثم Enter...',
+              prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
+              suffixIcon: _itemQuery.isNotEmpty
+                  ? IconButton(
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        setState(() => _itemQuery = '');
+                      },
+                      icon: const Icon(Icons.clear_rounded),
+                    )
+                  : null,
             ),
-            onChanged: (v) => setState(() => _itemSearch = v.trim()),
           ),
           const SizedBox(height: 12),
-          if (filtered.isEmpty)
+          if (list.isEmpty)
             Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(child: Text('لا توجد أصناف مطابقة للبحث', style: TextStyle(color: mutedColor))),
+              padding: const EdgeInsets.symmetric(vertical: 34),
+              child: Center(
+                child: Text(
+                  _items.isEmpty
+                      ? 'لا توجد أصناف في المخزن حالياً'
+                      : 'لا توجد أصناف مطابقة للبحث',
+                  style: TextStyle(color: mutedColor, fontSize: 13),
+                ),
+              ),
             )
           else
             GridView.builder(
               shrinkWrap: true,
               physics: const NeverScrollableScrollPhysics(),
+              itemCount: list.length,
               gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
                 crossAxisCount: isWide ? 3 : 2,
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 10,
-                childAspectRatio: isWide ? 1.45 : 1.35,
+                mainAxisExtent: 108,
               ),
-              itemCount: filtered.length,
-              itemBuilder: (ctx, i) {
-                final it = filtered[i] as Map;
-                final price = (it['price'] as num?)?.toDouble() ?? 0.0;
-                final qty = (it['qty'] as num?)?.toInt() ?? 0;
+              itemBuilder: (ctx, idx) {
+                final it = list[idx];
+                final name = _itemName(it);
+                final code = _itemCode(it);
+                final price = _itemPrice(it);
+                final qty = _itemQty(it);
                 final outOfStock = qty <= 0;
+                final lowStock = qty > 0 && qty <= 15;
+                final stockColor = outOfStock
+                    ? AppTheme.dangerRed
+                    : (lowStock ? AppTheme.accentGold : AppTheme.successGreen);
 
                 return InkWell(
-                  onTap: () => _addToCart(it),
-                  borderRadius: BorderRadius.circular(14),
+                  borderRadius: BorderRadius.circular(12),
+                  onTap: outOfStock ? null : () => _addItemToCart(it),
                   child: Container(
                     padding: const EdgeInsets.all(10),
                     decoration: BoxDecoration(
-                      color: innerBg,
-                      borderRadius: BorderRadius.circular(14),
+                      color: tileBg,
+                      borderRadius: BorderRadius.circular(12),
                       border: Border.all(
-                        color: outOfStock ? AppTheme.dangerRed.withOpacity(0.5) : borderColor,
+                        color: outOfStock
+                            ? AppTheme.dangerRed.withOpacity(0.35)
+                            : borderColor,
                       ),
                     ),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                '${it['name']}',
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: titleColor),
+                            Text(
+                              name,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12.5,
+                                color: outOfStock ? mutedColor : titleColor,
                               ),
                             ),
-                            Icon(Icons.add_circle_rounded, color: outOfStock ? mutedColor : accentIcon, size: 20),
+                            if (code.isNotEmpty)
+                              Text(
+                                code,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  color: mutedColor,
+                                ),
+                              ),
                           ],
                         ),
                         Row(
@@ -385,20 +1358,31 @@ class _SalesScreenState extends State<SalesScreen> {
                           children: [
                             Text(
                               '\$${price.toStringAsFixed(2)}',
-                              style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: AppTheme.successGreen),
+                              style: TextStyle(
+                                fontWeight: FontWeight.w900,
+                                fontSize: 13.5,
+                                color: isDark
+                                    ? AppTheme.lightGold
+                                    : AppTheme.primaryTeal,
+                              ),
                             ),
                             Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
                               decoration: BoxDecoration(
-                                color: (outOfStock ? AppTheme.dangerRed : AppTheme.primaryTeal).withOpacity(0.15),
+                                color: stockColor.withOpacity(0.15),
                                 borderRadius: BorderRadius.circular(6),
                               ),
                               child: Text(
-                                outOfStock ? 'نفد' : 'متاح: $qty',
+                                outOfStock
+                                    ? 'نفد'
+                                    : '${_toInt(qty)} متاح',
                                 style: TextStyle(
                                   fontSize: 10,
                                   fontWeight: FontWeight.bold,
-                                  color: outOfStock ? AppTheme.dangerRed : accentIcon,
+                                  color: stockColor,
                                 ),
                               ),
                             ),
@@ -415,361 +1399,677 @@ class _SalesScreenState extends State<SalesScreen> {
     );
   }
 
-  Widget _buildCartPanel(bool isDark) {
-    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
-    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
-    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-    final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
-    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
-
-    final paidVal = double.tryParse(_paidCtrl.text.trim()) ?? _netTotal;
-    final change = (paidVal - _netTotal) > 0 ? (paidVal - _netTotal) : 0.0;
+  Widget _buildCartCard(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+  ) {
+    final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
     return Container(
-      padding: const EdgeInsets.all(14),
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 16 : 12),
       decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Row(
-                children: [
-                  Icon(Icons.shopping_cart_rounded, color: accentIcon, size: 20),
-                  const SizedBox(width: 6),
-                  Text('سلة المبيعات (${_cart.length})', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: titleColor)),
-                ],
+              Text(
+                'سلة الفاتورة (${_cart.length})',
+                style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.w800,
+                  color: titleColor,
+                ),
               ),
               if (_cart.isNotEmpty)
-                TextButton(
+                TextButton.icon(
                   onPressed: _clearCart,
-                  child: const Text('تفريغ', style: TextStyle(color: AppTheme.dangerRed, fontSize: 12)),
+                  icon: const Icon(
+                    Icons.delete_sweep_outlined,
+                    size: 17,
+                    color: AppTheme.dangerRed,
+                  ),
+                  label: const Text(
+                    'إفراغ',
+                    style: TextStyle(color: AppTheme.dangerRed, fontSize: 12),
+                  ),
                 ),
             ],
           ),
-          const Divider(height: 16),
+          const Divider(height: 14),
+          if (_cart.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Center(
+                child: Text(
+                  'اضغط على أي صنف لإضافته إلى الفاتورة',
+                  style: TextStyle(color: mutedColor, fontSize: 12.5),
+                ),
+              ),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _cart.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (ctx, idx) {
+                final line = _cart[idx];
+                final qty = _toDouble(line['qty']);
+                final price = _toDouble(line['price']);
+                final lineTotal = qty * price;
+
+                return Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                  decoration: BoxDecoration(
+                    color: rowBg,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Text(
+                              '${line['item_name']}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12.5,
+                                color: titleColor,
+                              ),
+                            ),
+                          ),
+                          InkWell(
+                            onTap: () => _editCartLinePrice(idx),
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 4),
+                              child: Text(
+                                '\$${price.toStringAsFixed(2)}',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  color: isDark
+                                      ? AppTheme.lightGold
+                                      : AppTheme.primaryTeal,
+                                  decoration: TextDecoration.underline,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            children: [
+                              _qtyIconBtn(
+                                Icons.remove_rounded,
+                                () => _changeCartQty(idx, -1),
+                              ),
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 8),
+                                child: Text(
+                                  qty == qty.roundToDouble()
+                                      ? '${qty.toInt()}'
+                                      : qty.toStringAsFixed(2),
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w800,
+                                    color: titleColor,
+                                  ),
+                                ),
+                              ),
+                              _qtyIconBtn(
+                                Icons.add_rounded,
+                                () => _changeCartQty(idx, 1),
+                              ),
+                            ],
+                          ),
+                          Text(
+                            '\$${lineTotal.toStringAsFixed(2)}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w900,
+                              fontSize: 13,
+                              color: titleColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          const Divider(height: 20),
           TextField(
             controller: _customerCtrl,
             decoration: const InputDecoration(
               labelText: 'اسم العميل',
+              prefixIcon: Icon(Icons.person_outline_rounded),
               isDense: true,
-              prefixIcon: Icon(Icons.person_outline_rounded, size: 18),
             ),
           ),
           const SizedBox(height: 10),
-          if (_cart.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 22),
-              child: Center(
-                child: Text('اضغط على أي صنف لإضافته إلى الفاتورة', style: TextStyle(color: mutedColor, fontSize: 12)),
-              ),
-            )
-          else
-            ...List.generate(_cart.length, (i) {
-              final c = _cart[i];
-              final lineTotal = (c['price'] as double) * (c['qty'] as int);
-              return Container(
-                margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: innerBg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: borderColor),
-                ),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('${c['name']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12.5, color: titleColor)),
-                          Text('\$${(c['price'] as double).toStringAsFixed(2)}', style: TextStyle(fontSize: 10.5, color: mutedColor)),
-                        ],
-                      ),
-                    ),
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        IconButton(
-                          constraints: const BoxConstraints(),
-                          padding: const EdgeInsets.all(4),
-                          icon: Icon(Icons.remove_circle_outline, size: 19, color: mutedColor),
-                          onPressed: () => _updateCartQty(i, -1),
-                        ),
-                        Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 6),
-                          child: Text('${c['qty']}', style: TextStyle(fontWeight: FontWeight.bold, color: titleColor)),
-                        ),
-                        IconButton(
-                          constraints: const BoxConstraints(),
-                          padding: const EdgeInsets.all(4),
-                          icon: Icon(Icons.add_circle_outline, size: 19, color: accentIcon),
-                          onPressed: () => _updateCartQty(i, 1),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(width: 8),
-                    Text('\$${lineTotal.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12.5, color: titleColor)),
-                  ],
-                ),
+          Text(
+            'طريقة الدفع:',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.bold,
+              color: mutedColor,
+            ),
+          ),
+          const SizedBox(height: 6),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: _paymentMethods.map((method) {
+              final selected = _paymentMethod == method;
+              return ChoiceChip(
+                label: Text(method, style: const TextStyle(fontSize: 11)),
+                selected: selected,
+                selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                onSelected: (_) {
+                  setState(() {
+                    _paymentMethod = method;
+                    _paidTouchedManually = false;
+                    _syncPaidField();
+                  });
+                },
               );
-            }),
-          const Divider(height: 18),
+            }).toList(),
+          ),
+          const SizedBox(height: 10),
           Row(
             children: [
               Expanded(
-                child: DropdownButtonFormField<String>(
-                  value: _paymentMethod,
-                  isExpanded: true,
-                  dropdownColor: surfaceColor,
-                  decoration: const InputDecoration(labelText: 'طريقة الدفع', isDense: true),
-                  items: _paymentMethods.map((m) => DropdownMenuItem(value: m, child: Text(m, style: const TextStyle(fontSize: 12.5)))).toList(),
-                  onChanged: (v) {
-                    setState(() {
-                      _paymentMethod = v ?? 'نقدي';
-                      _invoiceStatus = _paymentMethod == 'آجل (ذمم)' ? 'آجل' : 'مدفوعة';
-                    });
-                  },
+                child: TextField(
+                  controller: _discountCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => setState(_syncPaidField),
+                  decoration: const InputDecoration(
+                    labelText: 'الخصم (\$)',
+                    isDense: true,
+                  ),
                 ),
               ),
               const SizedBox(width: 8),
               Expanded(
                 child: TextField(
-                  controller: _discountCtrl,
-                  keyboardType: const TextInputType.numberWithOptions(decimal: true),
-                  decoration: const InputDecoration(labelText: 'الخصم (\$)', isDense: true),
-                  onChanged: (_) => setState(() {}),
+                  controller: _paidCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => setState(() => _paidTouchedManually = true),
+                  decoration: const InputDecoration(
+                    labelText: 'المدفوع (\$)',
+                    isDense: true,
+                  ),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _paidCtrl,
-            keyboardType: const TextInputType.numberWithOptions(decimal: true),
-            decoration: const InputDecoration(
-              labelText: 'المبلغ المدفوع من العميل (لحساب الباقي)',
-              isDense: true,
-              prefixIcon: Icon(Icons.payments_outlined, size: 18),
-            ),
-            onChanged: (_) => setState(() {}),
-          ),
           const SizedBox(height: 12),
           Container(
+            width: double.infinity,
             padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: innerBg,
+              color: rowBg,
               borderRadius: BorderRadius.circular(12),
               border: Border.all(color: borderColor),
             ),
             child: Column(
               children: [
-                _summaryRow('الإجمالي الفرعي', '\$${_subTotal.toStringAsFixed(2)}', mutedColor, titleColor),
-                if (_discount > 0)
-                  _summaryRow('الخصم', '-\$${_discount.toStringAsFixed(2)}', mutedColor, AppTheme.dangerRed),
+                _summaryRow(
+                  'الإجمالي قبل الخصم',
+                  '\$${_cartSubtotal.toStringAsFixed(2)}',
+                  mutedColor,
+                ),
+                if (_discountValue > 0)
+                  _summaryRow(
+                    'الخصم',
+                    '-\$${_discountValue.toStringAsFixed(2)}',
+                    AppTheme.accentGold,
+                  ),
                 const Divider(height: 12),
-                _summaryRow('الصافي المطلوب', '\$${_netTotal.toStringAsFixed(2)}', titleColor, AppTheme.successGreen, bold: true),
-                if (_paidCtrl.text.trim().isNotEmpty && change > 0)
-                  _summaryRow('الباقي للعميل', '\$${change.toStringAsFixed(2)}', mutedColor, AppTheme.accentGold),
+                _summaryRow(
+                  'الصافي المطلوب',
+                  '\$${_netTotal.toStringAsFixed(2)}',
+                  isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                  isBold: true,
+                  fontSize: 16,
+                ),
+                if (_remainingValue > 0)
+                  _summaryRow(
+                    'المتبقي (آجل)',
+                    '\$${_remainingValue.toStringAsFixed(2)}',
+                    AppTheme.dangerRed,
+                    isBold: true,
+                  ),
+                if (_changeValue > 0)
+                  _summaryRow(
+                    'الباقي للعميل',
+                    '\$${_changeValue.toStringAsFixed(2)}',
+                    AppTheme.successGreen,
+                    isBold: true,
+                  ),
               ],
             ),
           ),
           const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.primaryTeal,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(vertical: 12),
-                  ),
-                  onPressed: () => _checkout(printAfter: false),
-                  icon: const Icon(Icons.check_circle_rounded, size: 18),
-                  label: const Text('حفظ الفاتورة', style: TextStyle(fontWeight: FontWeight.bold)),
-                ),
-              ),
-              const SizedBox(width: 8),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.accentGold,
-                  foregroundColor: AppTheme.sidebarBg,
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                ),
-                onPressed: () => _checkout(printAfter: true),
-                icon: const Icon(Icons.print_rounded, size: 18),
-                label: const Text('طباعة', style: TextStyle(fontWeight: FontWeight.bold)),
-              ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildInvoicesTab(bool isDark, bool isWide) {
-    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
-    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-    final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
-    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-    final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
-
-    final filtered = _invoices.where((inv) {
-      final isPaid = inv['status'] == 'مدفوعة';
-      if (_invoiceStatusFilter == 1 && !isPaid) return false;
-      if (_invoiceStatusFilter == 2 && isPaid) return false;
-      if (_invoiceSearch.isEmpty) return true;
-      final q = _invoiceSearch.toLowerCase();
-      return '${inv['party_name']}'.toLowerCase().contains(q) || '${inv['invoice_no']}'.toLowerCase().contains(q);
-    }).toList();
-
-    return Container(
-      padding: EdgeInsets.all(isWide ? 16 : 12),
-      decoration: AppTheme.cardDecoration(dark: isDark),
-      child: Column(
-        children: [
-          TextField(
-            controller: _invoiceSearchCtrl,
-            decoration: InputDecoration(
-              hintText: 'ابحث باسم العميل أو رقم الفاتورة...',
-              prefixIcon: Icon(Icons.search_rounded, color: accentIcon),
-            ),
-            onChanged: (v) => setState(() => _invoiceSearch = v.trim()),
-          ),
-          const SizedBox(height: 10),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
-              _filterChip('الكل (${_invoices.length})', 0, AppTheme.primaryTeal, isDark),
-              _filterChip('مدفوعة', 1, AppTheme.successGreen, isDark),
-              _filterChip('آجل', 2, AppTheme.accentGold, isDark),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                ),
+                onPressed:
+                    _saving ? null : () => _saveInvoice(printAfter: false),
+                icon: _saving
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(Icons.save_rounded, size: 18),
+                label: Text(
+                  _saving ? 'جارٍ الحفظ...' : 'حفظ الفاتورة',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              OutlinedButton.icon(
+                style: OutlinedButton.styleFrom(
+                  foregroundColor:
+                      isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                ),
+                onPressed:
+                    _saving ? null : () => _saveInvoice(printAfter: true),
+                icon: const Icon(Icons.print_rounded, size: 18),
+                label: const Text(
+                  'حفظ وطباعة 80mm',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 12),
-          if (filtered.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(child: Text('لا توجد فواتير مطابقة', style: TextStyle(color: mutedColor))),
-            )
-          else
-            ...filtered.map((inv) {
-              final total = (inv['total'] as num?)?.toDouble() ?? 0.0;
-              final isPaid = inv['status'] == 'مدفوعة';
-              final statusColor = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 10),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                decoration: BoxDecoration(
-                  color: innerBg,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: borderColor),
-                ),
-                child: Row(
-                  children: [
-                    CircleAvatar(
-                      radius: 17,
-                      backgroundColor: statusColor.withOpacity(isDark ? 0.22 : 0.14),
-                      child: Icon(Icons.receipt_long_rounded, color: statusColor, size: 18),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text('${inv['party_name']}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
-                          Text('${inv['invoice_no']} • ${inv['date']} • ${inv['payment_method'] ?? 'نقدي'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10.5, color: mutedColor)),
-                        ],
-                      ),
-                    ),
-                    Column(
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: titleColor)),
-                        Text('${inv['status']}', style: TextStyle(color: statusColor, fontSize: 10.5, fontWeight: FontWeight.bold)),
-                      ],
-                    ),
-                    IconButton(
-                      icon: Icon(Icons.print_rounded, color: accentIcon, size: 20),
-                      tooltip: 'إعادة طباعة',
-                      onPressed: () async {
-                        final lines = await DbHelper.instance.getInvoiceItems('${inv['invoice_no']}');
-                        await ThermalPrinterService.printInvoice(
-                          invoiceNo: '${inv['invoice_no']}',
-                          customerName: '${inv['party_name']}',
-                          date: '${inv['date']}',
-                          total: total,
-                          status: '${inv['status']}',
-                          lines: lines,
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              );
-            }),
         ],
       ),
     );
   }
 
-  Widget _summaryRow(String label, String value, Color labelColor, Color valueColor, {bool bold = false}) {
+  Widget _qtyIconBtn(IconData icon, VoidCallback onTap) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(8),
+      onTap: onTap,
+      child: Container(
+        width: 28,
+        height: 28,
+        decoration: BoxDecoration(
+          color: AppTheme.primaryTeal.withOpacity(0.14),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Icon(icon, size: 17, color: AppTheme.primaryTeal),
+      ),
+    );
+  }
+
+  Widget _summaryRow(
+    String label,
+    String value,
+    Color color, {
+    bool isBold = false,
+    double fontSize = 12.5,
+  }) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: TextStyle(fontSize: bold ? 13.5 : 12, fontWeight: bold ? FontWeight.bold : FontWeight.normal, color: labelColor)),
-          Text(value, style: TextStyle(fontSize: bold ? 15 : 12.5, fontWeight: FontWeight.w800, color: valueColor)),
+          Text(
+            label,
+            style: TextStyle(
+              fontSize: fontSize - 0.5,
+              fontWeight: isBold ? FontWeight.bold : FontWeight.w500,
+              color: color,
+            ),
+          ),
+          Text(
+            value,
+            style: TextStyle(
+              fontSize: fontSize,
+              fontWeight: isBold ? FontWeight.w900 : FontWeight.bold,
+              color: color,
+            ),
+          ),
         ],
       ),
     );
   }
 
-  Widget _tabPill(String label, IconData icon, int index, bool isDark) {
-    final active = _activeTab == index;
-    final inactiveColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+  Widget _buildHistorySection(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+  ) {
+    final list = _filteredInvoices;
+    final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
-    return InkWell(
-      onTap: () => setState(() => _activeTab = index),
-      borderRadius: BorderRadius.circular(10),
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          gradient: active ? AppTheme.tealGradient : null,
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 15, color: active ? AppTheme.lightGold : inactiveColor),
-            const SizedBox(width: 5),
-            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : inactiveColor)),
-          ],
-        ),
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 18 : 12),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: isWide ? 340 : double.infinity,
+                child: TextField(
+                  controller: _invSearchCtrl,
+                  onChanged: (v) => setState(() => _invoiceQuery = v),
+                  decoration: InputDecoration(
+                    hintText: 'بحث برقم الفاتورة أو اسم العميل...',
+                    prefixIcon: const Icon(Icons.search_rounded),
+                    isDense: true,
+                    suffixIcon: _invoiceQuery.isNotEmpty
+                        ? IconButton(
+                            onPressed: () {
+                              _invSearchCtrl.clear();
+                              setState(() => _invoiceQuery = '');
+                            },
+                            icon: const Icon(Icons.clear_rounded),
+                          )
+                        : null,
+                  ),
+                ),
+              ),
+              Wrap(
+                spacing: 6,
+                children: _statusFilters.map((st) {
+                  final active = _statusFilter == st;
+                  return ChoiceChip(
+                    label: Text(st, style: const TextStyle(fontSize: 11.5)),
+                    selected: active,
+                    selectedColor: AppTheme.primaryTeal.withOpacity(0.24),
+                    onSelected: (_) => setState(() => _statusFilter = st),
+                  );
+                }).toList(),
+              ),
+            ],
+          ),
+          const Divider(height: 20),
+          if (list.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 30),
+              child: Center(
+                child: Text(
+                  'لا توجد فواتير مبيعات مطابقة للعرض',
+                  style: TextStyle(color: mutedColor, fontSize: 13),
+                ),
+              ),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: list.length,
+              separatorBuilder: (_, __) => const SizedBox(height: 8),
+              itemBuilder: (ctx, idx) {
+                final inv = list[idx];
+                final total = _toDouble(inv['total']);
+                final st = '${inv['status'] ?? 'مدفوعة'}';
+                final stColor = st == 'مدفوعة'
+                    ? AppTheme.successGreen
+                    : (st == 'جزئية'
+                        ? AppTheme.accentGold
+                        : AppTheme.dangerRed);
+
+                return Container(
+                  padding: EdgeInsets.symmetric(
+                    horizontal: isWide ? 14 : 10,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: rowBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 18,
+                        backgroundColor: stColor.withOpacity(0.15),
+                        child: Icon(
+                          Icons.receipt_long_rounded,
+                          color: stColor,
+                          size: 18,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${inv['party_name'] ?? 'عميل نقدي'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                                color: titleColor,
+                              ),
+                            ),
+                            Text(
+                              '${inv['invoice_no'] ?? '-'} • ${inv['date'] ?? '-'} • ${inv['payment_method'] ?? 'نقداً'}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style:
+                                  TextStyle(fontSize: 10.5, color: mutedColor),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Text(
+                            '\$${total.toStringAsFixed(2)}',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w800,
+                              fontSize: 13.5,
+                              color: titleColor,
+                            ),
+                          ),
+                          Text(
+                            st,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                              color: stColor,
+                            ),
+                          ),
+                        ],
+                      ),
+                      IconButton(
+                        tooltip: 'عرض التفاصيل والطباعة',
+                        icon: Icon(
+                          Icons.visibility_outlined,
+                          size: 19,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
+                        ),
+                        onPressed: () => _showInvoiceDetails(inv),
+                      ),
+                      IconButton(
+                        tooltip: 'حذف واسترجاع للمخزن',
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 19,
+                          color: AppTheme.dangerRed,
+                        ),
+                        onPressed: () => _deleteInvoice(inv),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
       ),
     );
   }
 
-  Widget _filterChip(String label, int index, Color color, bool isDark) {
-    final active = _invoiceStatusFilter == index;
-    return InkWell(
-      onTap: () => setState(() => _invoiceStatusFilter = index),
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
-        decoration: BoxDecoration(
-          color: active ? color : (isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg),
-          borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: active ? color : (isDark ? AppTheme.darkBorder : AppTheme.borderLight)),
+  Widget _statCard(
+    String title,
+    String value,
+    IconData icon,
+    Color color,
+    bool isDark,
+  ) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: color.withOpacity(isDark ? 0.2 : 0.12),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(icon, color: color, size: 19),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: mutedColor,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    value,
+                    style: TextStyle(
+                      fontSize: 16.5,
+                      fontWeight: FontWeight.w800,
+                      color: titleColor,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EditPriceDialog extends StatefulWidget {
+  final String itemName;
+  final double currentPrice;
+
+  const _EditPriceDialog({
+    required this.itemName,
+    required this.currentPrice,
+  });
+
+  @override
+  State<_EditPriceDialog> createState() => _EditPriceDialogState();
+}
+
+class _EditPriceDialogState extends State<_EditPriceDialog> {
+  late final TextEditingController _priceCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _priceCtrl = TextEditingController(
+      text: widget.currentPrice.toStringAsFixed(2),
+    );
+  }
+
+  @override
+  void dispose() {
+    _priceCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text('تعديل سعر: ${widget.itemName}'),
+        content: TextField(
+          controller: _priceCtrl,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(labelText: 'سعر الوحدة الجديد (\$)'),
         ),
-        child: Text(
-          label,
-          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : (isDark ? AppTheme.darkTextMuted : AppTheme.textMuted)),
-        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () {
+              final parsed = double.tryParse(_priceCtrl.text.trim());
+              if (parsed == null || parsed < 0) return;
+              Navigator.of(context).pop(parsed);
+            },
+            child: const Text('تطبيق'),
+          ),
+        ],
       ),
     );
   }
