@@ -25,10 +25,32 @@ class LicensePlan {
     required this.priceUsd,
   });
 
+  String get durationLabel {
+    if (durationDays <= 0) return 'مدى الحياة';
+    if (durationDays >= 1000) return '3 سنوات';
+    if (durationDays >= 360) return 'سنة واحدة';
+    if (durationDays >= 175) return '6 أشهر';
+    if (durationDays >= 85) return '3 أشهر';
+    return '$durationDays يوماً';
+  }
+
+  String get devicesLabel {
+    if (maxDevices == 1) return 'جهاز واحد';
+    if (maxDevices == 2) return 'جهازان';
+    return '$maxDevices أجهزة';
+  }
+
+  String get formattedPrice {
+    final text = priceUsd == priceUsd.roundToDouble()
+        ? priceUsd.toInt().toString()
+        : priceUsd.toStringAsFixed(2);
+    return '\$$text';
+  }
+
   factory LicensePlan.fromJson(Map<String, dynamic> j) {
     return LicensePlan(
-      code: '${j['code'] ?? ''}',
-      nameAr: '${j['name_ar'] ?? ''}',
+      code: '${j['code'] ?? ''}'.trim(),
+      nameAr: '${j['name_ar'] ?? ''}'.trim(),
       durationDays: (j['duration_days'] is num)
           ? (j['duration_days'] as num).toInt()
           : int.tryParse('${j['duration_days'] ?? 365}') ?? 365,
@@ -41,27 +63,35 @@ class LicensePlan {
     );
   }
 
+  /// نسخة احتياطية مطابقة لجدول public.license_plans وتطبيق الوكيل
   static const List<LicensePlan> fallbackPlans = [
     LicensePlan(
-      code: 'starter_6m',
-      nameAr: 'الباقة الأساسية (6 أشهر - جهاز واحد)',
-      durationDays: 180,
+      code: '3m',
+      nameAr: 'باقة البداية (3 أشهر)',
+      durationDays: 90,
       maxDevices: 1,
-      priceUsd: 25,
+      priceUsd: 20,
     ),
     LicensePlan(
-      code: 'pro_1y',
-      nameAr: 'باقة الأعمال (سنة - جهازان)',
-      durationDays: 365,
+      code: '6m',
+      nameAr: 'الباقة نصف السنوية (6 أشهر)',
+      durationDays: 180,
       maxDevices: 2,
-      priceUsd: 55,
+      priceUsd: 35,
     ),
     LicensePlan(
-      code: 'enterprise_life',
-      nameAr: 'الباقة المفتوحة (مدى الحياة - 5 أجهزة)',
-      durationDays: 0,
+      code: '1y',
+      nameAr: 'الباقة السنوية (الأكثر طلباً)',
+      durationDays: 365,
+      maxDevices: 3,
+      priceUsd: 60,
+    ),
+    LicensePlan(
+      code: '3y',
+      nameAr: 'باقة النمو (3 سنوات)',
+      durationDays: 1095,
       maxDevices: 5,
-      priceUsd: 140,
+      priceUsd: 135,
     ),
   ];
 }
@@ -169,6 +199,10 @@ class LicenseApiResult {
   final String? status;
   final LocalLicenseInfo? license;
   final bool networkError;
+  final String? agentCode;
+  final String? agentName;
+  final String? licenseKey;
+  final bool alreadyPending;
 
   const LicenseApiResult({
     required this.ok,
@@ -177,6 +211,10 @@ class LicenseApiResult {
     this.status,
     this.license,
     this.networkError = false,
+    this.agentCode,
+    this.agentName,
+    this.licenseKey,
+    this.alreadyPending = false,
   });
 }
 
@@ -343,11 +381,15 @@ class LicenseService {
     return res.ok;
   }
 
+  /// جلب الباقات الفعّالة من السيرفر بنفس ترتيبها في تطبيق الوكيل
   static Future<List<LicensePlan>> fetchPlans() async {
     if (!isConfigured) return LicensePlan.fallbackPlans;
     try {
       final uri = Uri.parse(
-        '$_baseUrl/rest/v1/license_plans?is_active=eq.true&order=price_usd.asc',
+        '$_baseUrl/rest/v1/license_plans'
+        '?select=code,name_ar,duration_days,max_devices,price_usd'
+        '&is_active=eq.true'
+        '&order=duration_days.asc',
       );
       final res = await http
           .get(uri, headers: _headers())
@@ -355,14 +397,82 @@ class LicenseService {
       if (res.statusCode == 200) {
         final decoded = jsonDecode(utf8.decode(res.bodyBytes));
         if (decoded is List && decoded.isNotEmpty) {
-          return decoded
+          final plans = decoded
               .whereType()
               .map((m) => LicensePlan.fromJson(Map<String, dynamic>.from(m)))
+              .where((p) => p.code.isNotEmpty)
               .toList();
+          if (plans.isNotEmpty) return plans;
         }
       }
     } catch (_) {}
     return LicensePlan.fallbackPlans;
+  }
+
+  /// التحقق الحي من رمز الوكيل المعتمد عبر دالة verify_agent_code
+  static Future<LicenseApiResult> verifyAgentCode(String agentCode) async {
+    final code = agentCode.trim().toUpperCase();
+    if (code.isEmpty) {
+      return const LicenseApiResult(
+        ok: false,
+        message: 'يرجى إدخال رمز الوكيل المعتمد أولاً (مثل AG-101)',
+      );
+    }
+    if (!isConfigured) {
+      return const LicenseApiResult(
+        ok: false,
+        message:
+            'إعدادات السيرفر (SUPABASE_URL / ANON_KEY) غير ممرّرة في هذه النسخة',
+      );
+    }
+
+    try {
+      final uri = Uri.parse('$_baseUrl/rest/v1/rpc/verify_agent_code');
+      final res = await http
+          .post(
+            uri,
+            headers: _headers(),
+            body: jsonEncode({'p_agent_code': code}),
+          )
+          .timeout(const Duration(seconds: 12));
+
+      final data = _decodeJsonMap(res);
+      if (res.statusCode >= 200 && res.statusCode < 300 && data['ok'] == true) {
+        final verifiedCode = '${data['agent_code'] ?? code}'.toUpperCase();
+        final verifiedName = '${data['agent_name'] ?? verifiedCode}'.trim();
+        return LicenseApiResult(
+          ok: true,
+          agentCode: verifiedCode,
+          agentName: verifiedName.isEmpty ? verifiedCode : verifiedName,
+          message: 'تم التحقق من الوكيل: $verifiedName ($verifiedCode)',
+        );
+      }
+
+      final isServerTransient = res.statusCode >= 500 || res.statusCode == 429;
+      return LicenseApiResult(
+        ok: false,
+        networkError: isServerTransient,
+        message: '${data['error'] ?? data['message'] ?? 'رمز الوكيل غير صحيح أو موقوف حالياً'}',
+      );
+    } on SocketException {
+      return const LicenseApiResult(
+        ok: false,
+        networkError: true,
+        message: 'لا يوجد اتصال بالإنترنت للتحقق من رمز الوكيل',
+      );
+    } on TimeoutException {
+      return const LicenseApiResult(
+        ok: false,
+        networkError: true,
+        message: 'انتهت مهلة الاتصال بالسيرفر',
+      );
+    } catch (e) {
+      return LicenseApiResult(
+        ok: false,
+        networkError: true,
+        message: 'تعذّر التحقق من رمز الوكيل: $e',
+      );
+    }
   }
 
   static Future<LicenseApiResult> submitPurchaseRequest({
@@ -373,10 +483,18 @@ class LicenseService {
     required String planCode,
     String agentCode = '',
   }) async {
+    final normalizedAgent = agentCode.trim().toUpperCase();
+    if (normalizedAgent.isEmpty) {
+      return const LicenseApiResult(
+        ok: false,
+        message: 'رمز الوكيل المعتمد إجباري لإرسال طلب التفعيل (مثل AG-101)',
+      );
+    }
     if (!isConfigured) {
       return const LicenseApiResult(
         ok: false,
-        message: 'إعدادات السيرفر (SUPABASE_URL / ANON_KEY) غير ممرّرة في هذه النسخة',
+        message:
+            'إعدادات السيرفر (SUPABASE_URL / ANON_KEY) غير ممرّرة في هذه النسخة',
       );
     }
 
@@ -391,27 +509,40 @@ class LicenseService {
               'p_shop_name': shopName.trim(),
               'p_customer_name': customerName.trim(),
               'p_phone': phone.trim(),
-              'p_sector': sector.trim(),
+              'p_sector': sector.trim().isEmpty
+                  ? 'إلكترونيات وجوالات'
+                  : sector.trim(),
               'p_plan_code': planCode.trim(),
               'p_hwid': hwid,
               'p_platform': platformLabel,
               'p_device_name': deviceName,
-              'p_agent_code': agentCode.trim(),
+              'p_requested_agent_code': normalizedAgent,
             }),
           )
           .timeout(const Duration(seconds: 15));
 
       final data = _decodeJsonMap(res);
       if (res.statusCode >= 200 && res.statusCode < 300 && data['ok'] == true) {
-        final code = '${data['request_code'] ?? ''}';
+        final code = '${data['request_code'] ?? ''}'.toUpperCase();
+        final returnedAgentCode =
+            '${data['agent_code'] ?? normalizedAgent}'.toUpperCase();
+        final returnedAgentName =
+            '${data['agent_name'] ?? returnedAgentCode}'.trim();
+        final isDup =
+            data['duplicate'] == true || data['already_pending'] == true;
+
         await savePendingRequestCode(code);
         return LicenseApiResult(
           ok: true,
           requestCode: code,
           status: '${data['status'] ?? 'pending'}',
-          message: data['already_pending'] == true
-              ? 'لديك طلب معلّق مسبقاً برقم: $code'
-              : 'تم إرسال طلبك للوكيل والمطور برقم: $code',
+          agentCode: returnedAgentCode,
+          agentName:
+              returnedAgentName.isEmpty ? returnedAgentCode : returnedAgentName,
+          alreadyPending: isDup,
+          message: isDup
+              ? 'لديك طلب معلّق مسبقاً برقم $code لدى الوكيل $returnedAgentName ($returnedAgentCode)'
+              : 'تم إرسال طلبك بنجاح برقم $code إلى تطبيق الوكيل $returnedAgentName ($returnedAgentCode)',
         );
       }
 
@@ -442,9 +573,17 @@ class LicenseService {
     }
   }
 
+  /// فحص حالة طلب التفعيل عبر دالة check_activation_request_status المحدّثة
   static Future<LicenseApiResult> checkPurchaseRequestStatus(
     String requestCode,
   ) async {
+    final normalizedCode = requestCode.trim().toUpperCase();
+    if (normalizedCode.isEmpty) {
+      return const LicenseApiResult(
+        ok: false,
+        message: 'يرجى إدخال رقم الطلب أولاً',
+      );
+    }
     if (!isConfigured) {
       return const LicenseApiResult(
         ok: false,
@@ -454,13 +593,14 @@ class LicenseService {
 
     try {
       final hwid = await getDeviceHwid();
-      final uri = Uri.parse('$_baseUrl/rest/v1/rpc/check_request_status');
+      final uri =
+          Uri.parse('$_baseUrl/rest/v1/rpc/check_activation_request_status');
       final res = await http
           .post(
             uri,
             headers: _headers(),
             body: jsonEncode({
-              'p_request_code': requestCode.trim(),
+              'p_request_code': normalizedCode,
               'p_hwid': hwid,
             }),
           )
@@ -469,32 +609,79 @@ class LicenseService {
       final data = _decodeJsonMap(res);
       if (res.statusCode >= 200 && res.statusCode < 300 && data['ok'] == true) {
         final status = '${data['status'] ?? ''}';
-        if (status == 'approved' && data['license'] is Map) {
-          final lic = LocalLicenseInfo.fromServerJson(
-            Map<String, dynamic>.from(data['license'] as Map),
-            hwid,
-          );
-          await saveLocalLicense(lic);
-          await clearPendingRequestCode();
+        final savedPending = await loadPendingRequestCode();
+        final matchesSaved =
+            savedPending != null && savedPending.toUpperCase() == normalizedCode;
+
+        if (status == 'approved') {
+          if (data['license'] is Map) {
+            final lic = LocalLicenseInfo.fromServerJson(
+              Map<String, dynamic>.from(data['license'] as Map),
+              hwid,
+            );
+            await saveLocalLicense(lic);
+            if (matchesSaved) await clearPendingRequestCode();
+            return LicenseApiResult(
+              ok: true,
+              status: 'approved',
+              requestCode: normalizedCode,
+              licenseKey: lic.licenseKey,
+              license: lic,
+              message: 'تمت الموافقة وتفعيل النظام بنجاح',
+            );
+          }
+
+          final approvedKey = '${data['license_key'] ?? ''}'.trim().toUpperCase();
+          if (approvedKey.isNotEmpty) {
+            final activationRes = await activateByKey(approvedKey);
+            if (activationRes.ok && activationRes.license != null) {
+              if (matchesSaved) await clearPendingRequestCode();
+              return LicenseApiResult(
+                ok: true,
+                status: 'approved',
+                requestCode: normalizedCode,
+                licenseKey: approvedKey,
+                license: activationRes.license,
+                message: 'تمت الموافقة وتفعيل النظام بنجاح',
+              );
+            }
+            return LicenseApiResult(
+              ok: false,
+              status: 'approved_key_only',
+              requestCode: normalizedCode,
+              licenseKey: approvedKey,
+              networkError: activationRes.networkError,
+              message:
+                  'تم اعتماد طلبك ومفتاحك هو $approvedKey — اضغط تفعيل في تبويب «لدي كود تفعيل». (${activationRes.message})',
+            );
+          }
+
           return LicenseApiResult(
-            ok: true,
+            ok: false,
             status: 'approved',
-            license: lic,
-            message: 'تمت الموافقة وتفعيل النظام بنجاح',
+            requestCode: normalizedCode,
+            message: 'تم اعتماد الطلب لكن لم يصل مفتاح الترخيص، تواصل مع الوكيل.',
           );
         }
+
         if (status == 'rejected') {
-          await clearPendingRequestCode();
+          if (matchesSaved) await clearPendingRequestCode();
+          final reason =
+              '${data['rejection_reason'] ?? data['note'] ?? 'تواصل مع الوكيل للتوضيح'}'
+                  .trim();
           return LicenseApiResult(
             ok: false,
             status: 'rejected',
-            message: 'تم رفض الطلب: ${data['note'] ?? 'تواصل مع الوكيل'}',
+            requestCode: normalizedCode,
+            message: 'تم رفض الطلب: ${reason.isEmpty ? 'تواصل مع الوكيل' : reason}',
           );
         }
-        return const LicenseApiResult(
+
+        return LicenseApiResult(
           ok: true,
           status: 'pending',
-          message: 'الطلب ما زال بانتظار موافقة الوكيل أو المطور',
+          requestCode: normalizedCode,
+          message: 'الطلب ($normalizedCode) ما زال بانتظار موافقة الوكيل المعتمد',
         );
       }
 
@@ -570,6 +757,7 @@ class LicenseService {
         return LicenseApiResult(
           ok: true,
           status: 'active',
+          licenseKey: normalizedKey,
           license: lic,
           message: 'تم تفعيل الترخيص بنجاح',
         );
@@ -813,7 +1001,7 @@ class LicenseService {
 
   static Future<void> savePendingRequestCode(String code) async {
     final db = await _ensureTable();
-    await _setMeta(db, _kPendingReq, code.trim());
+    await _setMeta(db, _kPendingReq, code.trim().toUpperCase());
   }
 
   static Future<String?> loadPendingRequestCode() async {
