@@ -28,6 +28,11 @@ Object _numOrInt(double value) {
   return value;
 }
 
+String _formatQtyValue(double qty) {
+  if (qty == qty.roundToDouble()) return '${qty.toInt()}';
+  return qty.toStringAsFixed(2);
+}
+
 String _pickColumn(_ColumnSet cols, List<String> candidates) {
   for (final c in candidates) {
     if (cols.contains(c)) return c;
@@ -73,6 +78,62 @@ String _sanitizeAsciiPrefix(String raw, {String fallback = 'SN'}) {
       .replaceAll(RegExp(r'^-+|-+$'), '');
   if (cleaned.isEmpty) return fallback;
   return cleaned.length > 10 ? cleaned.substring(0, 10) : cleaned;
+}
+
+bool _itemMatchesWarehouseStock(_JsonMap wsRow, _JsonMap item) {
+  final itemId = item['id'];
+  final rItemId = wsRow['item_id'];
+  if (itemId != null && rItemId != null) {
+    return itemId == rItemId;
+  }
+  final itemCode = '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'
+      .trim()
+      .toLowerCase();
+  final rCode = '${wsRow['item_barcode'] ?? ''}'.trim().toLowerCase();
+  if (itemCode.isNotEmpty && rCode.isNotEmpty) {
+    return itemCode == rCode;
+  }
+  final rawItemName = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
+  final itemName = (rawItemName.isEmpty ? 'صنف' : rawItemName).toLowerCase();
+  final rName = '${wsRow['item_name'] ?? ''}'.trim().toLowerCase();
+  return rName == itemName;
+}
+
+double? _lookupWarehouseQty(
+  List<_JsonMap> stocks,
+  _JsonMap item,
+  String warehouseName,
+) {
+  for (final ws in stocks) {
+    if ('${ws['warehouse_name'] ?? ''}'.trim() == warehouseName &&
+        _itemMatchesWarehouseStock(ws, item)) {
+      final raw = ws['qty'];
+      if (raw is num) return raw.toDouble();
+      return double.tryParse('$raw'.trim()) ?? 0.0;
+    }
+  }
+  return null;
+}
+
+double _availableInWarehouse(
+  List<_JsonMap> stocks,
+  _JsonMap item,
+  String warehouseName,
+) {
+  final explicit = _lookupWarehouseQty(stocks, item, warehouseName);
+  if (explicit != null) return explicit;
+  final hasAny = stocks.any((ws) => _itemMatchesWarehouseStock(ws, item));
+  if (hasAny) return 0.0;
+  final defaultWh =
+      '${item['warehouse'] ?? item['warehouse_name'] ?? 'المستودع الرئيسي'}'
+          .trim();
+  final effectiveWh = defaultWh.isEmpty ? 'المستودع الرئيسي' : defaultWh;
+  if (effectiveWh == warehouseName) {
+    final raw = item['qty'] ?? item['quantity'] ?? item['stock'];
+    if (raw is num) return raw.toDouble();
+    return double.tryParse('$raw'.trim()) ?? 0.0;
+  }
+  return 0.0;
 }
 
 Future<_ColumnSet> _readTableColumns(
@@ -150,6 +211,181 @@ Future<int> _insertSerialBatchDb(
   return inserted;
 }
 
+Future<bool> _hasAnyWarehouseStockForItemDb(
+  DatabaseExecutor db, {
+  required Object? itemId,
+  required String itemBarcode,
+  required String itemName,
+}) async {
+  final List<_SqlRow> rows;
+  if (itemId != null) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'item_id = ?',
+      whereArgs: [itemId],
+      limit: 1,
+    );
+  } else if (itemBarcode.isNotEmpty) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'LOWER(item_barcode) = LOWER(?)',
+      whereArgs: [itemBarcode],
+      limit: 1,
+    );
+  } else {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'LOWER(item_name) = LOWER(?)',
+      whereArgs: [itemName],
+      limit: 1,
+    );
+  }
+  return rows.isNotEmpty;
+}
+
+Future<double?> _readWarehouseStockQtyDb(
+  DatabaseExecutor db, {
+  required Object? itemId,
+  required String itemBarcode,
+  required String itemName,
+  required String warehouseName,
+}) async {
+  final List<_SqlRow> rows;
+  if (itemId != null) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'item_id = ? AND warehouse_name = ?',
+      whereArgs: [itemId, warehouseName],
+      limit: 1,
+    );
+  } else if (itemBarcode.isNotEmpty) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'LOWER(item_barcode) = LOWER(?) AND warehouse_name = ?',
+      whereArgs: [itemBarcode, warehouseName],
+      limit: 1,
+    );
+  } else {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'LOWER(item_name) = LOWER(?) AND warehouse_name = ?',
+      whereArgs: [itemName, warehouseName],
+      limit: 1,
+    );
+  }
+  if (rows.isEmpty) return null;
+  final raw = rows.first['qty'];
+  if (raw is num) return raw.toDouble();
+  return double.tryParse('$raw'.trim()) ?? 0.0;
+}
+
+Future<void> _upsertWarehouseStockQtyDb(
+  DatabaseExecutor db, {
+  required Object? itemId,
+  required String itemBarcode,
+  required String itemName,
+  required String warehouseName,
+  required double qty,
+}) async {
+  final safeQty = qty < 0 ? 0.0 : qty;
+  final nowStr = _formatDateTimeNow();
+
+  final List<_SqlRow> existing;
+  if (itemId != null) {
+    existing = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'item_id = ? AND warehouse_name = ?',
+      whereArgs: [itemId, warehouseName],
+      limit: 1,
+    );
+  } else if (itemBarcode.isNotEmpty) {
+    existing = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'LOWER(item_barcode) = LOWER(?) AND warehouse_name = ?',
+      whereArgs: [itemBarcode, warehouseName],
+      limit: 1,
+    );
+  } else {
+    existing = await db.query(
+      'warehouse_stock',
+      columns: ['id'],
+      where: 'LOWER(item_name) = LOWER(?) AND warehouse_name = ?',
+      whereArgs: [itemName, warehouseName],
+      limit: 1,
+    );
+  }
+
+  if (existing.isNotEmpty) {
+    await db.update(
+      'warehouse_stock',
+      {
+        'item_barcode': itemBarcode,
+        'item_name': itemName,
+        'qty': safeQty,
+        'updated_at': nowStr,
+      },
+      where: 'id = ?',
+      whereArgs: [existing.first['id']],
+    );
+  } else {
+    final _SqlRow row = {
+      'item_id': itemId,
+      'item_barcode': itemBarcode,
+      'item_name': itemName,
+      'warehouse_name': warehouseName,
+      'qty': safeQty,
+      'updated_at': nowStr,
+    };
+    await db.insert('warehouse_stock', row);
+  }
+}
+
+Future<double> _sumWarehouseStockForItemDb(
+  DatabaseExecutor db, {
+  required Object? itemId,
+  required String itemBarcode,
+  required String itemName,
+}) async {
+  final List<_SqlRow> rows;
+  if (itemId != null) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'item_id = ?',
+      whereArgs: [itemId],
+    );
+  } else if (itemBarcode.isNotEmpty) {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'LOWER(item_barcode) = LOWER(?)',
+      whereArgs: [itemBarcode],
+    );
+  } else {
+    rows = await db.query(
+      'warehouse_stock',
+      columns: ['qty'],
+      where: 'LOWER(item_name) = LOWER(?)',
+      whereArgs: [itemName],
+    );
+  }
+  double total = 0.0;
+  for (final r in rows) {
+    final raw = r['qty'];
+    total +=
+        raw is num ? raw.toDouble() : (double.tryParse('$raw'.trim()) ?? 0.0);
+  }
+  return total;
+}
+
 MapEntry<String, Object>? _resolveItemWhereKey(
   _ColumnSet cols,
   _JsonMap item, {
@@ -221,6 +457,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
   List<_JsonMap> _adjustments = [];
   List<_JsonMap> _transfers = [];
   List<_JsonMap> _serials = [];
+  List<_JsonMap> _warehouseStocks = [];
 
   static const List<String> _stockFilters = [
     'الكل',
@@ -297,10 +534,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return double.tryParse('$value'.trim()) ?? 0.0;
   }
 
-  String _formatQty(double qty) {
-    if (qty == qty.roundToDouble()) return '${qty.toInt()}';
-    return qty.toStringAsFixed(2);
-  }
+  String _formatQty(double qty) => _formatQtyValue(qty);
 
   String _itemName(_JsonMap item) {
     final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
@@ -391,6 +625,21 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
   List<_JsonMap> _serialsForItem(_JsonMap item) {
     return _serials.where((s) => _serialBelongsToItem(s, item)).toList();
+  }
+
+  String _itemWarehouseSummary(_JsonMap item) {
+    final parts = <String>[];
+    for (final ws in _warehouseStocks) {
+      if (_itemMatchesWarehouseStock(ws, item)) {
+        final q = _toDouble(ws['qty']);
+        final wh = '${ws['warehouse_name'] ?? ''}'.trim();
+        if (wh.isNotEmpty && q > 0) {
+          parts.add('$wh: ${_formatQty(q)}');
+        }
+      }
+    }
+    if (parts.isNotEmpty) return parts.join(' | ');
+    return _itemWarehouse(item);
   }
 
   Future<void> _addColumnIfMissing(
@@ -506,6 +755,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
     ''');
 
     await db.execute('''
+      CREATE TABLE IF NOT EXISTS warehouse_stock (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER,
+        item_barcode TEXT DEFAULT '',
+        item_name TEXT NOT NULL,
+        warehouse_name TEXT NOT NULL,
+        qty REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
       CREATE TABLE IF NOT EXISTS stock_adjustments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ref_no TEXT NOT NULL,
@@ -555,6 +816,38 @@ class _InventoryScreenState extends State<InventoryScreen> {
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
+
+    final wsCountRes = await db.rawQuery(
+      'SELECT COUNT(*) as c FROM warehouse_stock',
+    );
+    final wsCount = wsCountRes.isEmpty
+        ? 0
+        : ((_toMap(wsCountRes.first)['c'] as num?)?.toInt() ?? 0);
+
+    if (wsCount == 0 && itemCols.isNotEmpty) {
+      final nameCol = _pickColumn(itemCols, ['name', 'item_name']);
+      final codeCol = _pickColumn(itemCols, ['barcode', 'code', 'sku']);
+      final qtyCol = _pickColumn(itemCols, ['qty', 'quantity', 'stock']);
+      final whCol = _pickColumn(itemCols, ['warehouse', 'warehouse_name']);
+      if (nameCol.isNotEmpty && qtyCol.isNotEmpty) {
+        final existingItems = await db.query('items');
+        for (final raw in existingItems) {
+          final it = _toMap(raw);
+          final name = '${it[nameCol] ?? 'صنف'}'.trim();
+          final bc = codeCol.isNotEmpty ? '${it[codeCol] ?? ''}'.trim() : '';
+          final wh = whCol.isNotEmpty ? '${it[whCol] ?? ''}'.trim() : '';
+          final qty = _toDouble(it[qtyCol]);
+          await _upsertWarehouseStockQtyDb(
+            db,
+            itemId: itemCols.contains('id') ? it['id'] : null,
+            itemBarcode: bc,
+            itemName: name.isEmpty ? 'صنف' : name,
+            warehouseName: wh.isEmpty ? 'المستودع الرئيسي' : wh,
+            qty: qty,
+          );
+        }
+      }
+    }
   }
 
   Future<void> _loadAll() async {
@@ -567,12 +860,14 @@ class _InventoryScreenState extends State<InventoryScreen> {
       final rawAdj = await db.query('stock_adjustments', orderBy: 'id DESC');
       final rawTransfers = await db.query('stock_transfers', orderBy: 'id DESC');
       final rawSerials = await db.query('item_serials', orderBy: 'id DESC');
+      final rawWhStocks = await db.query('warehouse_stock');
 
       final List<_JsonMap> items = rawItems.map(_toMap).toList();
       final List<_JsonMap> warehouses = rawWarehouses.map(_toMap).toList();
       final List<_JsonMap> adjustments = rawAdj.map(_toMap).toList();
       final List<_JsonMap> transfers = rawTransfers.map(_toMap).toList();
       final List<_JsonMap> serials = rawSerials.map(_toMap).toList();
+      final List<_JsonMap> warehouseStocks = rawWhStocks.map(_toMap).toList();
 
       if (!mounted) return;
       setState(() {
@@ -581,6 +876,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         _adjustments = adjustments;
         _transfers = transfers;
         _serials = serials;
+        _warehouseStocks = warehouseStocks;
         _loading = false;
       });
     } catch (e) {
@@ -655,7 +951,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
       if (q.isEmpty) return true;
 
       final hay =
-          '${_itemName(it)} ${_itemCode(it)} ${_itemSerial(it)} ${_itemCategory(it)} ${_itemWarehouse(it)}'
+          '${_itemName(it)} ${_itemCode(it)} ${_itemSerial(it)} ${_itemCategory(it)} ${_itemWarehouse(it)} ${_itemWarehouseSummary(it)}'
               .toLowerCase();
       if (hay.contains(q)) return true;
 
@@ -755,7 +1051,24 @@ class _InventoryScreenState extends State<InventoryScreen> {
             where: '${whereEntry.key} = ?',
             whereArgs: [whereEntry.value],
           );
-          if (affected > 0) updated++;
+          if (affected > 0) {
+            if (cols.contains('id') && it['id'] != null) {
+              await txn.update(
+                'warehouse_stock',
+                {'item_barcode': newCode},
+                where: 'item_id = ?',
+                whereArgs: [it['id']],
+              );
+            } else {
+              await txn.update(
+                'warehouse_stock',
+                {'item_barcode': newCode},
+                where: 'LOWER(item_name) = LOWER(?)',
+                whereArgs: [_itemName(it)],
+              );
+            }
+            updated++;
+          }
         }
       });
 
@@ -827,6 +1140,29 @@ class _InventoryScreenState extends State<InventoryScreen> {
         where: '${whereEntry.key} = ?',
         whereArgs: [whereEntry.value],
       );
+
+      final itemId = item['id'];
+      final itemCode = _itemCode(item);
+      if (cols.contains('id') && itemId != null) {
+        await db.delete(
+          'warehouse_stock',
+          where: 'item_id = ?',
+          whereArgs: [itemId],
+        );
+      } else if (itemCode.isNotEmpty) {
+        await db.delete(
+          'warehouse_stock',
+          where: 'LOWER(item_barcode) = LOWER(?)',
+          whereArgs: [itemCode],
+        );
+      } else {
+        await db.delete(
+          'warehouse_stock',
+          where: 'LOWER(item_name) = LOWER(?)',
+          whereArgs: [name],
+        );
+      }
+
       await _loadAll();
       _showSnack('تم حذف الصنف بنجاح');
     } catch (e) {
@@ -959,7 +1295,29 @@ class _InventoryScreenState extends State<InventoryScreen> {
       );
       return;
     }
-    final name = '${wh['name'] ?? ''}';
+    final name = '${wh['name'] ?? ''}'.trim();
+    double qtyInWh = 0.0;
+    for (final ws in _warehouseStocks) {
+      if ('${ws['warehouse_name'] ?? ''}'.trim() == name) {
+        qtyInWh += _toDouble(ws['qty']);
+      }
+    }
+    for (final it in _items) {
+      final hasWsRow = _warehouseStocks.any(
+        (ws) => _itemMatchesWarehouseStock(ws, it),
+      );
+      if (!hasWsRow && _itemWarehouse(it) == name) {
+        qtyInWh += _itemQty(it);
+      }
+    }
+    if (qtyInWh > 0) {
+      _showSnack(
+        'لا يمكن حذف المستودع "$name" لوجود رصيد (${_formatQty(qtyInWh)}) بداخله — حوّل الأصناف أولاً',
+        isError: true,
+      );
+      return;
+    }
+
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => Directionality(
@@ -991,7 +1349,14 @@ class _InventoryScreenState extends State<InventoryScreen> {
 
     try {
       final db = await DbHelper.instance.database;
-      await db.delete('warehouses', where: 'id = ?', whereArgs: [id]);
+      await db.transaction((txn) async {
+        await txn.delete('warehouses', where: 'id = ?', whereArgs: [id]);
+        await txn.delete(
+          'warehouse_stock',
+          where: 'warehouse_name = ? AND qty <= 0',
+          whereArgs: [name],
+        );
+      });
       await _loadAll();
       _showSnack('تم حذف المستودع بنجاح');
     } catch (e) {
@@ -1013,6 +1378,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
       builder: (ctx) => _AdjustmentFormDialog(
         items: _items,
         warehouses: _warehouseNames,
+        warehouseStocks: _warehouseStocks,
       ),
     );
     if (saved == true) {
@@ -1081,11 +1447,12 @@ class _InventoryScreenState extends State<InventoryScreen> {
       builder: (ctx) => _TransferFormDialog(
         items: _items,
         warehouses: _warehouseNames,
+        warehouseStocks: _warehouseStocks,
       ),
     );
     if (saved == true) {
       await _loadAll();
-      _showSnack('تم تسجيل سند التحويل المخزني بنجاح');
+      _showSnack('تم تسجيل سند التحويل المخزني وتحديث أرصدة المستودعات بنجاح');
     }
   }
 
@@ -2018,7 +2385,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 final linkedSerialsCount = _serialsForItem(it).length;
                 final cat = _itemCategory(it);
                 final unit = _itemUnit(it);
-                final wh = _itemWarehouse(it);
+                final whSummary = _itemWarehouseSummary(it);
                 final cost = _itemCost(it);
                 final sale = _itemSalePrice(it);
                 final qty = _itemQty(it);
@@ -2087,7 +2454,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                                 ),
                                 const SizedBox(height: 3),
                                 Text(
-                                  '${code.isEmpty ? "بدون باركود" : "باركود: $code"}${serial.isEmpty ? "" : "  •  S/N: $serial"}  •  $wh  •  الوحدة: $unit',
+                                  '${code.isEmpty ? "بدون باركود" : "باركود: $code"}${serial.isEmpty ? "" : "  •  S/N: $serial"}  •  $whSummary  •  الوحدة: $unit',
                                   maxLines: 2,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
@@ -2547,17 +2914,32 @@ class _InventoryScreenState extends State<InventoryScreen> {
             separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
             itemBuilder: (ctx, idx) {
               final wh = _warehouses[idx];
-              final name = '${wh['name'] ?? ''}';
+              final name = '${wh['name'] ?? ''}'.trim();
               final location = '${wh['location'] ?? ''}'.trim();
               final manager = '${wh['manager'] ?? ''}'.trim();
               final phone = '${wh['phone'] ?? ''}'.trim();
 
               int itemCount = 0;
               double qtySum = 0.0;
+              for (final ws in _warehouseStocks) {
+                if ('${ws['warehouse_name'] ?? ''}'.trim() == name) {
+                  final wsQty = _toDouble(ws['qty']);
+                  if (wsQty > 0) {
+                    itemCount++;
+                    qtySum += wsQty;
+                  }
+                }
+              }
               for (final it in _items) {
-                if (_itemWarehouse(it) == name) {
-                  itemCount++;
-                  qtySum += _itemQty(it);
+                final hasWsRow = _warehouseStocks.any(
+                  (ws) => _itemMatchesWarehouseStock(ws, it),
+                );
+                if (!hasWsRow && _itemWarehouse(it) == name) {
+                  final q = _itemQty(it);
+                  if (q > 0) {
+                    itemCount++;
+                    qtySum += q;
+                  }
                 }
               }
 
@@ -3367,8 +3749,20 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       }
 
       if (existing != null) {
+        final Object? itemIdValue = cols.contains('id') ? existing['id'] : null;
+        final oldCode =
+            '${existing['barcode'] ?? existing['code'] ?? existing['sku'] ?? ''}'
+                .trim();
+        final oldName =
+            '${existing['name'] ?? existing['item_name'] ?? 'صنف'}'.trim();
+        final targetBarcode = effectiveCode.isEmpty ? oldCode : effectiveCode;
+        final oldQty = double.tryParse(
+              '${existing['qty'] ?? existing['quantity'] ?? existing['stock'] ?? 0}'
+                  .trim(),
+            ) ??
+            0.0;
+
         if (cols.contains('barcode') && !cols.contains('id')) {
-          final oldCode = '${existing['barcode'] ?? ''}'.trim();
           await DbHelper.instance.updateItemWithCascade(
             oldBarcode: oldCode,
             data: values,
@@ -3397,14 +3791,98 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
           );
         }
 
+        if (itemIdValue != null) {
+          await db.update(
+            'warehouse_stock',
+            {'item_barcode': targetBarcode, 'item_name': name},
+            where: 'item_id = ?',
+            whereArgs: [itemIdValue],
+          );
+        } else if (oldCode.isNotEmpty) {
+          await db.update(
+            'warehouse_stock',
+            {'item_barcode': targetBarcode, 'item_name': name},
+            where: 'LOWER(item_barcode) = LOWER(?)',
+            whereArgs: [oldCode],
+          );
+        } else {
+          await db.update(
+            'warehouse_stock',
+            {'item_barcode': targetBarcode, 'item_name': name},
+            where: 'LOWER(item_name) = LOWER(?)',
+            whereArgs: [oldName],
+          );
+        }
+
+        final hasRows = await _hasAnyWarehouseStockForItemDb(
+          db,
+          itemId: itemIdValue,
+          itemBarcode: targetBarcode,
+          itemName: name,
+        );
+        if (!hasRows) {
+          await _upsertWarehouseStockQtyDb(
+            db,
+            itemId: itemIdValue,
+            itemBarcode: targetBarcode,
+            itemName: name,
+            warehouseName: _selectedWarehouse,
+            qty: qty,
+          );
+        } else if ((qty - oldQty).abs() > 0.0001) {
+          final currentWhQty = (await _readWarehouseStockQtyDb(
+                db,
+                itemId: itemIdValue,
+                itemBarcode: targetBarcode,
+                itemName: name,
+                warehouseName: _selectedWarehouse,
+              )) ??
+              0.0;
+          await _upsertWarehouseStockQtyDb(
+            db,
+            itemId: itemIdValue,
+            itemBarcode: targetBarcode,
+            itemName: name,
+            warehouseName: _selectedWarehouse,
+            qty: currentWhQty + (qty - oldQty),
+          );
+          final syncedTotal = await _sumWarehouseStockForItemDb(
+            db,
+            itemId: itemIdValue,
+            itemBarcode: targetBarcode,
+            itemName: name,
+          );
+          if (qtyCol.isNotEmpty && (syncedTotal - qty).abs() > 0.0001) {
+            if (cols.contains('id') && itemIdValue != null) {
+              await db.update(
+                'items',
+                {qtyCol: _numOrInt(syncedTotal)},
+                where: 'id = ?',
+                whereArgs: [itemIdValue],
+              );
+            } else if (codeCol.isNotEmpty && targetBarcode.isNotEmpty) {
+              await db.update(
+                'items',
+                {qtyCol: _numOrInt(syncedTotal)},
+                where: '$codeCol = ?',
+                whereArgs: [targetBarcode],
+              );
+            } else if (nameCol.isNotEmpty) {
+              await db.update(
+                'items',
+                {qtyCol: _numOrInt(syncedTotal)},
+                where: '$nameCol = ?',
+                whereArgs: [name],
+              );
+            }
+          }
+        }
+
         if (serial.isNotEmpty) {
-          final targetBarcode = effectiveCode.isEmpty
-              ? '${existing['barcode'] ?? ''}'.trim()
-              : effectiveCode;
           await _insertSerialBatchDb(
             db,
             serials: [serial],
-            itemId: cols.contains('id') ? existing['id'] : null,
+            itemId: itemIdValue,
             itemBarcode: targetBarcode,
             itemName: name,
             warehouseName: _selectedWarehouse,
@@ -3418,6 +3896,15 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         final insertedRowId = await db.insert('items', values);
         final Object? itemIdValue =
             cols.contains('id') ? insertedRowId : null;
+
+        await _upsertWarehouseStockQtyDb(
+          db,
+          itemId: itemIdValue,
+          itemBarcode: effectiveCode,
+          itemName: name,
+          warehouseName: _selectedWarehouse,
+          qty: qty,
+        );
 
         if (_autoGenSerialsForQty && qty >= 1) {
           final targetCount = qty.floor().clamp(1, 500).toInt();
@@ -3793,12 +4280,13 @@ class _BatchSerialGeneratorDialogState
   void initState() {
     super.initState();
     int idx = 0;
-    if (widget.initialItem != null) {
-      final targetId = widget.initialItem!['id'];
+    final initialItem = widget.initialItem;
+    if (initialItem != null) {
+      final targetId = initialItem['id'];
       final targetBarcode =
-          '${widget.initialItem!['barcode'] ?? ''}'.trim().toLowerCase();
+          '${initialItem['barcode'] ?? ''}'.trim().toLowerCase();
       final targetName =
-          '${widget.initialItem!['name'] ?? widget.initialItem!['item_name'] ?? ''}'
+          '${initialItem['name'] ?? initialItem['item_name'] ?? ''}'
               .trim()
               .toLowerCase();
       for (int i = 0; i < widget.items.length; i++) {
@@ -3928,7 +4416,7 @@ class _BatchSerialGeneratorDialogState
       return DropdownMenuItem<int>(
         value: idx,
         child: Text(
-          '$nm (الرصيد: ${qt == qt.roundToDouble() ? qt.toInt() : qt.toStringAsFixed(2)})',
+          '$nm (الرصيد: ${_formatQtyValue(qt)})',
           overflow: TextOverflow.ellipsis,
         ),
       );
@@ -4103,11 +4591,12 @@ class _AddSingleSerialDialogState extends State<_AddSingleSerialDialog> {
   @override
   void initState() {
     super.initState();
-    if (widget.initialItem != null) {
+    final initialItem = widget.initialItem;
+    if (initialItem != null) {
       final targetBarcode =
-          '${widget.initialItem!['barcode'] ?? ''}'.trim().toLowerCase();
+          '${initialItem['barcode'] ?? ''}'.trim().toLowerCase();
       final targetName =
-          '${widget.initialItem!['name'] ?? widget.initialItem!['item_name'] ?? ''}'
+          '${initialItem['name'] ?? initialItem['item_name'] ?? ''}'
               .trim()
               .toLowerCase();
       final idx = widget.items.indexWhere((it) {
@@ -4409,6 +4898,18 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
                 whereArgs: [oldName],
               );
             }
+            await txn.update(
+              'warehouse_stock',
+              {'warehouse_name': name},
+              where: 'warehouse_name = ?',
+              whereArgs: [oldName],
+            );
+            await txn.update(
+              'item_serials',
+              {'warehouse_name': name},
+              where: 'warehouse_name = ?',
+              whereArgs: [oldName],
+            );
           }
         });
       } else {
@@ -4501,10 +5002,12 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
 class _AdjustmentFormDialog extends StatefulWidget {
   final List<_JsonMap> items;
   final List<String> warehouses;
+  final List<_JsonMap> warehouseStocks;
 
   const _AdjustmentFormDialog({
     required this.items,
     required this.warehouses,
+    this.warehouseStocks = const [],
   });
 
   @override
@@ -4568,20 +5071,9 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
     }
 
     final item = widget.items[_selectedItemIndex];
-    final itemId = item['id'];
     final itemName = '${item['name'] ?? item['item_name'] ?? 'صنف'}';
-    final oldQty = _toDouble(item['qty'] ?? item['quantity'] ?? item['stock']);
-
-    double newQty = oldQty;
-    if (_adjType == 'إضافة / زيادة') {
-      newQty = oldQty + entered;
-    } else if (_adjType == 'خصم / عجز') {
-      newQty = oldQty - entered;
-      if (newQty < 0) newQty = 0;
-    } else {
-      newQty = entered;
-    }
-    final changeQty = newQty - oldQty;
+    final totalOldQty =
+        _toDouble(item['qty'] ?? item['quantity'] ?? item['stock']);
 
     final now = DateTime.now();
     final datePart = _formatDateCompact(now);
@@ -4605,9 +5097,69 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
           throw StateError('تعذر تحديد مفتاح الصنف أو عمود الكمية');
         }
 
+        final Object? itemId = cols.contains('id') ? item['id'] : null;
+        final itemBarcode =
+            '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
+        final defaultWh =
+            '${item['warehouse'] ?? item['warehouse_name'] ?? 'المستودع الرئيسي'}'
+                .trim();
+
+        final hasRows = await _hasAnyWarehouseStockForItemDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+        );
+        if (!hasRows) {
+          await _upsertWarehouseStockQtyDb(
+            txn,
+            itemId: itemId,
+            itemBarcode: itemBarcode,
+            itemName: itemName,
+            warehouseName: defaultWh.isEmpty ? _selectedWarehouse : defaultWh,
+            qty: totalOldQty,
+          );
+        }
+
+        final whCurrent = (await _readWarehouseStockQtyDb(
+              txn,
+              itemId: itemId,
+              itemBarcode: itemBarcode,
+              itemName: itemName,
+              warehouseName: _selectedWarehouse,
+            )) ??
+            0.0;
+
+        double newWhQty = whCurrent;
+        if (_adjType == 'إضافة / زيادة') {
+          newWhQty = whCurrent + entered;
+        } else if (_adjType == 'خصم / عجز') {
+          newWhQty = whCurrent - entered;
+          if (newWhQty < 0) newWhQty = 0;
+        } else {
+          newWhQty = entered;
+        }
+        final whChangeQty = newWhQty - whCurrent;
+
+        await _upsertWarehouseStockQtyDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+          warehouseName: _selectedWarehouse,
+          qty: newWhQty,
+        );
+
+        final syncedTotal = await _sumWarehouseStockForItemDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+        );
+
         await txn.update(
           'items',
-          {stockCol: _numOrInt(newQty)},
+          {stockCol: _numOrInt(syncedTotal)},
           where: '${whereEntry.key} = ?',
           whereArgs: [whereEntry.value],
         );
@@ -4618,9 +5170,9 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
           'item_name': itemName,
           'warehouse_name': _selectedWarehouse,
           'adj_type': _adjType,
-          'old_qty': oldQty,
-          'change_qty': changeQty,
-          'new_qty': newQty,
+          'old_qty': whCurrent,
+          'change_qty': whChangeQty,
+          'new_qty': newWhQty,
           'reason': _reasonCtrl.text.trim(),
           'date': dateStr,
         });
@@ -4628,6 +5180,12 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
 
       if (!mounted) return;
       Navigator.of(context).pop(true);
+    } on StateError catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _errorText = e.message;
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -4639,6 +5197,13 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final selectedItem = widget.items[_selectedItemIndex];
+    final whAvailable = _availableInWarehouse(
+      widget.warehouseStocks,
+      selectedItem,
+      _selectedWarehouse,
+    );
+
     final itemEntries = widget.items.asMap().entries.map((entry) {
       final idx = entry.key;
       final it = entry.value;
@@ -4647,7 +5212,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
       return DropdownMenuItem<int>(
         value: idx,
         child: Text(
-          '$nm (المتاح: ${qt == qt.roundToDouble() ? qt.toInt() : qt.toStringAsFixed(2)})',
+          '$nm (الإجمالي: ${_formatQtyValue(qt)})',
           overflow: TextOverflow.ellipsis,
         ),
       );
@@ -4670,6 +5235,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
             width: 390,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (_errorText != null) ...[
                   Text(
@@ -4726,6 +5292,14 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                     ),
                   ),
                 ),
+                const SizedBox(height: 4),
+                Text(
+                  'الرصيد الحالي في ($_selectedWarehouse): ${_formatQtyValue(whAvailable)}',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: _qtyCtrl,
@@ -4734,7 +5308,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                   ),
                   decoration: InputDecoration(
                     labelText: _adjType == 'تعيين رصيد فعلي'
-                        ? 'الرصيد الفعلي بعد الجرد'
+                        ? 'الرصيد الفعلي بعد الجرد في هذا المستودع'
                         : 'الكمية',
                   ),
                 ),
@@ -4771,10 +5345,12 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
 class _TransferFormDialog extends StatefulWidget {
   final List<_JsonMap> items;
   final List<String> warehouses;
+  final List<_JsonMap> warehouseStocks;
 
   const _TransferFormDialog({
     required this.items,
     required this.warehouses,
+    this.warehouseStocks = const [],
   });
 
   @override
@@ -4791,13 +5367,30 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
   bool _saving = false;
   String? _errorText;
 
+  String _pickStockedWarehouseFor(_JsonMap item) {
+    for (final w in widget.warehouses) {
+      if (_availableInWarehouse(widget.warehouseStocks, item, w) > 0) {
+        return w;
+      }
+    }
+    final defaultWh =
+        '${item['warehouse'] ?? item['warehouse_name'] ?? ''}'.trim();
+    if (defaultWh.isNotEmpty && widget.warehouses.contains(defaultWh)) {
+      return defaultWh;
+    }
+    return widget.warehouses.first;
+  }
+
   @override
   void initState() {
     super.initState();
-    _fromWh = widget.warehouses.first;
-    _toWh = widget.warehouses.length > 1
-        ? widget.warehouses[1]
+    _fromWh = widget.items.isNotEmpty
+        ? _pickStockedWarehouseFor(widget.items.first)
         : widget.warehouses.first;
+    _toWh = widget.warehouses.firstWhere(
+      (w) => w != _fromWh,
+      orElse: () => widget.warehouses.first,
+    );
   }
 
   @override
@@ -4828,12 +5421,6 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     final item = widget.items[_selectedItemIndex];
     final currentQty =
         _toDouble(item['qty'] ?? item['quantity'] ?? item['stock']);
-    if (qty > currentQty) {
-      setState(() => _errorText = 'الكمية تتجاوز الرصيد المتاح ($currentQty)');
-      return;
-    }
-
-    final itemId = item['id'];
     final itemName = '${item['name'] ?? item['item_name'] ?? 'صنف'}';
 
     final now = DateTime.now();
@@ -4851,6 +5438,73 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     try {
       final db = await DbHelper.instance.database;
       await db.transaction((txn) async {
+        final cols = await _readTableColumns(txn, 'items');
+        final Object? itemId = cols.contains('id') ? item['id'] : null;
+        final itemBarcode =
+            '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
+        final defaultWh =
+            '${item['warehouse'] ?? item['warehouse_name'] ?? 'المستودع الرئيسي'}'
+                .trim();
+
+        final hasRows = await _hasAnyWarehouseStockForItemDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+        );
+        if (!hasRows) {
+          await _upsertWarehouseStockQtyDb(
+            txn,
+            itemId: itemId,
+            itemBarcode: itemBarcode,
+            itemName: itemName,
+            warehouseName: defaultWh.isEmpty ? _fromWh : defaultWh,
+            qty: currentQty,
+          );
+        }
+
+        final fromAvailable = (await _readWarehouseStockQtyDb(
+              txn,
+              itemId: itemId,
+              itemBarcode: itemBarcode,
+              itemName: itemName,
+              warehouseName: _fromWh,
+            )) ??
+            0.0;
+
+        if (qty > fromAvailable) {
+          throw StateError(
+            'الرصيد المتاح في ($_fromWh) هو (${_formatQtyValue(fromAvailable)}) فقط',
+          );
+        }
+
+        final toAvailable = (await _readWarehouseStockQtyDb(
+              txn,
+              itemId: itemId,
+              itemBarcode: itemBarcode,
+              itemName: itemName,
+              warehouseName: _toWh,
+            )) ??
+            0.0;
+
+        await _upsertWarehouseStockQtyDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+          warehouseName: _fromWh,
+          qty: fromAvailable - qty,
+        );
+
+        await _upsertWarehouseStockQtyDb(
+          txn,
+          itemId: itemId,
+          itemBarcode: itemBarcode,
+          itemName: itemName,
+          warehouseName: _toWh,
+          qty: toAvailable + qty,
+        );
+
         await txn.insert('stock_transfers', {
           'ref_no': refNo,
           'item_id': itemId,
@@ -4862,8 +5516,8 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
           'date': dateStr,
         });
 
-        if (qty >= currentQty) {
-          final cols = await _readTableColumns(txn, 'items');
+        if ((fromAvailable - qty) <= 0.0001 &&
+            (defaultWh.isEmpty || defaultWh == _fromWh)) {
           final whCol = _pickColumn(cols, ['warehouse', 'warehouse_name']);
           final whereEntry = _resolveItemWhereKey(cols, item);
           if (whCol.isNotEmpty && whereEntry != null) {
@@ -4879,6 +5533,12 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
 
       if (!mounted) return;
       Navigator.of(context).pop(true);
+    } on StateError catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _errorText = e.message;
+      });
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -4890,6 +5550,13 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
 
   @override
   Widget build(BuildContext context) {
+    final selectedItem = widget.items[_selectedItemIndex];
+    final fromAvailable = _availableInWarehouse(
+      widget.warehouseStocks,
+      selectedItem,
+      _fromWh,
+    );
+
     final itemEntries = widget.items.asMap().entries.map((entry) {
       final idx = entry.key;
       final it = entry.value;
@@ -4898,7 +5565,7 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
       return DropdownMenuItem<int>(
         value: idx,
         child: Text(
-          '$nm (المتاح: ${qt == qt.roundToDouble() ? qt.toInt() : qt.toStringAsFixed(2)})',
+          '$nm (الإجمالي: ${_formatQtyValue(qt)})',
           overflow: TextOverflow.ellipsis,
         ),
       );
@@ -4917,6 +5584,7 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
             width: 390,
             child: Column(
               mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (_errorText != null) ...[
                   Text(
@@ -4938,7 +5606,19 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
                       value: _selectedItemIndex,
                       items: itemEntries,
                       onChanged: (v) {
-                        if (v != null) setState(() => _selectedItemIndex = v);
+                        if (v != null) {
+                          setState(() {
+                            _selectedItemIndex = v;
+                            _fromWh =
+                                _pickStockedWarehouseFor(widget.items[v]);
+                            if (_toWh == _fromWh) {
+                              _toWh = widget.warehouses.firstWhere(
+                                (w) => w != _fromWh,
+                                orElse: () => widget.warehouses.first,
+                              );
+                            }
+                          });
+                        }
                       },
                     ),
                   ),
@@ -4956,6 +5636,14 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
                         if (v != null) setState(() => _fromWh = v);
                       },
                     ),
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'المتاح في ($_fromWh): ${_formatQtyValue(fromAvailable)}',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
                   ),
                 ),
                 const SizedBox(height: 10),
@@ -5040,8 +5728,7 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
   @override
   Widget build(BuildContext context) {
     final hasSerials = widget.availableSerials.isNotEmpty;
-    final hasSingleSerial =
-        widget.itemSerial.isNotEmpty &&
+    final hasSingleSerial = widget.itemSerial.isNotEmpty &&
         _code128TextRegex.hasMatch(widget.itemSerial);
 
     return Directionality(
