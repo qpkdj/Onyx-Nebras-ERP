@@ -1,10 +1,13 @@
 import 'dart:io';
+import 'dart:math';
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _JsonList = List<_JsonMap>;
 typedef _SqlRow = Map<String, Object?>;
+
+final Random _sharedRng = Random();
 
 double _toDouble(dynamic value) {
   if (value == null) return 0.0;
@@ -18,6 +21,57 @@ int _toInt(dynamic value) {
   return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
 }
 
+Object _numOrInt(double value) {
+  if (value.isFinite && value == value.roundToDouble()) {
+    return value.toInt();
+  }
+  return value;
+}
+
+String _formatDateCompact(DateTime dt) {
+  final m = dt.month.toString().padLeft(2, '0');
+  final d = dt.day.toString().padLeft(2, '0');
+  return '${dt.year}$m$d';
+}
+
+String _formatDateTimeNow() {
+  final now = DateTime.now();
+  final m = now.month.toString().padLeft(2, '0');
+  final d = now.day.toString().padLeft(2, '0');
+  final h = now.hour.toString().padLeft(2, '0');
+  final min = now.minute.toString().padLeft(2, '0');
+  return '${now.year}-$m-$d $h:$min';
+}
+
+int _ean13CheckDigit(String first12) {
+  int sum = 0;
+  for (int i = 0; i < 12; i++) {
+    final digit = int.parse(first12[i]);
+    sum += (i % 2 == 0) ? digit : digit * 3;
+  }
+  return (10 - (sum % 10)) % 10;
+}
+
+String _generateEan13Candidate() {
+  final buf = StringBuffer('200'); // بادئة داخلية قياسية للمتاجر
+  for (int i = 0; i < 9; i++) {
+    buf.write(_sharedRng.nextInt(10));
+  }
+  final first12 = buf.toString();
+  return '$first12${_ean13CheckDigit(first12)}';
+}
+
+String _sanitizeAsciiPrefix(String raw, {String fallback = 'SN'}) {
+  final cleaned = raw
+      .trim()
+      .toUpperCase()
+      .replaceAll(RegExp(r'[^A-Z0-9-]'), '')
+      .replaceAll(RegExp(r'-+'), '-')
+      .replaceAll(RegExp(r'^-+|-+$'), '');
+  if (cleaned.isEmpty) return fallback;
+  return cleaned.length > 10 ? cleaned.substring(0, 10) : cleaned;
+}
+
 _JsonList _toJsonList(List<_SqlRow> rows) {
   return rows.map((r) => _JsonMap.from(r)).toList();
 }
@@ -28,7 +82,7 @@ class DbHelper {
   static Database? _db;
 
   static const String _dbName = 'onyx_nebras_erp.db';
-  static const int _dbVersion = 2;
+  static const int _dbVersion = 3;
 
   Future<Database> get database async {
     if (_db != null) return _db!;
@@ -57,6 +111,7 @@ class DbHelper {
       version: _dbVersion,
       onCreate: _onCreate,
       onUpgrade: _onUpgrade,
+      onOpen: _onOpen,
     );
   }
 
@@ -76,7 +131,13 @@ class DbHelper {
         name TEXT NOT NULL,
         qty INTEGER NOT NULL DEFAULT 0,
         price REAL NOT NULL DEFAULT 0,
-        expiry_date TEXT
+        expiry_date TEXT,
+        serial_number TEXT DEFAULT '',
+        category TEXT DEFAULT 'عام',
+        unit TEXT DEFAULT 'حبة',
+        cost_price REAL NOT NULL DEFAULT 0,
+        min_qty REAL NOT NULL DEFAULT 15,
+        warehouse TEXT DEFAULT 'المستودع الرئيسي'
       )
     ''');
 
@@ -104,7 +165,8 @@ class DbHelper {
         qty INTEGER NOT NULL DEFAULT 1,
         price REAL NOT NULL DEFAULT 0,
         discount REAL NOT NULL DEFAULT 0,
-        line_total REAL NOT NULL DEFAULT 0
+        line_total REAL NOT NULL DEFAULT 0,
+        serial_no TEXT DEFAULT ''
       )
     ''');
 
@@ -142,6 +204,7 @@ class DbHelper {
     ''');
 
     await _createV2Tables(db);
+    await _ensureV3Schema(db);
     await _seedDefaults(db);
   }
 
@@ -150,6 +213,13 @@ class DbHelper {
       await _createV2Tables(db);
       await _seedUsersAndSettings(db);
     }
+    if (oldVersion < 3) {
+      await _ensureV3Schema(db);
+    }
+  }
+
+  Future<void> _onOpen(Database db) async {
+    await _ensureV3Schema(db);
   }
 
   Future<void> _createV2Tables(Database db) async {
@@ -176,6 +246,173 @@ class DbHelper {
         p_settings INTEGER NOT NULL DEFAULT 0
       )
     ''');
+  }
+
+  Future<Set<String>> _getTableColumns(
+    DatabaseExecutor db,
+    String tableName,
+  ) async {
+    final Set<String> cols = {};
+    try {
+      final rows = await db.rawQuery('PRAGMA table_info($tableName)');
+      for (final r in rows) {
+        final colName = '${r['name'] ?? ''}'.trim();
+        if (colName.isNotEmpty) cols.add(colName);
+      }
+    } catch (_) {
+      return cols;
+    }
+    return cols;
+  }
+
+  Future<void> _addColumnIfMissing(
+    DatabaseExecutor db,
+    Set<String> cols,
+    String tableName,
+    String columnName,
+    String definition,
+  ) async {
+    if (cols.contains(columnName)) return;
+    try {
+      await db.execute(
+        'ALTER TABLE $tableName ADD COLUMN $columnName $definition',
+      );
+      cols.add(columnName);
+    } catch (_) {
+      // تجاهل إن كان العمود قد أُضيف بالفعل
+    }
+  }
+
+  Future<void> _ensureV3Schema(DatabaseExecutor db) async {
+    final itemCols = await _getTableColumns(db, 'items');
+    if (itemCols.isNotEmpty) {
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'serial_number',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'category',
+        "TEXT DEFAULT 'عام'",
+      );
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'unit',
+        "TEXT DEFAULT 'حبة'",
+      );
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'cost_price',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'min_qty',
+        'REAL NOT NULL DEFAULT 15',
+      );
+      await _addColumnIfMissing(
+        db,
+        itemCols,
+        'items',
+        'warehouse',
+        "TEXT DEFAULT 'المستودع الرئيسي'",
+      );
+    }
+
+    final invoiceItemCols = await _getTableColumns(db, 'invoice_items');
+    if (invoiceItemCols.isNotEmpty) {
+      await _addColumnIfMissing(
+        db,
+        invoiceItemCols,
+        'invoice_items',
+        'serial_no',
+        "TEXT DEFAULT ''",
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS item_serials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER,
+        item_barcode TEXT DEFAULT '',
+        item_name TEXT NOT NULL,
+        serial_no TEXT UNIQUE NOT NULL,
+        warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
+        status TEXT DEFAULT 'متاح',
+        note TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS warehouses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT UNIQUE NOT NULL,
+        location TEXT DEFAULT '',
+        manager TEXT DEFAULT '',
+        phone TEXT DEFAULT '',
+        notes TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_adjustments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ref_no TEXT NOT NULL,
+        item_id INTEGER,
+        item_name TEXT NOT NULL,
+        warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
+        adj_type TEXT NOT NULL,
+        old_qty REAL NOT NULL DEFAULT 0,
+        change_qty REAL NOT NULL DEFAULT 0,
+        new_qty REAL NOT NULL DEFAULT 0,
+        reason TEXT DEFAULT '',
+        date TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS stock_transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ref_no TEXT NOT NULL,
+        item_id INTEGER,
+        item_name TEXT NOT NULL,
+        from_warehouse TEXT NOT NULL,
+        to_warehouse TEXT NOT NULL,
+        qty REAL NOT NULL DEFAULT 0,
+        note TEXT DEFAULT '',
+        date TEXT NOT NULL
+      )
+    ''');
+
+    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
+    final whCount = countRes.isEmpty ? 0 : _toInt(countRes.first['c']);
+    if (whCount == 0) {
+      await db.insert(
+        'warehouses',
+        {
+          'name': 'المستودع الرئيسي',
+          'location': 'الفرع الرئيسي',
+          'manager': 'أمين المخزن',
+          'phone': '',
+          'notes': 'المستودع الافتراضي للنظام',
+          'created_at': _formatDateTimeNow(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
   }
 
   Future<void> _seedDefaults(Database db) async {
@@ -380,11 +617,138 @@ class DbHelper {
 
   Future<void> insertItem(Map data) async {
     final db = await database;
+    final cols = await _getTableColumns(db, 'items');
+    final _SqlRow row = {};
+
+    if (cols.isEmpty) {
+      for (final entry in data.entries) {
+        row['${entry.key}'] = entry.value;
+      }
+    } else {
+      for (final entry in data.entries) {
+        final key = '${entry.key}'.trim();
+        if (key == 'sale_price' &&
+            !data.containsKey('price') &&
+            cols.contains('price')) {
+          row['price'] = _toDouble(entry.value);
+        } else if (cols.contains(key)) {
+          row[key] = entry.value;
+        }
+      }
+    }
+
+    final rawBarcode = '${row['barcode'] ?? ''}'.trim();
+    row['barcode'] = rawBarcode.isEmpty
+        ? await generateNextSequentialCode(prefix: 'ONX', executor: db)
+        : rawBarcode;
+
+    final rawName = '${row['name'] ?? ''}'.trim();
+    row['name'] = rawName.isEmpty ? 'صنف' : rawName;
+    if (row.containsKey('qty')) {
+      row['qty'] = _numOrInt(_toDouble(row['qty']));
+    }
+    if (row.containsKey('price')) {
+      row['price'] = _toDouble(row['price']);
+    }
+
     await db.insert(
       'items',
-      _SqlRow.from(data),
+      row,
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+
+    final serial = '${row['serial_number'] ?? ''}'.trim();
+    if (serial.isNotEmpty) {
+      final whRaw = '${row['warehouse'] ?? ''}'.trim();
+      await _insertSerialsInternal(
+        db,
+        serials: [serial],
+        itemBarcode: '${row['barcode']}',
+        itemName: '${row['name']}',
+        warehouseName: whRaw.isEmpty ? 'المستودع الرئيسي' : whRaw,
+        note: 'الرقم التسلسلي الأساسي للصنف',
+      );
+    }
+  }
+
+  /// تحديث صنف مع تمرير أي تغيير في الباركود تلقائياً إلى الفواتير والأرقام التسلسلية
+  Future<void> updateItemWithCascade({
+    required String oldBarcode,
+    required Map data,
+    DatabaseExecutor? executor,
+  }) async {
+    Future<void> runUpdate(DatabaseExecutor txn) async {
+      final cols = await _getTableColumns(txn, 'items');
+      final _SqlRow row = {};
+
+      for (final entry in data.entries) {
+        final key = '${entry.key}'.trim();
+        if (key == 'sale_price' &&
+            !data.containsKey('price') &&
+            cols.contains('price')) {
+          row['price'] = _toDouble(entry.value);
+        } else if (cols.contains(key)) {
+          row[key] = entry.value;
+        }
+      }
+
+      if (cols.contains('qty') && row.containsKey('qty')) {
+        row['qty'] = _numOrInt(_toDouble(row['qty']));
+      }
+      if (cols.contains('price') && row.containsKey('price')) {
+        row['price'] = _toDouble(row['price']);
+      }
+
+      final requestedBarcode = row.containsKey('barcode')
+          ? '${row['barcode'] ?? ''}'.trim()
+          : oldBarcode;
+      final effectiveBarcode =
+          requestedBarcode.isEmpty ? oldBarcode : requestedBarcode;
+      if (cols.contains('barcode')) {
+        row['barcode'] = effectiveBarcode;
+      }
+
+      await txn.update(
+        'items',
+        row,
+        where: 'barcode = ?',
+        whereArgs: [oldBarcode],
+      );
+
+      if (effectiveBarcode != oldBarcode) {
+        await txn.update(
+          'item_serials',
+          {'item_barcode': effectiveBarcode},
+          where: 'item_barcode = ?',
+          whereArgs: [oldBarcode],
+        );
+        await txn.update(
+          'invoice_items',
+          {'barcode': effectiveBarcode},
+          where: 'barcode = ?',
+          whereArgs: [oldBarcode],
+        );
+      }
+
+      if (row.containsKey('name')) {
+        final newName = '${row['name'] ?? ''}'.trim();
+        if (newName.isNotEmpty) {
+          await txn.update(
+            'item_serials',
+            {'item_name': newName},
+            where: 'item_barcode = ?',
+            whereArgs: [effectiveBarcode],
+          );
+        }
+      }
+    }
+
+    if (executor != null) {
+      await runUpdate(executor);
+      return;
+    }
+    final db = await database;
+    await db.transaction((txn) => runUpdate(txn));
   }
 
   Future<_JsonList> getItemMovement(String barcode) async {
@@ -397,6 +761,102 @@ class DbHelper {
       ORDER BY ii.id DESC
     ''', [barcode]);
     return _toJsonList(rows);
+  }
+
+  // ---- الأرقام التسلسلية (item_serials) ----
+  Future<_JsonList> getItemSerials({String? itemBarcode, String? status}) async {
+    final db = await database;
+    final List<String> whereParts = [];
+    final List<Object?> whereArgs = [];
+
+    if (itemBarcode != null && itemBarcode.trim().isNotEmpty) {
+      whereParts.add('LOWER(item_barcode) = LOWER(?)');
+      whereArgs.add(itemBarcode.trim());
+    }
+    if (status != null && status.trim().isNotEmpty && status.trim() != 'الكل') {
+      whereParts.add('status = ?');
+      whereArgs.add(status.trim());
+    }
+
+    final rows = await db.query(
+      'item_serials',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereParts.isEmpty ? null : whereArgs,
+      orderBy: 'id DESC',
+    );
+    return _toJsonList(rows);
+  }
+
+  Future<int> _insertSerialsInternal(
+    DatabaseExecutor db, {
+    required List<String> serials,
+    required String itemBarcode,
+    required String itemName,
+    String warehouseName = 'المستودع الرئيسي',
+    String status = 'متاح',
+    String note = '',
+  }) async {
+    int inserted = 0;
+    final nowStr = _formatDateTimeNow();
+    final safeWh =
+        warehouseName.trim().isEmpty ? 'المستودع الرئيسي' : warehouseName.trim();
+
+    for (final raw in serials) {
+      final sn = raw.trim();
+      if (sn.isEmpty) continue;
+      final res = await db.insert(
+        'item_serials',
+        {
+          'item_id': null,
+          'item_barcode': itemBarcode.trim(),
+          'item_name': itemName.trim().isEmpty ? 'صنف' : itemName.trim(),
+          'serial_no': sn,
+          'warehouse_name': safeWh,
+          'status': status,
+          'note': note.trim(),
+          'created_at': nowStr,
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      if (res > 0) inserted++;
+    }
+    return inserted;
+  }
+
+  Future<int> insertItemSerials({
+    required List<String> serials,
+    required String itemBarcode,
+    required String itemName,
+    String warehouseName = 'المستودع الرئيسي',
+    String status = 'متاح',
+    String note = '',
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    return _insertSerialsInternal(
+      db,
+      serials: serials,
+      itemBarcode: itemBarcode,
+      itemName: itemName,
+      warehouseName: warehouseName,
+      status: status,
+      note: note,
+    );
+  }
+
+  Future<void> updateItemSerialStatus(int id, String status) async {
+    final db = await database;
+    await db.update(
+      'item_serials',
+      {'status': status},
+      where: 'id = ?',
+      whereArgs: [id],
+    );
+  }
+
+  Future<void> deleteItemSerial(int id) async {
+    final db = await database;
+    await db.delete('item_serials', where: 'id = ?', whereArgs: [id]);
   }
 
   // ---- الفواتير ----
@@ -440,15 +900,31 @@ class DbHelper {
       for (final l in lines) {
         if (l is! Map) continue;
         final barcode = '${l['barcode'] ?? ''}';
+        final itemName = '${l['item_name'] ?? ''}';
         final qty = _toInt(l['qty'] ?? 1);
+
+        final singleSerial = '${l['serial_no'] ?? ''}'.trim();
+        final rawSerials = l['serials'];
+        final List<String> lineSerials = [];
+        if (singleSerial.isNotEmpty) lineSerials.add(singleSerial);
+        if (rawSerials is List) {
+          for (final s in rawSerials) {
+            final cleanSn = '$s'.trim();
+            if (cleanSn.isNotEmpty && !lineSerials.contains(cleanSn)) {
+              lineSerials.add(cleanSn);
+            }
+          }
+        }
+
         await txn.insert('invoice_items', {
           'invoice_no': invoiceNo,
           'barcode': barcode,
-          'item_name': '${l['item_name'] ?? ''}',
+          'item_name': itemName,
           'qty': qty,
           'price': _toDouble(l['price']),
           'discount': _toDouble(l['discount']),
           'line_total': _toDouble(l['line_total']),
+          'serial_no': lineSerials.join(','),
         });
 
         if (kind == 'sale') {
@@ -456,11 +932,28 @@ class DbHelper {
             'UPDATE items SET qty = qty - ? WHERE barcode = ?',
             [qty, barcode],
           );
+          for (final sn in lineSerials) {
+            await txn.rawUpdate(
+              "UPDATE item_serials SET status = 'مباع' WHERE LOWER(serial_no) = LOWER(?)",
+              [sn],
+            );
+          }
         } else {
           await txn.rawUpdate(
             'UPDATE items SET qty = qty + ? WHERE barcode = ?',
             [qty, barcode],
           );
+          if (lineSerials.isNotEmpty) {
+            await _insertSerialsInternal(
+              txn,
+              serials: lineSerials,
+              itemBarcode: barcode,
+              itemName: itemName,
+              warehouseName: 'المستودع الرئيسي',
+              status: 'متاح',
+              note: 'فاتورة مشتريات $invoiceNo',
+            );
+          }
         }
       }
 
@@ -522,13 +1015,11 @@ class DbHelper {
           [total, '5101'],
         );
         if (creditAcc == '2101') {
-          // ذمم الموردين (خصوم): تزيد عند الشراء بالآجل
           await txn.rawUpdate(
             'UPDATE accounts SET balance = balance + ? WHERE code = ?',
             [total, creditAcc],
           );
         } else {
-          // الصندوق / البنك (أصول): ينقص عند السداد النقدي أو البنكي
           await txn.rawUpdate(
             'UPDATE accounts SET balance = balance - ? WHERE code = ?',
             [total, creditAcc],
@@ -756,20 +1247,120 @@ class DbHelper {
     return true;
   }
 
-  // ---- توليد رقم تسلسلي / باركود بالترتيب ----
-  Future<String> generateNextSequentialCode({String prefix = 'ONX'}) async {
-    final db = await database;
+  // ---- توليد الباركود والأرقام التسلسلية بالترتيب ----
+  Future<String> generateNextSequentialCode({
+    String prefix = 'ONX',
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    final cleanPrefix = prefix
+        .trim()
+        .toUpperCase()
+        .replaceAll(RegExp(r'[^A-Z0-9]'), '');
+    final safePrefix = cleanPrefix.isEmpty ? 'ONX' : cleanPrefix;
     final rows = await db.query('items', columns: ['barcode']);
     int maxNum = 0;
+    final Set<String> existingLower = {};
+    final head = '$safePrefix-';
+
     for (final r in rows) {
-      final code = '${r['barcode'] ?? ''}';
-      if (code.startsWith('$prefix-')) {
-        final part = code.substring(prefix.length + 1);
+      final raw = '${r['barcode'] ?? ''}'.trim();
+      if (raw.isEmpty) continue;
+      final upper = raw.toUpperCase();
+      existingLower.add(raw.toLowerCase());
+      if (upper.startsWith(head)) {
+        final part = upper.substring(head.length);
         final numVal = int.tryParse(part) ?? 0;
         if (numVal > maxNum) maxNum = numVal;
       }
     }
-    final next = maxNum + 1;
-    return '$prefix-${next.toString().padLeft(5, '0')}';
+
+    int next = maxNum + 1;
+    String candidate = '$safePrefix-${next.toString().padLeft(5, '0')}';
+    while (existingLower.contains(candidate.toLowerCase())) {
+      next++;
+      candidate = '$safePrefix-${next.toString().padLeft(5, '0')}';
+    }
+    return candidate;
+  }
+
+  Future<String> generateNextEan13Barcode({DatabaseExecutor? executor}) async {
+    final db = executor ?? await database;
+    for (int attempt = 0; attempt < 50; attempt++) {
+      final candidate = _generateEan13Candidate();
+      final dup = await db.query(
+        'items',
+        columns: ['barcode'],
+        where: 'barcode = ?',
+        whereArgs: [candidate],
+        limit: 1,
+      );
+      if (dup.isEmpty) return candidate;
+    }
+    return _generateEan13Candidate();
+  }
+
+  Future<List<String>> generateNextSerialNumbers({
+    required int count,
+    String prefix = 'SN',
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    final safeCount = count.clamp(1, 500);
+    final safePrefix = _sanitizeAsciiPrefix(prefix, fallback: 'SN');
+    final datePart = _formatDateCompact(DateTime.now());
+    final head = '$safePrefix-$datePart-'.toUpperCase();
+
+    final rows = await db.rawQuery(
+      'SELECT serial_no FROM item_serials WHERE UPPER(serial_no) LIKE UPPER(?)',
+      ['$head%'],
+    );
+    int maxSeq = 0;
+    final Set<String> takenLower = {};
+    for (final r in rows) {
+      final sn = '${r['serial_no'] ?? ''}'.trim();
+      if (sn.isEmpty) continue;
+      takenLower.add(sn.toLowerCase());
+      final upper = sn.toUpperCase();
+      if (upper.startsWith(head)) {
+        final tail = upper.substring(head.length);
+        final parsed = int.tryParse(tail);
+        if (parsed != null && parsed > maxSeq) maxSeq = parsed;
+      }
+    }
+
+    int seq = maxSeq + 1;
+    final List<String> generated = [];
+    while (generated.length < safeCount) {
+      final candidate = '$safePrefix-$datePart-${seq.toString().padLeft(4, '0')}';
+      seq++;
+      if (takenLower.contains(candidate.toLowerCase())) continue;
+      takenLower.add(candidate.toLowerCase());
+      generated.add(candidate);
+    }
+    return generated;
+  }
+
+  Future<int> generateMissingBarcodes({bool ean13 = false}) async {
+    final db = await database;
+    int updated = 0;
+    await db.transaction((txn) async {
+      final rows = await txn.query('items', columns: ['barcode']);
+      for (final r in rows) {
+        final oldCode = '${r['barcode'] ?? ''}';
+        if (oldCode.trim().isNotEmpty) continue;
+        final newCode = ean13
+            ? await generateNextEan13Barcode(executor: txn)
+            : await generateNextSequentialCode(prefix: 'ONX', executor: txn);
+        await txn.update(
+          'items',
+          {'barcode': newCode},
+          where: 'barcode = ?',
+          whereArgs: [oldCode],
+        );
+        updated++;
+      }
+    });
+    return updated;
   }
 }
