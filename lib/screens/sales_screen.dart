@@ -3,7 +3,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
-import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
+import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 
@@ -11,9 +11,31 @@ typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
 
+final RegExp _asciiSerialRegex = RegExp(r'^[\x21-\x7E]+$');
+
 Color _tint(Color color, double opacity) {
-  final alpha = (opacity * 255).round().clamp(0, 255);
+  final alpha = (opacity * 255).round().clamp(0, 255).toInt();
   return color.withAlpha(alpha);
+}
+
+List<String> _parseSerialList(dynamic raw) {
+  final List<String> result = [];
+  if (raw is List) {
+    for (final s in raw) {
+      final clean = '$s'.trim();
+      if (clean.isNotEmpty && !result.contains(clean)) {
+        result.add(clean);
+      }
+    }
+  } else if (raw != null) {
+    for (final part in '$raw'.split(',')) {
+      final clean = part.trim();
+      if (clean.isNotEmpty && !result.contains(clean)) {
+        result.add(clean);
+      }
+    }
+  }
+  return result;
 }
 
 class SalesScreen extends StatefulWidget {
@@ -49,6 +71,8 @@ class _SalesScreenState extends State<SalesScreen> {
 
   List<_JsonMap> _items = [];
   List<_JsonMap> _invoices = [];
+  List<_JsonMap> _allSerials = [];
+  Map<String, String> _invoiceSerialsMap = {};
   final List<_JsonMap> _cart = [];
 
   static const List<String> _paymentMethods = [
@@ -120,7 +144,105 @@ class _SalesScreenState extends State<SalesScreen> {
   }
 
   Object _numOrInt(double value) {
-    return value == value.roundToDouble() ? value.toInt() : value;
+    if (value.isFinite && value == value.roundToDouble()) {
+      return value.toInt();
+    }
+    return value;
+  }
+
+  bool _serialBelongsToTarget(
+    _JsonMap serialRow, {
+    required dynamic targetId,
+    required String targetBarcode,
+    required String targetName,
+  }) {
+    final sItemId = serialRow['item_id'];
+    if (targetId != null && sItemId != null && targetId == sItemId) {
+      return true;
+    }
+    final cleanCode = targetBarcode.trim().toLowerCase();
+    final sCode = '${serialRow['item_barcode'] ?? ''}'.trim().toLowerCase();
+    if (cleanCode.isNotEmpty && sCode.isNotEmpty && cleanCode == sCode) {
+      return true;
+    }
+    if (targetId == null && cleanCode.isEmpty) {
+      return '${serialRow['item_name'] ?? ''}'.trim().toLowerCase() ==
+          targetName.trim().toLowerCase();
+    }
+    return false;
+  }
+
+  bool _serialBelongsToItem(_JsonMap serialRow, _JsonMap item) {
+    return _serialBelongsToTarget(
+      serialRow,
+      targetId: item['id'],
+      targetBarcode: _itemCode(item),
+      targetName: _itemName(item),
+    );
+  }
+
+  bool _isSameCartItem(_JsonMap line, _JsonMap item) {
+    final id = item['id'];
+    if (id != null && line['item_id'] == id) return true;
+    final code = _itemCode(item).toLowerCase();
+    final lineCode = '${line['barcode'] ?? ''}'.trim().toLowerCase();
+    if (id == null && code.isNotEmpty && lineCode.isNotEmpty) {
+      return lineCode == code;
+    }
+    if (id == null && code.isEmpty) {
+      return '${line['item_name'] ?? ''}'.trim().toLowerCase() ==
+          _itemName(item).toLowerCase();
+    }
+    return false;
+  }
+
+  int _availableSerialCountForItem(_JsonMap item) {
+    int count = 0;
+    for (final s in _allSerials) {
+      final st = '${s['status'] ?? 'متاح'}'.trim();
+      if (st == 'متاح' && _serialBelongsToItem(s, item)) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  _JsonMap? _findItemOwningSerial(_JsonMap serialRow) {
+    for (final it in _items) {
+      if (_serialBelongsToItem(serialRow, it)) return it;
+    }
+    return null;
+  }
+
+  List<String> _availableSerialsForCartLine(int lineIndex) {
+    if (lineIndex < 0 || lineIndex >= _cart.length) return [];
+    final line = _cart[lineIndex];
+    final Set<String> usedElsewhere = {};
+    for (int i = 0; i < _cart.length; i++) {
+      if (i == lineIndex) continue;
+      for (final sn in _parseSerialList(_cart[i]['serials'])) {
+        usedElsewhere.add(sn.toLowerCase());
+      }
+    }
+
+    final List<String> list = [];
+    for (final s in _allSerials) {
+      final st = '${s['status'] ?? 'متاح'}'.trim();
+      if (st != 'متاح') continue;
+      if (!_serialBelongsToTarget(
+        s,
+        targetId: line['item_id'],
+        targetBarcode: '${line['barcode'] ?? ''}',
+        targetName: '${line['item_name'] ?? ''}',
+      )) {
+        continue;
+      }
+      final sn = '${s['serial_no'] ?? ''}'.trim();
+      if (sn.isEmpty || usedElsewhere.contains(sn.toLowerCase())) continue;
+      if (!list.contains(sn)) list.add(sn);
+    }
+    list.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return list;
   }
 
   static Future<void> _loadPdfFontsIfAvailable() async {
@@ -177,34 +299,94 @@ class _SalesScreenState extends State<SalesScreen> {
     return cols;
   }
 
+  Future<void> _addColumnIfMissing(
+    DatabaseExecutor db,
+    _ColumnSet cols,
+    String tableName,
+    String colName,
+    String definition,
+  ) async {
+    if (cols.contains(colName)) return;
+    try {
+      await db.execute('ALTER TABLE $tableName ADD COLUMN $colName $definition');
+      cols.add(colName);
+    } catch (_) {
+      // تجاهل إن كان العمود موجوداً بالفعل
+    }
+  }
+
   Future<void> _ensureSalesTables(DatabaseExecutor db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS invoices (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        invoice_no TEXT NOT NULL,
-        type TEXT NOT NULL DEFAULT 'sale',
+        invoice_no TEXT PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'sale',
         party_name TEXT NOT NULL,
         date TEXT NOT NULL,
         subtotal REAL NOT NULL DEFAULT 0,
         discount REAL NOT NULL DEFAULT 0,
         total REAL NOT NULL DEFAULT 0,
-        paid REAL NOT NULL DEFAULT 0,
-        remaining REAL NOT NULL DEFAULT 0,
+        currency TEXT NOT NULL DEFAULT 'USD',
         payment_method TEXT NOT NULL DEFAULT 'نقداً',
-        status TEXT NOT NULL DEFAULT 'مدفوعة'
+        status TEXT NOT NULL DEFAULT 'مدفوعة',
+        paid REAL NOT NULL DEFAULT 0,
+        remaining REAL NOT NULL DEFAULT 0
       )
     ''');
+
+    final invCols = await _getTableColumns(db, 'invoices');
+    if (invCols.isNotEmpty) {
+      await _addColumnIfMissing(
+        db,
+        invCols,
+        'invoices',
+        'paid',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        invCols,
+        'invoices',
+        'remaining',
+        'REAL NOT NULL DEFAULT 0',
+      );
+    }
 
     await db.execute('''
       CREATE TABLE IF NOT EXISTS invoice_items (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         invoice_no TEXT NOT NULL,
-        item_id INTEGER,
+        barcode TEXT NOT NULL,
         item_name TEXT NOT NULL,
-        barcode TEXT DEFAULT '',
-        qty REAL NOT NULL,
-        price REAL NOT NULL,
-        total REAL NOT NULL
+        qty INTEGER NOT NULL DEFAULT 1,
+        price REAL NOT NULL DEFAULT 0,
+        discount REAL NOT NULL DEFAULT 0,
+        line_total REAL NOT NULL DEFAULT 0,
+        serial_no TEXT DEFAULT ''
+      )
+    ''');
+
+    final lineCols = await _getTableColumns(db, 'invoice_items');
+    if (lineCols.isNotEmpty) {
+      await _addColumnIfMissing(
+        db,
+        lineCols,
+        'invoice_items',
+        'serial_no',
+        "TEXT DEFAULT ''",
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS item_serials (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER,
+        item_barcode TEXT DEFAULT '',
+        item_name TEXT NOT NULL,
+        serial_no TEXT UNIQUE NOT NULL,
+        warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
+        status TEXT DEFAULT 'متاح',
+        note TEXT DEFAULT '',
+        created_at TEXT NOT NULL
       )
     ''');
   }
@@ -263,21 +445,41 @@ class _SalesScreenState extends State<SalesScreen> {
 
       final rawItems = await DbHelper.instance.getItems();
       final rawInvoices = await DbHelper.instance.getInvoices('sale');
+      final rawSerials = await DbHelper.instance.getItemSerials();
 
-      final List<_JsonMap> parsedItems = [];
-      for (final it in rawItems) {
-        parsedItems.add(_toMap(it));
-      }
-
-      final List<_JsonMap> parsedInvoices = [];
-      for (final inv in rawInvoices) {
-        parsedInvoices.add(_toMap(inv));
+      final Map<String, String> invSerials = {};
+      try {
+        final lineCols = await _getTableColumns(db, 'invoice_items');
+        if (lineCols.contains('serial_no')) {
+          final Map<String, List<String>> acc = {};
+          final sRows = await db.query(
+            'invoice_items',
+            columns: ['invoice_no', 'serial_no'],
+            where: "serial_no IS NOT NULL AND serial_no != ''",
+          );
+          for (final r in sRows) {
+            final invNo = '${r['invoice_no'] ?? ''}'.trim();
+            final parts = _parseSerialList(r['serial_no']);
+            if (invNo.isEmpty || parts.isEmpty) continue;
+            final bucket = acc.putIfAbsent(invNo, () => []);
+            for (final sn in parts) {
+              if (!bucket.contains(sn)) bucket.add(sn);
+            }
+          }
+          for (final entry in acc.entries) {
+            invSerials[entry.key] = entry.value.join(', ');
+          }
+        }
+      } catch (_) {
+        // تجاهل إن لم تتوفر أرقام تسلسلية بعد
       }
 
       if (!mounted) return;
       setState(() {
-        _items = parsedItems;
-        _invoices = parsedInvoices;
+        _items = rawItems.map(_toMap).toList();
+        _invoices = rawInvoices.map(_toMap).toList();
+        _allSerials = rawSerials.map(_toMap).toList();
+        _invoiceSerialsMap = invSerials;
         _loading = false;
       });
     } catch (e) {
@@ -366,7 +568,16 @@ class _SalesScreenState extends State<SalesScreen> {
     return _items.where((it) {
       final name = _itemName(it).toLowerCase();
       final code = _itemCode(it).toLowerCase();
-      return name.contains(q) || code.contains(q);
+      if (name.contains(q) || code.contains(q)) return true;
+
+      for (final s in _allSerials) {
+        if ('${s['status'] ?? 'متاح'}'.trim() == 'متاح' &&
+            _serialBelongsToItem(s, it) &&
+            '${s['serial_no'] ?? ''}'.toLowerCase().contains(q)) {
+          return true;
+        }
+      }
+      return false;
     }).toList();
   }
 
@@ -377,8 +588,10 @@ class _SalesScreenState extends State<SalesScreen> {
       final statusOk = _statusFilter == 'الكل' || st == _statusFilter;
       if (!statusOk) return false;
       if (q.isEmpty) return true;
+      final invNo = '${inv['invoice_no'] ?? ''}';
+      final serialsStr = _invoiceSerialsMap[invNo] ?? '';
       final hay =
-          '${inv['invoice_no'] ?? ''} ${inv['party_name'] ?? ''} ${inv['payment_method'] ?? ''}'
+          '$invNo ${inv['party_name'] ?? ''} ${inv['payment_method'] ?? ''} $serialsStr'
               .toLowerCase();
       return hay.contains(q);
     }).toList();
@@ -394,19 +607,55 @@ class _SalesScreenState extends State<SalesScreen> {
   }
 
   void _onSearchSubmitted(String value) {
-    final code = value.trim().toLowerCase();
-    if (code.isEmpty) return;
+    final query = value.trim();
+    final lower = query.toLowerCase();
+    if (lower.isEmpty) return;
 
+    // 1) مطابقة الباركود المباشرة للصنف
     for (final it in _items) {
       final barcode = _itemCode(it).toLowerCase();
-      final name = _itemName(it).toLowerCase();
-      if (barcode.isNotEmpty && barcode == code) {
+      if (barcode.isNotEmpty && barcode == lower) {
         _addItemToCart(it);
         _searchCtrl.clear();
         setState(() => _itemQuery = '');
         return;
       }
-      if (name == code) {
+    }
+
+    // 2) مطابقة الرقم التسلسلي / IMEI وإضافته تلقائياً إلى السلة
+    for (final s in _allSerials) {
+      final sn = '${s['serial_no'] ?? ''}'.trim();
+      if (sn.toLowerCase() != lower) continue;
+
+      final st = '${s['status'] ?? 'متاح'}'.trim();
+      if (st != 'متاح') {
+        _showSnack(
+          'لا يمكن بيع الرقم التسلسلي "$sn" — حالته الحالية: $st',
+          isError: true,
+        );
+        return;
+      }
+
+      final owner = _findItemOwningSerial(s);
+      if (owner == null) {
+        _showSnack(
+          'لم يُعثر على الصنف المرتبط بالرقم التسلسلي "$sn"',
+          isError: true,
+        );
+        return;
+      }
+
+      final added = _addItemToCartWithSerial(owner, sn);
+      if (added) {
+        _searchCtrl.clear();
+        setState(() => _itemQuery = '');
+      }
+      return;
+    }
+
+    // 3) مطابقة الاسم الكامل
+    for (final it in _items) {
+      if (_itemName(it).toLowerCase() == lower) {
         _addItemToCart(it);
         _searchCtrl.clear();
         setState(() => _itemQuery = '');
@@ -427,22 +676,7 @@ class _SalesScreenState extends State<SalesScreen> {
       return;
     }
 
-    int existingIndex = -1;
-    for (int i = 0; i < _cart.length; i++) {
-      final line = _cart[i];
-      if (id != null && line['item_id'] == id) {
-        existingIndex = i;
-        break;
-      }
-      if (id == null && code.isNotEmpty && '${line['barcode'] ?? ''}' == code) {
-        existingIndex = i;
-        break;
-      }
-      if (id == null && code.isEmpty && '${line['item_name']}' == name) {
-        existingIndex = i;
-        break;
-      }
-    }
+    final existingIndex = _cart.indexWhere((line) => _isSameCartItem(line, item));
 
     if (existingIndex >= 0) {
       final currentQty = _toDouble(_cart[existingIndex]['qty']);
@@ -463,11 +697,77 @@ class _SalesScreenState extends State<SalesScreen> {
           'price': price,
           'qty': 1.0,
           'max_qty': maxQty,
+          'serials': <String>[],
         };
         _cart.add(line);
         _syncPaidField();
       });
     }
+  }
+
+  bool _addItemToCartWithSerial(_JsonMap item, String serialNo) {
+    final cleanSn = serialNo.trim();
+    if (cleanSn.isEmpty) return false;
+
+    for (final line in _cart) {
+      final existing = _parseSerialList(line['serials']);
+      if (existing.any((e) => e.toLowerCase() == cleanSn.toLowerCase())) {
+        _showSnack('الرقم التسلسلي ($cleanSn) مضاف بالفعل في السلة');
+        return false;
+      }
+    }
+
+    final name = _itemName(item);
+    final maxQty = _itemQty(item);
+    if (maxQty <= 0) {
+      _showSnack('الكمية غير متوفرة حالياً للصنف "$name"', isError: true);
+      return false;
+    }
+
+    final existingIndex = _cart.indexWhere((line) => _isSameCartItem(line, item));
+    if (existingIndex >= 0) {
+      final line = _cart[existingIndex];
+      final currentQty = _toDouble(line['qty']);
+      final serials = _parseSerialList(line['serials']);
+
+      if (serials.length < currentQty) {
+        setState(() {
+          serials.add(cleanSn);
+          line['serials'] = serials;
+        });
+        _showSnack('تم إرفاق الرقم التسلسلي ($cleanSn) للصنف "$name"');
+        return true;
+      }
+
+      if (currentQty + 1 > maxQty) {
+        _showSnack('تجاوزت الرصيد المتاح ($maxQty)', isError: true);
+        return false;
+      }
+
+      setState(() {
+        serials.add(cleanSn);
+        line['serials'] = serials;
+        line['qty'] = currentQty + 1;
+        _syncPaidField();
+      });
+      _showSnack('تمت إضافة "$name" بالرقم التسلسلي ($cleanSn)');
+      return true;
+    }
+
+    setState(() {
+      _cart.add({
+        'item_id': item['id'],
+        'item_name': name,
+        'barcode': _itemCode(item),
+        'price': _itemPrice(item),
+        'qty': 1.0,
+        'max_qty': maxQty,
+        'serials': <String>[cleanSn],
+      });
+      _syncPaidField();
+    });
+    _showSnack('تمت إضافة "$name" بالرقم التسلسلي ($cleanSn)');
+    return true;
   }
 
   void _changeCartQty(int index, double delta) {
@@ -490,9 +790,81 @@ class _SalesScreenState extends State<SalesScreen> {
       return;
     }
 
+    List<String>? trimmedSerials;
+    final serials = _parseSerialList(line['serials']);
+    if (serials.length > next.floor()) {
+      final keepCount = next.floor();
+      trimmedSerials = serials.sublist(keepCount);
+      serials.removeRange(keepCount, serials.length);
+    }
+
     setState(() {
       line['qty'] = next;
+      line['serials'] = serials;
       _syncPaidField();
+    });
+
+    if (trimmedSerials != null && trimmedSerials.isNotEmpty) {
+      _showSnack(
+        'تم إلغاء تحديد الرقم التسلسلي (${trimmedSerials.join(', ')}) لتقليل الكمية',
+      );
+    }
+  }
+
+  void _removeSerialFromCartLine(int lineIndex, String serialNo) {
+    if (lineIndex < 0 || lineIndex >= _cart.length) return;
+    setState(() {
+      final serials = _parseSerialList(_cart[lineIndex]['serials']);
+      serials.removeWhere((e) => e.toLowerCase() == serialNo.toLowerCase());
+      _cart[lineIndex]['serials'] = serials;
+    });
+  }
+
+  Future<void> _openSerialPicker(int lineIndex) async {
+    if (lineIndex < 0 || lineIndex >= _cart.length) return;
+    final line = _cart[lineIndex];
+    final maxQty = _toDouble(line['max_qty']).floor();
+    final safeMaxQty = maxQty > 0 ? maxQty : 1;
+    final currentSelected = _parseSerialList(line['serials']);
+    final availableForLine = _availableSerialsForCartLine(lineIndex);
+
+    final Map<String, String> allStatusMap = {};
+    for (final s in _allSerials) {
+      final sn = '${s['serial_no'] ?? ''}'.trim().toLowerCase();
+      if (sn.isNotEmpty) {
+        allStatusMap[sn] = '${s['status'] ?? 'متاح'}'.trim();
+      }
+    }
+
+    final Set<String> usedElsewhere = {};
+    for (int i = 0; i < _cart.length; i++) {
+      if (i == lineIndex) continue;
+      for (final sn in _parseSerialList(_cart[i]['serials'])) {
+        usedElsewhere.add(sn.toLowerCase());
+      }
+    }
+
+    final picked = await showDialog<List<String>>(
+      context: context,
+      builder: (ctx) => _SerialPickerDialog(
+        itemName: '${line['item_name'] ?? 'صنف'}',
+        currentQty: _toDouble(line['qty']).floor(),
+        maxQty: safeMaxQty,
+        availableSerials: availableForLine,
+        initialSelected: currentSelected,
+        allSerialStatusMap: allStatusMap,
+        usedInOtherLines: usedElsewhere,
+      ),
+    );
+
+    if (picked == null || !mounted) return;
+    setState(() {
+      line['serials'] = picked;
+      final curQty = _toDouble(line['qty']);
+      if (picked.length > curQty) {
+        line['qty'] = picked.length.toDouble();
+        _syncPaidField();
+      }
     });
   }
 
@@ -530,6 +902,20 @@ class _SalesScreenState extends State<SalesScreen> {
       return;
     }
 
+    final Set<String> seenSerials = {};
+    for (final l in _cart) {
+      for (final sn in _parseSerialList(l['serials'])) {
+        final lower = sn.toLowerCase();
+        if (!seenSerials.add(lower)) {
+          _showSnack(
+            'الرقم التسلسلي ($sn) مكرر داخل نفس الفاتورة',
+            isError: true,
+          );
+          return;
+        }
+      }
+    }
+
     final customerName = _customerCtrl.text.trim().isEmpty
         ? 'عميل نقدي'
         : _customerCtrl.text.trim();
@@ -546,10 +932,13 @@ class _SalesScreenState extends State<SalesScreen> {
     final dateStr =
         '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')} ${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}';
 
-    final List<_JsonMap> linesSnapshot = [];
-    for (final l in _cart) {
-      linesSnapshot.add(_JsonMap.from(l));
-    }
+    final List<_JsonMap> linesSnapshot = _cart.map((l) {
+      final copy = _JsonMap.from(l);
+      final serials = _parseSerialList(l['serials']);
+      copy['serials'] = serials;
+      copy['serial_no'] = serials.join(',');
+      return copy;
+    }).toList();
 
     setState(() => _saving = true);
 
@@ -589,6 +978,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
         final lineCols = await _getTableColumns(txn, 'invoice_items');
         final itemCols = await _getTableColumns(txn, 'items');
+        final serialCols = await _getTableColumns(txn, 'item_serials');
         String stockCol = '';
         if (itemCols.contains('qty')) {
           stockCol = 'qty';
@@ -598,6 +988,8 @@ class _SalesScreenState extends State<SalesScreen> {
           stockCol = 'stock';
         }
 
+        final saleTag = 'بيع: $invoiceNo';
+
         for (final line in linesSnapshot) {
           final qty = _toDouble(line['qty']);
           final price = _toDouble(line['price']);
@@ -605,6 +997,7 @@ class _SalesScreenState extends State<SalesScreen> {
           final rawItemId = line['item_id'];
           final lineName = '${line['item_name'] ?? ''}';
           final lineBarcode = '${line['barcode'] ?? ''}'.trim();
+          final lineSerials = _parseSerialList(line['serials']);
 
           final _SqlRow lineRow = {
             'invoice_no': invoiceNo,
@@ -616,6 +1009,7 @@ class _SalesScreenState extends State<SalesScreen> {
             'discount': 0.0,
             'total': lineTotal,
             'line_total': lineTotal,
+            'serial_no': lineSerials.join(','),
           };
 
           if (lineCols.isNotEmpty) {
@@ -639,6 +1033,112 @@ class _SalesScreenState extends State<SalesScreen> {
             itemName: lineName,
             delta: -qty,
           );
+
+          if (serialCols.isNotEmpty && lineSerials.isNotEmpty) {
+            for (final sn in lineSerials) {
+              final foundSn = await txn.query(
+                'item_serials',
+                columns: ['id', 'status', 'note'],
+                where: 'LOWER(serial_no) = LOWER(?)',
+                whereArgs: [sn],
+                limit: 1,
+              );
+              if (foundSn.isNotEmpty) {
+                final curStatus = '${foundSn.first['status'] ?? 'متاح'}'.trim();
+                if (curStatus != 'متاح') {
+                  throw StateError(
+                    'الرقم التسلسلي ($sn) غير متاح للبيع (حالته: $curStatus)',
+                  );
+                }
+                final prevNote = '${foundSn.first['note'] ?? ''}'.trim();
+                final nextNote = prevNote.isEmpty
+                    ? saleTag
+                    : (prevNote.contains(saleTag)
+                        ? prevNote
+                        : '$prevNote | $saleTag');
+                await txn.update(
+                  'item_serials',
+                  {'status': 'مباع', 'note': nextNote},
+                  where: 'id = ?',
+                  whereArgs: [foundSn.first['id']],
+                );
+              } else {
+                await txn.insert(
+                  'item_serials',
+                  {
+                    'item_id': rawItemId,
+                    'item_barcode': lineBarcode,
+                    'item_name': lineName,
+                    'serial_no': sn,
+                    'warehouse_name': 'المستودع الرئيسي',
+                    'status': 'مباع',
+                    'note': saleTag,
+                    'created_at': dateStr,
+                  },
+                  conflictAlgorithm: ConflictAlgorithm.ignore,
+                );
+              }
+            }
+          }
+        }
+
+        // تسجيل قيد اليومية وتحديث أرصدة الحسابات تلقائياً عند توفر الجداول
+        final jeCols = await _getTableColumns(txn, 'journal_entries');
+        final accCols = await _getTableColumns(txn, 'accounts');
+        if (jeCols.isNotEmpty && accCols.isNotEmpty) {
+          final entryNo = 'JE-${DateTime.now().microsecondsSinceEpoch}';
+          final debitAcc = (_paymentMethod == 'تحويل بنكي' ||
+                  _paymentMethod == 'بطاقة Visa / Mastercard')
+              ? '1102'
+              : '1101';
+
+          if (paid > 0.001) {
+            await txn.insert('journal_entries', {
+              'entry_no': entryNo,
+              'date': dateStr,
+              'ref_no': invoiceNo,
+              'account_code': debitAcc,
+              'debit': paid,
+              'credit': 0.0,
+              'note': 'مبيعات ($_paymentMethod) - $customerName',
+            });
+            await txn.rawUpdate(
+              'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+              [paid, debitAcc],
+            );
+          }
+
+          if (remaining > 0.001) {
+            await txn.insert('journal_entries', {
+              'entry_no': entryNo,
+              'date': dateStr,
+              'ref_no': invoiceNo,
+              'account_code': '1201',
+              'debit': remaining,
+              'credit': 0.0,
+              'note': 'آجل مبيعات فاتورة $invoiceNo - $customerName',
+            });
+            await txn.rawUpdate(
+              'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+              [remaining, '1201'],
+            );
+          }
+
+          if (total > 0.001) {
+            await txn.insert('journal_entries', {
+              'entry_no': entryNo,
+              'date': dateStr,
+              'ref_no': invoiceNo,
+              'account_code': '4101',
+              'debit': 0.0,
+              'credit': total,
+              'note': 'إيراد فاتورة $invoiceNo',
+            });
+            await txn.rawUpdate(
+              'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+              [total, '4101'],
+            );
+          }
         }
       });
 
@@ -661,7 +1161,16 @@ class _SalesScreenState extends State<SalesScreen> {
 
       if (!mounted) return;
       setState(() => _saving = false);
-      _showSnack('تم حفظ الفاتورة ($invoiceNo) وخصم الكميات بنجاح');
+
+      int totalSoldSerials = 0;
+      for (final l in linesSnapshot) {
+        totalSoldSerials += _parseSerialList(l['serials']).length;
+      }
+      _showSnack(
+        totalSoldSerials > 0
+            ? 'تم حفظ الفاتورة ($invoiceNo) وتحويل ($totalSoldSerials) رقم تسلسلي إلى «مباع»'
+            : 'تم حفظ الفاتورة ($invoiceNo) وخصم الكميات بنجاح',
+      );
 
       if (printAfter) {
         await _printThermalReceipt(invoiceData, linesSnapshot);
@@ -686,9 +1195,7 @@ class _SalesScreenState extends State<SalesScreen> {
         whereArgs: [invoiceNo],
         orderBy: 'id ASC',
       );
-      for (final r in rows) {
-        lines.add(_toMap(r));
-      }
+      lines = rows.map(_toMap).toList();
     } catch (_) {
       lines = [];
     }
@@ -719,23 +1226,44 @@ class _SalesScreenState extends State<SalesScreen> {
                       final qty = _toDouble(l['qty']);
                       final price = _toDouble(l['price']);
                       final lt = _toDouble(l['total'] ?? l['line_total']);
+                      final serials = _parseSerialList(l['serial_no']);
                       return Padding(
                         padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Row(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            Expanded(
-                              child: Text(
-                                '${l['item_name'] ?? ''}',
-                                style: const TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 12.5,
+                            Row(
+                              children: [
+                                Expanded(
+                                  child: Text(
+                                    '${l['item_name'] ?? ''}',
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.bold,
+                                      fontSize: 12.5,
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  '${qty.toStringAsFixed(qty == qty.roundToDouble() ? 0 : 2)} x ${price.toStringAsFixed(2)} = ${lt.toStringAsFixed(2)}',
+                                  style: const TextStyle(fontSize: 12),
+                                ),
+                              ],
+                            ),
+                            if (serials.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Directionality(
+                                  textDirection: TextDirection.ltr,
+                                  child: Text(
+                                    'S/N: ${serials.join(', ')}',
+                                    style: TextStyle(
+                                      fontSize: 10.8,
+                                      color: AppTheme.primaryTeal,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                            Text(
-                              '${qty.toStringAsFixed(qty == qty.roundToDouble() ? 0 : 2)} x ${price.toStringAsFixed(2)} = ${lt.toStringAsFixed(2)}',
-                              style: const TextStyle(fontSize: 12),
-                            ),
                           ],
                         ),
                       );
@@ -823,12 +1351,22 @@ class _SalesScreenState extends State<SalesScreen> {
       final invNo = '${inv['invoice_no'] ?? '-'}';
       final date = '${inv['date'] ?? '-'}';
       final party = '${inv['party_name'] ?? 'Customer'}';
-      final status = '${inv['status'] ?? 'Paid'}';
+      final status = '${inv['status'] ?? 'مدفوعة'}';
       final subtotal = _toDouble(inv['subtotal']);
       final discount = _toDouble(inv['discount']);
       final total = _toDouble(inv['total']);
-      final paid = _toDouble(inv['paid'] ?? total);
-      final remaining = _toDouble(inv['remaining']);
+      final rawPaid = inv['paid'];
+      final rawRemaining = inv['remaining'];
+      final double paid =
+          rawPaid != null && (_toDouble(rawPaid) > 0 || status != 'مدفوعة')
+              ? _toDouble(rawPaid)
+              : (status == 'مدفوعة' ? total : 0.0);
+      final double remaining = rawRemaining != null &&
+              (_toDouble(rawRemaining) > 0 || status != 'مدفوعة')
+          ? _toDouble(rawRemaining)
+          : (status == 'مدفوعة'
+              ? 0.0
+              : (total - paid > 0 ? total - paid : 0.0));
       final safeInvNo = invNo.trim().replaceAll(_unsafeFileChars, '_');
       final fileName =
           'invoice_${safeInvNo.isEmpty ? 'receipt' : safeInvNo}.pdf';
@@ -839,25 +1377,39 @@ class _SalesScreenState extends State<SalesScreen> {
         final p = _toDouble(l['price']);
         final t = q * p;
         final name = '${l['item_name'] ?? 'Item'}';
+        final serials = _parseSerialList(l['serials'] ?? l['serial_no']);
         lineWidgets.add(
           pw.Padding(
             padding: const pw.EdgeInsets.symmetric(vertical: 1.5),
-            child: pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            child: pw.Column(
               crossAxisAlignment: pw.CrossAxisAlignment.start,
               children: [
-                pw.Expanded(
-                  child: pw.Text(
-                    name,
-                    textDirection: _textDir(name, hasArabicFont: hasArabicFont),
-                    style: const pw.TextStyle(fontSize: 7.5),
+                pw.Row(
+                  mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Expanded(
+                      child: pw.Text(
+                        name,
+                        textDirection: _textDir(
+                          name,
+                          hasArabicFont: hasArabicFont,
+                        ),
+                        style: const pw.TextStyle(fontSize: 7.5),
+                      ),
+                    ),
+                    pw.SizedBox(width: 6),
+                    pw.Text(
+                      '${q.toStringAsFixed(0)} x ${p.toStringAsFixed(2)} = ${t.toStringAsFixed(2)}',
+                      style: const pw.TextStyle(fontSize: 7.5),
+                    ),
+                  ],
+                ),
+                if (serials.isNotEmpty)
+                  pw.Text(
+                    'S/N: ${serials.join(', ')}',
+                    style: const pw.TextStyle(fontSize: 6.4),
                   ),
-                ),
-                pw.SizedBox(width: 6),
-                pw.Text(
-                  '${q.toStringAsFixed(0)} x ${p.toStringAsFixed(2)} = ${t.toStringAsFixed(2)}',
-                  style: const pw.TextStyle(fontSize: 7.5),
-                ),
               ],
             ),
           ),
@@ -1046,7 +1598,7 @@ class _SalesScreenState extends State<SalesScreen> {
         child: AlertDialog(
           title: const Text('تأكيد حذف الفاتورة'),
           content: Text(
-            'سيتم حذف الفاتورة ($invoiceNo) وإرجاع كميات الأصناف إلى المخزن. هل تريد المتابعة؟',
+            'سيتم حذف الفاتورة ($invoiceNo) وإرجاع كميات الأصناف والأرقام التسلسلية إلى حالة «متاح» وعكس القيد المحاسبي. هل تريد المتابعة؟',
           ),
           actions: [
             TextButton(
@@ -1074,6 +1626,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
       await db.transaction((txn) async {
         final itemCols = await _getTableColumns(txn, 'items');
+        final serialCols = await _getTableColumns(txn, 'item_serials');
         String stockCol = '';
         if (itemCols.contains('qty')) {
           stockCol = 'qty';
@@ -1089,21 +1642,78 @@ class _SalesScreenState extends State<SalesScreen> {
           whereArgs: [invoiceNo],
         );
 
-        if (stockCol.isNotEmpty) {
-          for (final l in lines) {
-            final soldQty = _toDouble(l['qty']);
-            if (soldQty > 0) {
-              await _adjustItemStock(
-                txn: txn,
-                itemCols: itemCols,
-                stockCol: stockCol,
-                rawItemId: l['item_id'],
-                barcode: '${l['barcode'] ?? ''}'.trim(),
-                itemName: '${l['item_name'] ?? ''}'.trim(),
-                delta: soldQty,
+        final saleTag = ' | بيع: $invoiceNo';
+        for (final l in lines) {
+          final soldQty = _toDouble(l['qty']);
+          if (stockCol.isNotEmpty && soldQty > 0) {
+            await _adjustItemStock(
+              txn: txn,
+              itemCols: itemCols,
+              stockCol: stockCol,
+              rawItemId: l['item_id'],
+              barcode: '${l['barcode'] ?? ''}'.trim(),
+              itemName: '${l['item_name'] ?? ''}'.trim(),
+              delta: soldQty,
+            );
+          }
+
+          if (serialCols.isNotEmpty) {
+            final lineSerials = _parseSerialList(l['serial_no']);
+            for (final sn in lineSerials) {
+              final foundSn = await txn.query(
+                'item_serials',
+                columns: ['id', 'note'],
+                where: 'LOWER(serial_no) = LOWER(?)',
+                whereArgs: [sn],
+                limit: 1,
+              );
+              if (foundSn.isNotEmpty) {
+                final oldNote = '${foundSn.first['note'] ?? ''}';
+                final cleanedNote = oldNote
+                    .replaceAll(saleTag, '')
+                    .replaceAll('بيع: $invoiceNo', '')
+                    .trim();
+                await txn.update(
+                  'item_serials',
+                  {'status': 'متاح', 'note': cleanedNote},
+                  where: 'id = ?',
+                  whereArgs: [foundSn.first['id']],
+                );
+              }
+            }
+          }
+        }
+
+        // عكس قيود اليومية وأرصدة الحسابات إن كانت مسجلة لهذه الفاتورة
+        final jeCols = await _getTableColumns(txn, 'journal_entries');
+        final accCols = await _getTableColumns(txn, 'accounts');
+        if (jeCols.isNotEmpty && accCols.isNotEmpty) {
+          final jeRows = await txn.query(
+            'journal_entries',
+            where: 'ref_no = ?',
+            whereArgs: [invoiceNo],
+          );
+          for (final je in jeRows) {
+            final accCode = '${je['account_code'] ?? ''}'.trim();
+            final debit = _toDouble(je['debit']);
+            final credit = _toDouble(je['credit']);
+            if (accCode == '4101' && credit > 0) {
+              await txn.rawUpdate(
+                'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+                [credit, accCode],
+              );
+            } else if (debit > 0) {
+              await txn.rawUpdate(
+                'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+                [debit, accCode],
               );
             }
           }
+          await txn.delete(
+            'journal_entries',
+            where: 'ref_no = ?',
+            whereArgs: [invoiceNo],
+          );
         }
 
         await txn.delete(
@@ -1125,7 +1735,7 @@ class _SalesScreenState extends State<SalesScreen> {
       });
 
       await _loadAll();
-      _showSnack('تم حذف الفاتورة واسترجاع الكميات للمخزن');
+      _showSnack('تم حذف الفاتورة واسترجاع الكميات والأرقام التسلسلية للمخزن');
     } catch (e) {
       _showSnack('تعذر حذف الفاتورة: $e', isError: true);
     }
@@ -1259,7 +1869,7 @@ class _SalesScreenState extends State<SalesScreen> {
               ),
               const SizedBox(height: 2),
               Text(
-                'دعم الباركود • الخصم • الدفع النقدي والبطاقات والآجل • طباعة 80mm',
+                'دعم الباركود والسيريال (S/N / IMEI) • الخصم • القيود التلقائية • طباعة 80mm',
                 style: TextStyle(fontSize: 11.5, color: mutedColor),
               ),
             ],
@@ -1414,7 +2024,8 @@ class _SalesScreenState extends State<SalesScreen> {
             onChanged: (v) => setState(() => _itemQuery = v),
             onSubmitted: _onSearchSubmitted,
             decoration: InputDecoration(
-              hintText: 'ابحث باسم الصنف أو امسح الباركود ثم Enter...',
+              hintText:
+                  'ابحث باسم الصنف أو امسح الباركود / الرقم التسلسلي ثم Enter...',
               prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
               suffixIcon: _itemQuery.isNotEmpty
                   ? IconButton(
@@ -1449,7 +2060,7 @@ class _SalesScreenState extends State<SalesScreen> {
                 crossAxisCount: isWide ? 3 : 2,
                 mainAxisSpacing: 10,
                 crossAxisSpacing: 10,
-                mainAxisExtent: 114,
+                mainAxisExtent: 126,
               ),
               itemBuilder: (ctx, idx) {
                 final it = list[idx];
@@ -1457,6 +2068,7 @@ class _SalesScreenState extends State<SalesScreen> {
                 final code = _itemCode(it);
                 final price = _itemPrice(it);
                 final qty = _itemQty(it);
+                final availSerialCount = _availableSerialCountForItem(it);
                 final outOfStock = qty <= 0;
                 final lowStock = qty > 0 && qty <= 15;
                 final stockColor = outOfStock
@@ -1494,14 +2106,19 @@ class _SalesScreenState extends State<SalesScreen> {
                                 color: outOfStock ? mutedColor : titleColor,
                               ),
                             ),
-                            if (code.isNotEmpty)
+                            if (code.isNotEmpty || availSerialCount > 0)
                               Text(
-                                code,
+                                '${code.isNotEmpty ? code : ''}${code.isNotEmpty && availSerialCount > 0 ? ' • ' : ''}${availSerialCount > 0 ? '$availSerialCount S/N' : ''}',
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 10,
-                                  color: mutedColor,
+                                  color: availSerialCount > 0
+                                      ? AppTheme.brightTeal
+                                      : mutedColor,
+                                  fontWeight: availSerialCount > 0
+                                      ? FontWeight.w600
+                                      : FontWeight.normal,
                                 ),
                               ),
                           ],
@@ -1599,7 +2216,7 @@ class _SalesScreenState extends State<SalesScreen> {
               padding: const EdgeInsets.symmetric(vertical: 24),
               child: Center(
                 child: Text(
-                  'اضغط على أي صنف لإضافته إلى الفاتورة',
+                  'اضغط على أي صنف أو امسح باركود/سيريال لإضافته',
                   style: TextStyle(color: mutedColor, fontSize: 12.5),
                 ),
               ),
@@ -1615,6 +2232,11 @@ class _SalesScreenState extends State<SalesScreen> {
                 final qty = _toDouble(line['qty']);
                 final price = _toDouble(line['price']);
                 final lineTotal = qty * price;
+                final selectedSerials = _parseSerialList(line['serials']);
+                final availSerialCount =
+                    _availableSerialsForCartLine(idx).length;
+                final hasSerialsHint =
+                    selectedSerials.isNotEmpty || availSerialCount > 0;
 
                 return Container(
                   padding:
@@ -1660,6 +2282,54 @@ class _SalesScreenState extends State<SalesScreen> {
                           ),
                         ],
                       ),
+                      if (selectedSerials.isNotEmpty) ...[
+                        const SizedBox(height: 5),
+                        Wrap(
+                          spacing: 4,
+                          runSpacing: 4,
+                          children: selectedSerials.map((sn) {
+                            return Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 2,
+                              ),
+                              decoration: BoxDecoration(
+                                color: _tint(AppTheme.brightTeal, 0.16),
+                                borderRadius: BorderRadius.circular(6),
+                                border: Border.all(
+                                  color: _tint(AppTheme.brightTeal, 0.45),
+                                ),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Directionality(
+                                    textDirection: TextDirection.ltr,
+                                    child: Text(
+                                      sn,
+                                      style: const TextStyle(
+                                        fontSize: 9.8,
+                                        fontWeight: FontWeight.bold,
+                                        color: AppTheme.brightTeal,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 3),
+                                  InkWell(
+                                    onTap: () =>
+                                        _removeSerialFromCartLine(idx, sn),
+                                    child: const Icon(
+                                      Icons.close_rounded,
+                                      size: 12,
+                                      color: AppTheme.dangerRed,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            );
+                          }).toList(),
+                        ),
+                      ],
                       const SizedBox(height: 6),
                       Row(
                         mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1686,6 +2356,55 @@ class _SalesScreenState extends State<SalesScreen> {
                               _qtyIconBtn(
                                 Icons.add_rounded,
                                 () => _changeCartQty(idx, 1),
+                              ),
+                              const SizedBox(width: 6),
+                              InkWell(
+                                borderRadius: BorderRadius.circular(8),
+                                onTap: () => _openSerialPicker(idx),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 7,
+                                    vertical: 5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: hasSerialsHint
+                                        ? _tint(AppTheme.brightTeal, 0.16)
+                                        : _tint(mutedColor, 0.12),
+                                    borderRadius: BorderRadius.circular(8),
+                                    border: Border.all(
+                                      color: hasSerialsHint
+                                          ? _tint(AppTheme.brightTeal, 0.45)
+                                          : borderColor,
+                                    ),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.confirmation_number_outlined,
+                                        size: 13,
+                                        color: hasSerialsHint
+                                            ? AppTheme.brightTeal
+                                            : mutedColor,
+                                      ),
+                                      const SizedBox(width: 3),
+                                      Text(
+                                        selectedSerials.isNotEmpty
+                                            ? 'S/N (${selectedSerials.length})'
+                                            : (availSerialCount > 0
+                                                ? 'S/N ($availSerialCount)'
+                                                : 'S/N'),
+                                        style: TextStyle(
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                          color: hasSerialsHint
+                                              ? AppTheme.brightTeal
+                                              : mutedColor,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
                             ],
                           ),
@@ -1948,7 +2667,7 @@ class _SalesScreenState extends State<SalesScreen> {
                   controller: _invSearchCtrl,
                   onChanged: (v) => setState(() => _invoiceQuery = v),
                   decoration: InputDecoration(
-                    hintText: 'بحث برقم الفاتورة أو اسم العميل...',
+                    hintText: 'بحث برقم الفاتورة أو العميل أو السيريال/IMEI...',
                     prefixIcon: const Icon(Icons.search_rounded),
                     isDense: true,
                     suffixIcon: _invoiceQuery.isNotEmpty
@@ -1996,6 +2715,8 @@ class _SalesScreenState extends State<SalesScreen> {
               separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
               itemBuilder: (ctx, idx) {
                 final inv = list[idx];
+                final invNo = '${inv['invoice_no'] ?? '-'}';
+                final serialsStr = _invoiceSerialsMap[invNo] ?? '';
                 final total = _toDouble(inv['total']);
                 final st = '${inv['status'] ?? 'مدفوعة'}';
                 final stColor = st == 'مدفوعة'
@@ -2041,12 +2762,23 @@ class _SalesScreenState extends State<SalesScreen> {
                               ),
                             ),
                             Text(
-                              '${inv['invoice_no'] ?? '-'} • ${inv['date'] ?? '-'} • ${inv['payment_method'] ?? 'نقداً'}',
+                              '$invNo • ${inv['date'] ?? '-'} • ${inv['payment_method'] ?? 'نقداً'}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style:
                                   TextStyle(fontSize: 10.5, color: mutedColor),
                             ),
+                            if (serialsStr.isNotEmpty)
+                              Text(
+                                'S/N: $serialsStr',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 10,
+                                  color: AppTheme.brightTeal,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
                           ],
                         ),
                       ),
@@ -2154,6 +2886,268 @@ class _SalesScreenState extends State<SalesScreen> {
                 ),
               ],
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _SerialPickerDialog extends StatefulWidget {
+  final String itemName;
+  final int currentQty;
+  final int maxQty;
+  final List<String> availableSerials;
+  final List<String> initialSelected;
+  final Map<String, String> allSerialStatusMap;
+  final Set<String> usedInOtherLines;
+
+  const _SerialPickerDialog({
+    required this.itemName,
+    required this.currentQty,
+    required this.maxQty,
+    required this.availableSerials,
+    required this.initialSelected,
+    required this.allSerialStatusMap,
+    required this.usedInOtherLines,
+  });
+
+  @override
+  State<_SerialPickerDialog> createState() => _SerialPickerDialogState();
+}
+
+class _SerialPickerDialogState extends State<_SerialPickerDialog> {
+  final _inputCtrl = TextEditingController();
+  late final List<String> _selected;
+  late final List<String> _options;
+  String _query = '';
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _selected = List<String>.from(widget.initialSelected);
+    _options = List<String>.from(widget.availableSerials);
+    for (final sn in _selected) {
+      if (!_options.contains(sn)) {
+        _options.insert(0, sn);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _inputCtrl.dispose();
+    super.dispose();
+  }
+
+  void _toggleSerial(String sn, bool checked) {
+    setState(() {
+      _errorText = null;
+      if (checked) {
+        if (_selected.any((e) => e.toLowerCase() == sn.toLowerCase())) return;
+        if (_selected.length >= widget.maxQty) {
+          _errorText = 'الحد الأقصى للرصيد المتاح (${widget.maxQty})';
+          return;
+        }
+        _selected.add(sn);
+      } else {
+        _selected.removeWhere((e) => e.toLowerCase() == sn.toLowerCase());
+      }
+    });
+  }
+
+  void _submitManualOrFilter(String raw) {
+    final sn = raw.trim();
+    if (sn.isEmpty) return;
+
+    final matchIdx =
+        _options.indexWhere((e) => e.toLowerCase() == sn.toLowerCase());
+    if (matchIdx >= 0) {
+      _toggleSerial(_options[matchIdx], true);
+      _inputCtrl.clear();
+      setState(() => _query = '');
+      return;
+    }
+
+    if (!_asciiSerialRegex.hasMatch(sn) || sn.contains(',')) {
+      setState(
+        () => _errorText =
+            'الرقم التسلسلي يقبل أرقاماً وحروفاً إنجليزية فقط (بدون مسافات أو فواصل).',
+      );
+      return;
+    }
+
+    final lower = sn.toLowerCase();
+    if (widget.usedInOtherLines.contains(lower)) {
+      setState(() => _errorText = 'الرقم التسلسلي مستخدم في سطر آخر بالسلة');
+      return;
+    }
+
+    final knownStatus = widget.allSerialStatusMap[lower];
+    if (knownStatus != null && knownStatus != 'متاح') {
+      setState(
+        () => _errorText =
+            'لا يمكن اختيار الرقم التسلسلي ($sn) — حالته: $knownStatus',
+      );
+      return;
+    }
+
+    if (_selected.length >= widget.maxQty) {
+      setState(
+        () => _errorText = 'الحد الأقصى للرصيد المتاح (${widget.maxQty})',
+      );
+      return;
+    }
+
+    setState(() {
+      _errorText = null;
+      _options.insert(0, sn);
+      _selected.add(sn);
+      _inputCtrl.clear();
+      _query = '';
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final q = _query.trim().toLowerCase();
+    final filteredOptions = q.isEmpty
+        ? _options
+        : _options.where((e) => e.toLowerCase().contains(q)).toList();
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Text('الأرقام التسلسلية: ${widget.itemName}'),
+        content: SizedBox(
+          width: 410,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Text(
+                  'المحدد: ${_selected.length}  •  الكمية في السلة: ${widget.currentQty}  •  المتاح بالمخزن: ${widget.maxQty}',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _inputCtrl,
+                        textDirection: TextDirection.ltr,
+                        onChanged: (v) => setState(() => _query = v),
+                        onSubmitted: _submitManualOrFilter,
+                        decoration: const InputDecoration(
+                          hintText: 'بحث أو مسح / إدخال S/N أو IMEI...',
+                          prefixIcon: Icon(Icons.qr_code_scanner_rounded),
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    ElevatedButton(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.primaryTeal,
+                        foregroundColor: Colors.white,
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 12,
+                        ),
+                      ),
+                      onPressed: () => _submitManualOrFilter(_inputCtrl.text),
+                      child: const Text('إضافة'),
+                    ),
+                  ],
+                ),
+                if (_errorText != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _errorText!,
+                    style: const TextStyle(
+                      color: AppTheme.dangerRed,
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 8),
+                if (filteredOptions.isEmpty)
+                  const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 18),
+                    child: Center(
+                      child: Text(
+                        'لا توجد أرقام تسلسلية متاحة مطابقة — يمكنك مسح أو كتابة رقم جديد أعلاه.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  )
+                else
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: filteredOptions.length,
+                      itemBuilder: (ctx, i) {
+                        final sn = filteredOptions[i];
+                        final checked = _selected
+                            .any((e) => e.toLowerCase() == sn.toLowerCase());
+                        return CheckboxListTile(
+                          value: checked,
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              sn,
+                              style: const TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                          onChanged: (val) => _toggleSerial(sn, val ?? false),
+                        );
+                      },
+                    ),
+                  ),
+                const SizedBox(height: 4),
+                const Text(
+                  'ملاحظة: اختيار أرقام أكثر من كمية السلة يرفع الكمية تلقائياً (ضمن الرصيد المتاح).',
+                  style: TextStyle(fontSize: 10.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          if (_selected.isNotEmpty)
+            TextButton(
+              onPressed: () => setState(_selected.clear),
+              child: const Text(
+                'إلغاء الكل',
+                style: TextStyle(color: AppTheme.dangerRed),
+              ),
+            ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () =>
+                Navigator.of(context).pop(List<String>.from(_selected)),
+            child: const Text('تأكيد'),
           ),
         ],
       ),
