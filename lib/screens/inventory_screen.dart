@@ -1,5 +1,3 @@
-import 'dart:math';
-
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
     show rootBundle, Clipboard, ClipboardData;
@@ -14,13 +12,12 @@ typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
 typedef _ColumnSet = Set<String>;
 
-final Random _sharedRng = Random();
 final RegExp _asciiBarcodeRegex = RegExp(r'^[\x21-\x7E]+$');
 final RegExp _code128TextRegex = RegExp(r'^[\x20-\x7E]+$');
 final RegExp _digits13Regex = RegExp(r'^\d{13}$');
 
 Color _tint(Color color, double opacity) {
-  final alpha = (opacity * 255).round().clamp(0, 255);
+  final alpha = (opacity * 255).round().clamp(0, 255).toInt();
   return color.withAlpha(alpha);
 }
 
@@ -67,22 +64,6 @@ bool _isValidEan13(String code) {
   return int.parse(code[12]) == _ean13CheckDigit(code.substring(0, 12));
 }
 
-String _generateEan13Candidate() {
-  final buf = StringBuffer('200'); // بادئة داخلية قياسية للمتاجر
-  for (int i = 0; i < 9; i++) {
-    buf.write(_sharedRng.nextInt(10));
-  }
-  final first12 = buf.toString();
-  return '$first12${_ean13CheckDigit(first12)}';
-}
-
-String _generateCode128Candidate() {
-  final ts = DateTime.now().microsecondsSinceEpoch.toString();
-  final tail = ts.length > 6 ? ts.substring(ts.length - 6) : ts.padLeft(6, '0');
-  final rnd = _sharedRng.nextInt(1000).toString().padLeft(3, '0');
-  return 'ONX$tail$rnd';
-}
-
 String _sanitizeAsciiPrefix(String raw, {String fallback = 'SN'}) {
   final cleaned = raw
       .trim()
@@ -114,52 +95,14 @@ Future<_ColumnSet> _readTableColumns(
 Future<String> _generateUniqueBarcodeDb(
   DatabaseExecutor db, {
   bool ean13 = false,
-  _ColumnSet? cachedCols,
 }) async {
-  final cols = cachedCols ?? await _readTableColumns(db, 'items');
-  final codeCol = _pickColumn(cols, ['barcode', 'code', 'sku']);
-
-  for (int attempt = 0; attempt < 40; attempt++) {
-    final candidate =
-        ean13 ? _generateEan13Candidate() : _generateCode128Candidate();
-    if (codeCol.isEmpty) return candidate;
-
-    final dup = await db.query(
-      'items',
-      columns: [codeCol],
-      where: 'LOWER($codeCol) = LOWER(?)',
-      whereArgs: [candidate],
-      limit: 1,
-    );
-    if (dup.isEmpty) return candidate;
+  if (ean13) {
+    return DbHelper.instance.generateNextEan13Barcode(executor: db);
   }
-
-  return ean13
-      ? _generateEan13Candidate()
-      : 'ONX${DateTime.now().microsecondsSinceEpoch}${_sharedRng.nextInt(99)}';
-}
-
-Future<int> _nextSerialSeqDb(
-  DatabaseExecutor db,
-  String prefix,
-  String datePart,
-) async {
-  final likePattern = '$prefix-$datePart-%';
-  final rows = await db.rawQuery(
-    'SELECT serial_no FROM item_serials WHERE UPPER(serial_no) LIKE UPPER(?)',
-    [likePattern],
+  return DbHelper.instance.generateNextSequentialCode(
+    prefix: 'ONX',
+    executor: db,
   );
-  int maxSeq = 0;
-  final head = '$prefix-$datePart-'.toUpperCase();
-  for (final r in rows) {
-    final sn = '${r['serial_no'] ?? ''}'.trim().toUpperCase();
-    if (sn.startsWith(head)) {
-      final tail = sn.substring(head.length);
-      final parsed = int.tryParse(tail);
-      if (parsed != null && parsed > maxSeq) maxSeq = parsed;
-    }
-  }
-  return maxSeq + 1;
 }
 
 Future<List<String>> _generateUniqueSerialsBatchDb(
@@ -167,36 +110,11 @@ Future<List<String>> _generateUniqueSerialsBatchDb(
   required int count,
   required String prefix,
 }) async {
-  final safeCount = count.clamp(1, 500);
-  final safePrefix = _sanitizeAsciiPrefix(prefix, fallback: 'SN');
-  final datePart = _formatDateCompact(DateTime.now());
-  int seq = await _nextSerialSeqDb(db, safePrefix, datePart);
-
-  final List<String> generated = [];
-  final Set<String> takenLower = {};
-
-  while (generated.length < safeCount) {
-    final candidate = '$safePrefix-$datePart-${seq.toString().padLeft(4, '0')}';
-    seq++;
-    final lower = candidate.toLowerCase();
-    if (takenLower.contains(lower)) continue;
-
-    final existsInSerials = await db.query(
-      'item_serials',
-      columns: ['id'],
-      where: 'LOWER(serial_no) = LOWER(?)',
-      whereArgs: [candidate],
-      limit: 1,
-    );
-    if (existsInSerials.isNotEmpty) {
-      takenLower.add(lower);
-      continue;
-    }
-
-    takenLower.add(lower);
-    generated.add(candidate);
-  }
-  return generated;
+  return DbHelper.instance.generateNextSerialNumbers(
+    count: count,
+    prefix: prefix,
+    executor: db,
+  );
 }
 
 Future<int> _insertSerialBatchDb(
@@ -508,7 +426,6 @@ class _InventoryScreenState extends State<InventoryScreen> {
       )
     ''');
 
-    // ترقية آمنة لجدول items المنشأ عبر db_helper.dart لحفظ الحقول الإضافية بما فيها الباركود والسيريال
     final itemCols = await _readTableColumns(db, 'items');
     if (itemCols.isNotEmpty) {
       await _addColumnIfMissing(
@@ -742,7 +659,6 @@ class _InventoryScreenState extends State<InventoryScreen> {
               .toLowerCase();
       if (hay.contains(q)) return true;
 
-      // دعم البحث بأي رقم تسلسلي مرتبط بالصنف
       for (final s in _serials) {
         if (_serialBelongsToItem(s, it) &&
             '${s['serial_no'] ?? ''}'.toLowerCase().contains(q)) {
@@ -799,7 +715,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 foregroundColor: Colors.white,
               ),
               onPressed: () => Navigator.of(ctx).pop(false),
-              child: const Text('Code128 (ONX...)'),
+              child: const Text('Code128 (ONX-00001)'),
             ),
           ],
         ),
@@ -832,7 +748,6 @@ class _InventoryScreenState extends State<InventoryScreen> {
           final newCode = await _generateUniqueBarcodeDb(
             txn,
             ean13: useEan13,
-            cachedCols: cols,
           );
           final affected = await txn.update(
             'items',
@@ -1267,7 +1182,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
           ? pw.ThemeData.withFont(base: baseFont, bold: boldFont ?? baseFont)
           : null;
 
-      final safeCount = count.clamp(1, 100);
+      final safeCount = count.clamp(1, 100).toInt();
       final code = _safeAsciiBarcode(item);
       final rawName = _itemName(item);
       final labelName = hasArabicFont
@@ -1320,7 +1235,9 @@ class _InventoryScreenState extends State<InventoryScreen> {
                     barcode: _selectPdfBarcode(code),
                     data: code,
                     width: 45 * PdfPageFormat.mm,
-                    height: showSn ? 9.5 * PdfPageFormat.mm : 11.5 * PdfPageFormat.mm,
+                    height: showSn
+                        ? 9.5 * PdfPageFormat.mm
+                        : 11.5 * PdfPageFormat.mm,
                     drawText: false,
                   ),
                   pw.SizedBox(height: 1),
@@ -1784,9 +1701,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
                   'الأرقام التسلسلية',
                   '${_serials.length}',
                   Icons.confirmation_number_rounded,
-                  _lowOrOutCount > 0
-                      ? AppTheme.dangerRed
-                      : AppTheme.successGreen,
+                  AppTheme.successGreen,
                   isDark,
                 ),
               ],
@@ -2056,14 +1971,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
               ),
               Wrap(
                 spacing: 6,
-                children: _stockFilters.map((st) {
-                  return ChoiceChip(
-                    label: Text(st, style: const TextStyle(fontSize: 11.5)),
-                    selected: _stockFilter == st,
-                    selectedColor: _tint(AppTheme.primaryTeal, 0.24),
-                    onSelected: (_) => setState(() => _stockFilter = st),
-                  );
-                }).toList(),
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  ..._stockFilters.map((st) {
+                    return ChoiceChip(
+                      label: Text(st, style: const TextStyle(fontSize: 11.5)),
+                      selected: _stockFilter == st,
+                      selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+                      onSelected: (_) => setState(() => _stockFilter = st),
+                    );
+                  }),
+                  if (_lowOrOutCount > 0)
+                    _badge(
+                      'تنبيه نقص: $_lowOrOutCount',
+                      AppTheme.dangerRed,
+                      isDark,
+                    ),
+                ],
               ),
             ],
           ),
@@ -3395,7 +3319,6 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         effectiveCode = await _generateUniqueBarcodeDb(
           db,
           ean13: _useEan13,
-          cachedCols: cols,
         );
       }
 
@@ -3444,26 +3367,50 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       }
 
       if (_isEditing) {
-        final whereEntry = _resolveItemWhereKey(
-          cols,
-          widget.existing!,
-          nameCol: nameCol,
-          codeCol: codeCol,
-        );
-        if (whereEntry == null) {
-          if (!mounted) return;
-          setState(() {
-            _saving = false;
-            _errorText = 'تعذر تحديد مفتاح الصنف للتحديث';
-          });
-          return;
+        if (cols.contains('barcode') && !cols.contains('id')) {
+          final oldCode = '${widget.existing?['barcode'] ?? ''}'.trim();
+          await DbHelper.instance.updateItemWithCascade(
+            oldBarcode: oldCode,
+            data: values,
+            executor: db,
+          );
+        } else {
+          final whereEntry = _resolveItemWhereKey(
+            cols,
+            widget.existing!,
+            nameCol: nameCol,
+            codeCol: codeCol,
+          );
+          if (whereEntry == null) {
+            if (!mounted) return;
+            setState(() {
+              _saving = false;
+              _errorText = 'تعذر تحديد مفتاح الصنف للتحديث';
+            });
+            return;
+          }
+          await db.update(
+            'items',
+            values,
+            where: '${whereEntry.key} = ?',
+            whereArgs: [whereEntry.value],
+          );
         }
-        await db.update(
-          'items',
-          values,
-          where: '${whereEntry.key} = ?',
-          whereArgs: [whereEntry.value],
-        );
+
+        if (serial.isNotEmpty) {
+          final targetBarcode = effectiveCode.isEmpty
+              ? '${widget.existing?['barcode'] ?? ''}'.trim()
+              : effectiveCode;
+          await _insertSerialBatchDb(
+            db,
+            serials: [serial],
+            itemId: cols.contains('id') ? widget.existing?['id'] : null,
+            itemBarcode: targetBarcode,
+            itemName: name,
+            warehouseName: _selectedWarehouse,
+            note: 'الرقم التسلسلي الأساسي للصنف',
+          );
+        }
       } else {
         if (createdCol.isNotEmpty) {
           values[createdCol] = DateTime.now().toIso8601String();
@@ -3473,7 +3420,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
             cols.contains('id') ? insertedRowId : null;
 
         if (_autoGenSerialsForQty && qty >= 1) {
-          final targetCount = qty.floor().clamp(1, 500);
+          final targetCount = qty.floor().clamp(1, 500).toInt();
           final batch = await _generateUniqueSerialsBatchDb(
             db,
             count: targetCount,
@@ -3507,7 +3454,6 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
             }
           }
         } else if (serial.isNotEmpty) {
-          // تسجيل الرقم التسلسلي الأساسي في جدول item_serials لتسهيل التتبع والطباعة
           await _insertSerialBatchDb(
             db,
             serials: [serial],
@@ -3616,7 +3562,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                   children: [
                     ChoiceChip(
                       label: const Text(
-                        'Code128 (ONX)',
+                        'Code128 (ONX-00001)',
                         style: TextStyle(fontSize: 11),
                       ),
                       selected: !_useEan13,
@@ -4154,13 +4100,30 @@ class _AddSingleSerialDialogState extends State<_AddSingleSerialDialog> {
   @override
   void initState() {
     super.initState();
-    _selectedWarehouse = widget.warehouses.first;
     if (widget.initialItem != null) {
-      final idx = widget.items.indexWhere(
-        (it) => it['id'] == widget.initialItem!['id'],
-      );
+      final targetBarcode =
+          '${widget.initialItem!['barcode'] ?? ''}'.trim().toLowerCase();
+      final targetName =
+          '${widget.initialItem!['name'] ?? widget.initialItem!['item_name'] ?? ''}'
+              .trim()
+              .toLowerCase();
+      final idx = widget.items.indexWhere((it) {
+        final bc = '${it['barcode'] ?? ''}'.trim().toLowerCase();
+        if (targetBarcode.isNotEmpty && bc.isNotEmpty) {
+          return bc == targetBarcode;
+        }
+        final nm =
+            '${it['name'] ?? it['item_name'] ?? ''}'.trim().toLowerCase();
+        return targetName.isNotEmpty && nm == targetName;
+      });
       if (idx >= 0) _selectedItemIndex = idx;
     }
+    final itWh =
+        '${widget.items[_selectedItemIndex]['warehouse'] ?? widget.items[_selectedItemIndex]['warehouse_name'] ?? ''}'
+            .trim();
+    _selectedWarehouse = (itWh.isNotEmpty && widget.warehouses.contains(itWh))
+        ? itWh
+        : widget.warehouses.first;
   }
 
   @override
@@ -5164,7 +5127,7 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
               Navigator.of(context).pop(
                 _BarcodePrintRequest(
                   printSerials: _printSerialMode && hasSerials,
-                  count: rawCount.clamp(1, 100),
+                  count: rawCount.clamp(1, 100).toInt(),
                   includeItemSerial: _includeItemSerial,
                   serials: widget.availableSerials,
                 ),
