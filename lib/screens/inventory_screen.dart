@@ -3128,39 +3128,38 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
   @override
   void initState() {
     super.initState();
-    final e = widget.existing;
+    final e = widget.existing ?? const <String, dynamic>{};
     _nameCtrl = TextEditingController(
-      text: '${e?['name'] ?? e?['item_name'] ?? ''}',
+      text: '${e['name'] ?? e['item_name'] ?? ''}',
     );
     _codeCtrl = TextEditingController(
-      text: '${e?['barcode'] ?? e?['code'] ?? e?['sku'] ?? ''}',
+      text: '${e['barcode'] ?? e['code'] ?? e['sku'] ?? ''}',
     );
     _serialCtrl = TextEditingController(
-      text: '${e?['serial_number'] ?? e?['serial'] ?? e?['imei'] ?? ''}',
+      text: '${e['serial_number'] ?? e['serial'] ?? e['imei'] ?? ''}',
     );
     _serialPrefixCtrl = TextEditingController(text: 'SN');
     _catCtrl = TextEditingController(
-      text: '${e?['category'] ?? e?['group_name'] ?? 'عام'}',
+      text: '${e['category'] ?? e['group_name'] ?? 'عام'}',
     );
     _unitCtrl = TextEditingController(
-      text: '${e?['unit'] ?? 'حبة'}',
+      text: '${e['unit'] ?? 'حبة'}',
     );
-    final rawCost = e?['cost_price'] ??
-        e?['buy_price'] ??
-        e?['purchase_price'] ??
-        e?['cost'] ??
+    final rawCost = e['cost_price'] ??
+        e['buy_price'] ??
+        e['purchase_price'] ??
+        e['cost'] ??
         0;
-    final rawSale = e?['sale_price'] ?? e?['price'] ?? e?['unit_price'] ?? 0;
-    final rawQty = e?['qty'] ?? e?['quantity'] ?? e?['stock'] ?? 0;
-    final rawMin = e?['min_qty'] ?? e?['reorder_level'] ?? 15;
+    final rawSale = e['sale_price'] ?? e['price'] ?? e['unit_price'] ?? 0;
+    final rawQty = e['qty'] ?? e['quantity'] ?? e['stock'] ?? 0;
+    final rawMin = e['min_qty'] ?? e['reorder_level'] ?? 15;
 
     _costCtrl = TextEditingController(text: '$rawCost');
     _saleCtrl = TextEditingController(text: '$rawSale');
     _qtyCtrl = TextEditingController(text: '$rawQty');
     _minCtrl = TextEditingController(text: '$rawMin');
 
-    final existingWh =
-        '${e?['warehouse'] ?? e?['warehouse_name'] ?? ''}'.trim();
+    final existingWh = '${e['warehouse'] ?? e['warehouse_name'] ?? ''}'.trim();
     final List<String> opts = [];
     for (final w in widget.warehouses) {
       if (!opts.contains(w)) opts.add(w);
@@ -3241,6 +3240,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
   }
 
   Future<void> _save() async {
+    final existing = widget.existing;
     final name = _nameCtrl.text.trim();
     final code = _codeCtrl.text.trim();
     final serial = _serialCtrl.text.trim();
@@ -3314,8 +3314,8 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
 
       String effectiveCode = code;
       if (effectiveCode.isEmpty &&
-          ((!_isEditing && (_autoGenBarcodeIfEmpty || barcodeIsPk)) ||
-              (_isEditing && _autoGenBarcodeIfEmpty && !barcodeIsPk))) {
+          ((existing == null && (_autoGenBarcodeIfEmpty || barcodeIsPk)) ||
+              (existing != null && _autoGenBarcodeIfEmpty && !barcodeIsPk))) {
         effectiveCode = await _generateUniqueBarcodeDb(
           db,
           ean13: _useEan13,
@@ -3330,12 +3330,12 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         );
         if (dup.isNotEmpty) {
           bool isSameRow = false;
-          if (_isEditing) {
-            if (cols.contains('id') && widget.existing?['id'] != null) {
-              isSameRow = dup.first['id'] == widget.existing?['id'];
+          if (existing != null) {
+            if (cols.contains('id') && existing['id'] != null) {
+              isSameRow = dup.first['id'] == existing['id'];
             } else {
               final oldCode =
-                  '${widget.existing?[codeCol] ?? ''}'.trim().toLowerCase();
+                  '${existing[codeCol] ?? ''}'.trim().toLowerCase();
               isSameRow = oldCode.isNotEmpty &&
                   oldCode == effectiveCode.toLowerCase();
             }
@@ -3366,9 +3366,9 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         values[updatedCol] = DateTime.now().toIso8601String();
       }
 
-      if (_isEditing) {
+      if (existing != null) {
         if (cols.contains('barcode') && !cols.contains('id')) {
-          final oldCode = '${widget.existing?['barcode'] ?? ''}'.trim();
+          final oldCode = '${existing['barcode'] ?? ''}'.trim();
           await DbHelper.instance.updateItemWithCascade(
             oldBarcode: oldCode,
             data: values,
@@ -3377,7 +3377,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         } else {
           final whereEntry = _resolveItemWhereKey(
             cols,
-            widget.existing!,
+            existing,
             nameCol: nameCol,
             codeCol: codeCol,
           );
@@ -3399,12 +3399,12 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
 
         if (serial.isNotEmpty) {
           final targetBarcode = effectiveCode.isEmpty
-              ? '${widget.existing?['barcode'] ?? ''}'.trim()
+              ? '${existing['barcode'] ?? ''}'.trim()
               : effectiveCode;
           await _insertSerialBatchDb(
             db,
             serials: [serial],
-            itemId: cols.contains('id') ? widget.existing?['id'] : null,
+            itemId: cols.contains('id') ? existing['id'] : null,
             itemBarcode: targetBarcode,
             itemName: name,
             warehouseName: _selectedWarehouse,
@@ -3440,7 +3440,10 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                 ? MapEntry<String, Object>('id', itemIdValue)
                 : _resolveItemWhereKey(
                     cols,
-                    {nameCol: name, codeCol: effectiveCode},
+                    <String, dynamic>{
+                      if (nameCol.isNotEmpty) nameCol: name,
+                      if (codeCol.isNotEmpty) codeCol: effectiveCode,
+                    },
                     nameCol: nameCol,
                     codeCol: codeCol,
                   );
@@ -3533,7 +3536,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                         textDirection: TextDirection.ltr,
                         decoration: const InputDecoration(
                           labelText: 'الباركود / SKU',
-                          hintText: 'يُولَّد تلقائياً إن تُرك فارغاً',
+                          hintText: 'يُولَّد تلقائياً إن تُرك فارغاً',
                           prefixIcon: Icon(Icons.qr_code_rounded),
                         ),
                       ),
@@ -4324,12 +4327,12 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
   @override
   void initState() {
     super.initState();
-    final e = widget.existing;
-    _nameCtrl = TextEditingController(text: '${e?['name'] ?? ''}');
-    _locCtrl = TextEditingController(text: '${e?['location'] ?? ''}');
-    _mgrCtrl = TextEditingController(text: '${e?['manager'] ?? ''}');
-    _phoneCtrl = TextEditingController(text: '${e?['phone'] ?? ''}');
-    _notesCtrl = TextEditingController(text: '${e?['notes'] ?? ''}');
+    final e = widget.existing ?? const <String, dynamic>{};
+    _nameCtrl = TextEditingController(text: '${e['name'] ?? ''}');
+    _locCtrl = TextEditingController(text: '${e['location'] ?? ''}');
+    _mgrCtrl = TextEditingController(text: '${e['manager'] ?? ''}');
+    _phoneCtrl = TextEditingController(text: '${e['phone'] ?? ''}');
+    _notesCtrl = TextEditingController(text: '${e['notes'] ?? ''}');
   }
 
   @override
@@ -4343,6 +4346,7 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
   }
 
   Future<void> _save() async {
+    final existing = widget.existing;
     final name = _nameCtrl.text.trim();
     if (name.isEmpty) {
       setState(() => _errorText = 'أدخل اسم المستودع');
@@ -4362,7 +4366,7 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
         whereArgs: [name],
       );
       if (dup.isNotEmpty) {
-        if (!_isEditing || dup.first['id'] != widget.existing?['id']) {
+        if (existing == null || dup.first['id'] != existing['id']) {
           if (!mounted) return;
           setState(() {
             _saving = false;
@@ -4384,14 +4388,15 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
         'notes': _notesCtrl.text.trim(),
       };
 
-      if (_isEditing) {
-        final oldName = '${widget.existing?['name'] ?? ''}'.trim();
+      if (existing != null) {
+        final existingId = existing['id'];
+        final oldName = '${existing['name'] ?? ''}'.trim();
         await db.transaction((txn) async {
           await txn.update(
             'warehouses',
             values,
             where: 'id = ?',
-            whereArgs: [widget.existing?['id']],
+            whereArgs: [existingId],
           );
           if (oldName.isNotEmpty && oldName != name) {
             final cols = await _readTableColumns(txn, 'items');
