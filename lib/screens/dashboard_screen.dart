@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../services/in_app_updater.dart';
 import 'accounts_screen.dart';
 import 'sales_screen.dart';
 import 'purchases_screen.dart';
@@ -70,11 +71,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     end: Alignment.bottomLeft,
   );
 
+  static const String _supabaseUrl = String.fromEnvironment('SUPABASE_URL');
+  static const String _supabaseAnonKey = String.fromEnvironment(
+    'SUPABASE_ANON_KEY',
+  );
+
   int _selectedIndex = 0;
   int _itemsCount = 0;
   int _invoicesCount = 0;
   double _totalSales = 0.0;
   int _lowStockCount = 0;
+  bool _checkingUpdate = false;
   _JsonList _recentInvoices = [];
 
   static const List<String> _sectionTitles = [
@@ -106,6 +113,47 @@ class _DashboardScreenState extends State<DashboardScreen> {
   void initState() {
     super.initState();
     _loadDashboardStats();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _checkForUpdates(manual: false);
+    });
+  }
+
+  Future<void> _checkForUpdates({required bool manual}) async {
+    if (_checkingUpdate) return;
+
+    if (_supabaseUrl.trim().isEmpty || _supabaseAnonKey.trim().isEmpty) {
+      if (manual && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('إعدادات سيرفر التحديثات غير ممرّرة في هذه النسخة.'),
+          ),
+        );
+      }
+      return;
+    }
+
+    if (manual) {
+      setState(() => _checkingUpdate = true);
+    } else {
+      _checkingUpdate = true;
+    }
+
+    try {
+      await InAppUpdater.checkAndShow(
+        context,
+        supabaseUrl: _supabaseUrl,
+        supabaseAnonKey: _supabaseAnonKey,
+        appId: 'erp',
+        showUpToDateMessage: manual,
+      );
+    } finally {
+      if (mounted && manual) {
+        setState(() => _checkingUpdate = false);
+      } else {
+        _checkingUpdate = false;
+      }
+    }
   }
 
   /// التحقق الصارم من صلاحية المستخدم للقسم (الافتراضي: منع لغير المدير العام)
@@ -446,6 +494,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final barBg = isDark ? AppTheme.darkSurface : Colors.white;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final iconColor = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
     return Container(
       height: isWide ? 66 : 58,
@@ -493,16 +542,39 @@ class _DashboardScreenState extends State<DashboardScreen> {
               onPressed: _loadDashboardStats,
               icon: Icon(
                 Icons.refresh_rounded,
-                color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                color: iconColor,
                 size: 20,
               ),
             ),
+          IconButton(
+            tooltip: 'فحص التحديثات',
+            visualDensity: isWide
+                ? VisualDensity.standard
+                : VisualDensity.compact,
+            onPressed: _checkingUpdate
+                ? null
+                : () => _checkForUpdates(manual: true),
+            icon: _checkingUpdate
+                ? SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: iconColor,
+                    ),
+                  )
+                : Icon(
+                    Icons.system_update_rounded,
+                    color: iconColor,
+                    size: 20,
+                  ),
+          ),
           IconButton(
             tooltip: isDark ? 'الوضع الفاتح' : 'الوضع الداكن',
             onPressed: _toggleThemeMode,
             icon: Icon(
               isDark ? Icons.light_mode_rounded : Icons.dark_mode_rounded,
-              color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+              color: iconColor,
               size: 21,
             ),
           ),
@@ -519,7 +591,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: FontWeight.bold,
-                  color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                  color: iconColor,
                 ),
               ),
             ),
