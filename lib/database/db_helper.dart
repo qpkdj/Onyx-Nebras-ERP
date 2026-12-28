@@ -368,6 +368,18 @@ class DbHelper {
     ''');
 
     await db.execute('''
+      CREATE TABLE IF NOT EXISTS warehouse_stock (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        item_id INTEGER,
+        item_barcode TEXT DEFAULT '',
+        item_name TEXT NOT NULL,
+        warehouse_name TEXT NOT NULL,
+        qty REAL NOT NULL DEFAULT 0,
+        updated_at TEXT NOT NULL
+      )
+    ''');
+
+    await db.execute('''
       CREATE TABLE IF NOT EXISTS stock_adjustments (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         ref_no TEXT NOT NULL,
