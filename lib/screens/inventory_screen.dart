@@ -7,6 +7,7 @@ import 'package:printing/printing.dart';
 import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../widgets/barcode_scanner_dialog.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
@@ -2324,15 +2325,30 @@ class _InventoryScreenState extends State<InventoryScreen> {
                         'ابحث بالاسم أو الباركود أو الرقم التسلسلي أو المستودع...',
                     prefixIcon: const Icon(Icons.search_rounded),
                     isDense: true,
-                    suffixIcon: _itemQuery.isNotEmpty
-                        ? IconButton(
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'تصوير / مسح الباركود',
+                          onPressed: () async {
+                            final code = await BarcodeScannerSheet.scan(context);
+                            if (code != null && code.trim().isNotEmpty) {
+                              _searchCtrl.text = code.trim();
+                              setState(() => _itemQuery = code.trim());
+                            }
+                          },
+                          icon: const Icon(Icons.qr_code_scanner_rounded),
+                        ),
+                        if (_itemQuery.isNotEmpty)
+                          IconButton(
                             onPressed: () {
                               _searchCtrl.clear();
                               setState(() => _itemQuery = '');
                             },
                             icon: const Icon(Icons.clear_rounded),
-                          )
-                        : null,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -2665,15 +2681,30 @@ class _InventoryScreenState extends State<InventoryScreen> {
                     hintText: 'ابحث بالرقم التسلسلي أو الصنف أو الباركود...',
                     prefixIcon: const Icon(Icons.search_rounded),
                     isDense: true,
-                    suffixIcon: _serialQuery.isNotEmpty
-                        ? IconButton(
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'تصوير / مسح S/N أو IMEI',
+                          onPressed: () async {
+                            final code = await BarcodeScannerSheet.scan(context);
+                            if (code != null && code.trim().isNotEmpty) {
+                              _serialSearchCtrl.text = code.trim();
+                              setState(() => _serialQuery = code.trim());
+                            }
+                          },
+                          icon: const Icon(Icons.qr_code_scanner_rounded),
+                        ),
+                        if (_serialQuery.isNotEmpty)
+                          IconButton(
                             onPressed: () {
                               _serialSearchCtrl.clear();
                               setState(() => _serialQuery = '');
                             },
                             icon: const Icon(Icons.clear_rounded),
-                          )
-                        : null,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -4028,7 +4059,21 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                         ),
                       ),
                     ),
-                    const SizedBox(width: 8),
+                    const SizedBox(width: 6),
+                    SizedBox(
+                      height: 50,
+                      child: IconButton.filledTonal(
+                        tooltip: 'تصوير / مسح الباركود',
+                        onPressed: () async {
+                          final code = await BarcodeScannerSheet.scan(context);
+                          if (code != null && code.trim().isNotEmpty) {
+                            setState(() => _codeCtrl.text = code.trim());
+                          }
+                        },
+                        icon: const Icon(Icons.qr_code_scanner_rounded),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
                     SizedBox(
                       height: 50,
                       child: ElevatedButton.icon(
@@ -4088,9 +4133,21 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                       child: TextField(
                         controller: _serialCtrl,
                         textDirection: TextDirection.ltr,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           labelText: 'الرقم التسلسلي / S/N أو IMEI (اختياري)',
-                          prefixIcon: Icon(Icons.confirmation_number_outlined),
+                          prefixIcon:
+                              const Icon(Icons.confirmation_number_outlined),
+                          suffixIcon: IconButton(
+                            tooltip: 'تصوير / مسح IMEI بالكاميرا',
+                            onPressed: () async {
+                              final code =
+                                  await BarcodeScannerSheet.scan(context);
+                              if (code != null && code.trim().isNotEmpty) {
+                                setState(() => _serialCtrl.text = code.trim());
+                              }
+                            },
+                            icon: const Icon(Icons.camera_alt_rounded),
+                          ),
                         ),
                       ),
                     ),
@@ -4744,9 +4801,19 @@ class _AddSingleSerialDialogState extends State<_AddSingleSerialDialog> {
                   controller: _serialCtrl,
                   autofocus: true,
                   textDirection: TextDirection.ltr,
-                  decoration: const InputDecoration(
+                  decoration: InputDecoration(
                     labelText: 'الرقم التسلسلي أو IMEI',
-                    prefixIcon: Icon(Icons.qr_code_scanner_rounded),
+                    prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
+                    suffixIcon: IconButton(
+                      tooltip: 'تصوير / مسح IMEI بالكاميرا',
+                      onPressed: () async {
+                        final code = await BarcodeScannerSheet.scan(context);
+                        if (code != null && code.trim().isNotEmpty) {
+                          setState(() => _serialCtrl.text = code.trim());
+                        }
+                      },
+                      icon: const Icon(Icons.camera_alt_rounded),
+                    ),
                   ),
                 ),
                 const SizedBox(height: 10),
