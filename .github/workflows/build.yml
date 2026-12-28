@@ -234,7 +234,7 @@ jobs:
 
           ls -la android/app
 
-      - name: Patch Android in-app auto-updater
+      - name: Patch Android in-app auto-updater & Barcode Permissions
         working-directory: ${{ steps.proj.outputs.dir }}
         shell: bash
         run: |
@@ -249,20 +249,41 @@ jobs:
 
           text = manifest.read_text(encoding="utf-8")
 
-          for perm in [
+          # 1) إضافة الأذونات المطلوبة (التحديث التلقائي + الكاميرا + الاهتزاز + التخزين)
+          permissions = [
               "android.permission.INTERNET",
               "android.permission.REQUEST_INSTALL_PACKAGES",
-          ]:
+              "android.permission.CAMERA",
+              "android.permission.VIBRATE",
+              "android.permission.READ_EXTERNAL_STORAGE",
+              "android.permission.WRITE_EXTERNAL_STORAGE",
+          ]
+          for perm in permissions:
               if perm not in text:
                   tag = f'    <uses-permission android:name="{perm}" />\n'
                   text, count = re.subn(
                       r"<application(?=[\s>])",
-                      lambda m: tag + "\n    " + m.group(0),
+                      lambda m: tag + "    " + m.group(0),
                       text,
                       count=1,
                   )
                   if count == 0:
                       print(f"::warning::Could not insert permission {perm} into AndroidManifest.xml")
+
+          # 2) إضافة uses-feature للكاميرا (required="false" لدعم الأجهزة بدون كاميرا خلفية)
+          features = [
+              "android.hardware.camera",
+              "android.hardware.camera.autofocus",
+          ]
+          for feat in features:
+              if feat not in text:
+                  tag = f'    <uses-feature android:name="{feat}" android:required="false" />\n'
+                  text, count = re.subn(
+                      r"<application(?=[\s>])",
+                      lambda m: tag + "    " + m.group(0),
+                      text,
+                      count=1,
+                  )
 
           if "FILE_PROVIDER_PATHS" not in text:
               provider = (
@@ -286,7 +307,7 @@ jobs:
                   print("::warning::Could not insert FileProvider into AndroidManifest.xml")
 
           manifest.write_text(text, encoding="utf-8")
-          print("AndroidManifest.xml checked/patched.")
+          print("AndroidManifest.xml checked/patched with updater & barcode permissions.")
 
           xml_dir = pathlib.Path("android/app/src/main/res/xml")
           xml_dir.mkdir(parents=True, exist_ok=True)
@@ -509,7 +530,7 @@ jobs:
                   props_block = (
                       f"// {marker}\n"
                       "def onyxKeystoreProperties = new java.util.Properties()\n"
-                      "def onyxKeystorePropertiesFile = rootProject.file('key.properties')\n"
+                      "def onyxKeystorePropertiesFile = rootProject.file('key.properties')\n'
                       "if (onyxKeystorePropertiesFile.exists()) {\n"
                       "    onyxKeystorePropertiesFile.withInputStream { onyxKeystoreProperties.load(it) }\n"
                       "}\n\n"
