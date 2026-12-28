@@ -86,6 +86,7 @@ class BarcodeScannerSheet extends StatefulWidget {
 
 class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
   final MobileScannerController _controller = MobileScannerController(
+    autoStart: true,
     detectionSpeed: DetectionSpeed.noDuplicates,
     facing: CameraFacing.back,
     torchEnabled: false,
@@ -121,6 +122,22 @@ class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
       setState(() => _torchOn = !_torchOn);
     } catch (_) {
       // تجاهل إن لم يتوفر فلاش في الجهاز
+    }
+  }
+
+  String _errorMessage(MobileScannerException error) {
+    switch (error.errorCode) {
+      case MobileScannerErrorCode.permissionDenied:
+        return 'تم رفض صلاحية الكاميرا.\nيرجى تفعيل إذن الكاميرا للتطبيق من إعدادات الهاتف.';
+      case MobileScannerErrorCode.controllerUninitialized:
+        return 'جاري تهيئة الكاميرا... اضغط إعادة المحاولة.';
+      case MobileScannerErrorCode.unsupported:
+        return 'هذا الجهاز لا يدعم تشغيل الكاميرا للمسح.';
+      default:
+        final details = error.errorDetails?.message;
+        return details != null && details.trim().isNotEmpty
+            ? 'تعذّر تشغيل الكاميرا:\n$details'
+            : 'حدث خطأ أثناء تشغيل الكاميرا (${error.errorCode.name}).';
     }
   }
 
@@ -198,16 +215,55 @@ class _BarcodeScannerSheetState extends State<BarcodeScannerSheet> {
                       MobileScanner(
                         controller: _controller,
                         onDetect: _onDetect,
+                        errorBuilder: (context, error, child) {
+                          return Container(
+                            color: Colors.black,
+                            padding: const EdgeInsets.all(20),
+                            child: Center(
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(
+                                    Icons.error_outline_rounded,
+                                    color: AppTheme.lightGold,
+                                    size: 40,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  Text(
+                                    _errorMessage(error),
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 14),
+                                  ElevatedButton.icon(
+                                    style: ElevatedButton.styleFrom(
+                                      backgroundColor: AppTheme.primaryTeal,
+                                      foregroundColor: Colors.white,
+                                    ),
+                                    onPressed: () => _controller.start(),
+                                    icon: const Icon(Icons.refresh_rounded),
+                                    label: const Text('إعادة المحاولة'),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        },
                       ),
-                      Center(
-                        child: Container(
-                          width: 240,
-                          height: 150,
-                          decoration: BoxDecoration(
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: AppTheme.lightGold,
-                              width: 2.5,
+                      IgnorePointer(
+                        child: Center(
+                          child: Container(
+                            width: 240,
+                            height: 150,
+                            decoration: BoxDecoration(
+                              borderRadius: BorderRadius.circular(14),
+                              border: Border.all(
+                                color: AppTheme.lightGold,
+                                width: 2.5,
+                              ),
                             ),
                           ),
                         ),
