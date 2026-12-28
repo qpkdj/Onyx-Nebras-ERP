@@ -249,38 +249,40 @@ jobs:
 
           text = manifest.read_text(encoding="utf-8")
 
-          # 1) إضافة الأذونات المطلوبة (التحديث التلقائي + الكاميرا + الاهتزاز + التخزين)
+          # 1) إضافة الأذونات المطلوبة (التحديث التلقائي + الكاميرا + الفلاش + الاهتزاز + التخزين)
           permissions = [
               "android.permission.INTERNET",
               "android.permission.REQUEST_INSTALL_PACKAGES",
               "android.permission.CAMERA",
+              "android.permission.FLASHLIGHT",
               "android.permission.VIBRATE",
               "android.permission.READ_EXTERNAL_STORAGE",
               "android.permission.WRITE_EXTERNAL_STORAGE",
           ]
           for perm in permissions:
-              if perm not in text:
+              if f'android:name="{perm}"' not in text:
                   tag = f'    <uses-permission android:name="{perm}" />\n'
                   text, count = re.subn(
-                      r"<application(?=[\s>])",
-                      lambda m: tag + "    " + m.group(0),
+                      r"[ \t]*<application(?=[\s>])",
+                      lambda m: tag + m.group(0),
                       text,
                       count=1,
                   )
                   if count == 0:
                       print(f"::warning::Could not insert permission {perm} into AndroidManifest.xml")
 
-          # 2) إضافة uses-feature للكاميرا (required="false" لدعم الأجهزة بدون كاميرا خلفية)
+          # 2) إضافة uses-feature للكاميرا والفلاش (required="false" لدعم الأجهزة بدون كاميرا خلفية)
           features = [
               "android.hardware.camera",
               "android.hardware.camera.autofocus",
+              "android.hardware.camera.flash",
           ]
           for feat in features:
-              if feat not in text:
+              if f'android:name="{feat}"' not in text:
                   tag = f'    <uses-feature android:name="{feat}" android:required="false" />\n'
                   text, count = re.subn(
-                      r"<application(?=[\s>])",
-                      lambda m: tag + "    " + m.group(0),
+                      r"[ \t]*<application(?=[\s>])",
+                      lambda m: tag + m.group(0),
                       text,
                       count=1,
                   )
@@ -298,8 +300,8 @@ jobs:
                   "        </provider>\n"
               )
               text, count = re.subn(
-                  r"</application>",
-                  lambda m: provider + "    " + m.group(0),
+                  r"[ \t]*</application>",
+                  lambda m: provider + m.group(0),
                   text,
                   count=1,
               )
@@ -308,6 +310,10 @@ jobs:
 
           manifest.write_text(text, encoding="utf-8")
           print("AndroidManifest.xml checked/patched with updater & barcode permissions.")
+          print("=== AndroidManifest.xml (Permissions Preview) ===")
+          for line in text.splitlines():
+              if "uses-permission" in line or "uses-feature" in line:
+                  print(line)
 
           xml_dir = pathlib.Path("android/app/src/main/res/xml")
           xml_dir.mkdir(parents=True, exist_ok=True)
@@ -530,7 +536,7 @@ jobs:
                   props_block = (
                       f"// {marker}\n"
                       "def onyxKeystoreProperties = new java.util.Properties()\n"
-                      "def onyxKeystorePropertiesFile = rootProject.file('key.properties')\n'
+                      "def onyxKeystorePropertiesFile = rootProject.file('key.properties')\n"
                       "if (onyxKeystorePropertiesFile.exists()) {\n"
                       "    onyxKeystorePropertiesFile.withInputStream { onyxKeystoreProperties.load(it) }\n"
                       "}\n\n"
