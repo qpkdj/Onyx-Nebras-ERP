@@ -6,6 +6,7 @@ import 'package:printing/printing.dart';
 import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../widgets/barcode_scanner_dialog.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _SqlRow = Map<String, Object?>;
@@ -2027,15 +2028,30 @@ class _SalesScreenState extends State<SalesScreen> {
               hintText:
                   'ابحث باسم الصنف أو امسح الباركود / الرقم التسلسلي ثم Enter...',
               prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
-              suffixIcon: _itemQuery.isNotEmpty
-                  ? IconButton(
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'تصوير / مسح الباركود أو السيريال',
+                    onPressed: () async {
+                      final code = await BarcodeScannerSheet.scan(context);
+                      if (code != null && code.trim().isNotEmpty) {
+                        _searchCtrl.text = code.trim();
+                        _onSearchSubmitted(code.trim());
+                      }
+                    },
+                    icon: const Icon(Icons.camera_alt_rounded),
+                  ),
+                  if (_itemQuery.isNotEmpty)
+                    IconButton(
                       onPressed: () {
                         _searchCtrl.clear();
                         setState(() => _itemQuery = '');
                       },
                       icon: const Icon(Icons.clear_rounded),
-                    )
-                  : null,
+                    ),
+                ],
+              ),
             ),
           ),
           const SizedBox(height: 12),
@@ -2670,15 +2686,30 @@ class _SalesScreenState extends State<SalesScreen> {
                     hintText: 'بحث برقم الفاتورة أو العميل أو السيريال/IMEI...',
                     prefixIcon: const Icon(Icons.search_rounded),
                     isDense: true,
-                    suffixIcon: _invoiceQuery.isNotEmpty
-                        ? IconButton(
+                    suffixIcon: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        IconButton(
+                          tooltip: 'تصوير رقم الفاتورة أو السيريال',
+                          onPressed: () async {
+                            final code = await BarcodeScannerSheet.scan(context);
+                            if (code != null && code.trim().isNotEmpty) {
+                              _invSearchCtrl.text = code.trim();
+                              setState(() => _invoiceQuery = code.trim());
+                            }
+                          },
+                          icon: const Icon(Icons.qr_code_scanner_rounded),
+                        ),
+                        if (_invoiceQuery.isNotEmpty)
+                          IconButton(
                             onPressed: () {
                               _invSearchCtrl.clear();
                               setState(() => _invoiceQuery = '');
                             },
                             icon: const Icon(Icons.clear_rounded),
-                          )
-                        : null,
+                          ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -3043,10 +3074,21 @@ class _SerialPickerDialogState extends State<_SerialPickerDialog> {
                         textDirection: TextDirection.ltr,
                         onChanged: (v) => setState(() => _query = v),
                         onSubmitted: _submitManualOrFilter,
-                        decoration: const InputDecoration(
+                        decoration: InputDecoration(
                           hintText: 'بحث أو مسح / إدخال S/N أو IMEI...',
-                          prefixIcon: Icon(Icons.qr_code_scanner_rounded),
+                          prefixIcon: const Icon(Icons.qr_code_scanner_rounded),
                           isDense: true,
+                          suffixIcon: IconButton(
+                            tooltip: 'تصوير S/N أو IMEI بالكاميرا',
+                            onPressed: () async {
+                              final code =
+                                  await BarcodeScannerSheet.scan(context);
+                              if (code != null && code.trim().isNotEmpty) {
+                                _submitManualOrFilter(code.trim());
+                              }
+                            },
+                            icon: const Icon(Icons.camera_alt_rounded),
+                          ),
                         ),
                       ),
                     ),
