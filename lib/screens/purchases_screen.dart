@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../widgets/barcode_scanner_dialog.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _JsonList = List<_JsonMap>;
@@ -194,6 +195,44 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
         });
       }
     });
+  }
+
+  void _onItemSearchSubmitted(String value) {
+    final query = value.trim();
+    final lower = query.toLowerCase();
+    if (lower.isEmpty) return;
+
+    // 1) مطابقة الباركود المباشرة
+    for (final it in _items) {
+      final barcode = '${it['barcode'] ?? ''}'.trim().toLowerCase();
+      if (barcode.isNotEmpty && barcode == lower) {
+        _addItemToCart(it);
+        _itemSearchCtrl.clear();
+        setState(() => _itemSearch = '');
+        _showMsg(
+          'تمت إضافة «${it['name'] ?? ''}» إلى فاتورة الشراء',
+          AppTheme.successGreen,
+        );
+        return;
+      }
+    }
+
+    // 2) مطابقة الاسم الكامل
+    for (final it in _items) {
+      final name = '${it['name'] ?? ''}'.trim().toLowerCase();
+      if (name.isNotEmpty && name == lower) {
+        _addItemToCart(it);
+        _itemSearchCtrl.clear();
+        setState(() => _itemSearch = '');
+        _showMsg(
+          'تمت إضافة «${it['name'] ?? ''}» إلى فاتورة الشراء',
+          AppTheme.successGreen,
+        );
+        return;
+      }
+    }
+
+    setState(() => _itemSearch = query);
   }
 
   Future<void> _editCartItemDialog(int index) async {
@@ -575,13 +614,38 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
         children: [
           TextField(
             controller: _itemSearchCtrl,
+            onSubmitted: _onItemSearchSubmitted,
             decoration: InputDecoration(
-              hintText: 'ابحث باسم الصنف أو الباركود لإضافته للفاتورة...',
+              hintText: 'ابحث باسم الصنف أو امسح الباركود لإضافته للفاتورة...',
               contentPadding: const EdgeInsets.symmetric(
                 horizontal: 12,
                 vertical: 10,
               ),
               prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'تصوير / مسح الباركود بالكاميرا',
+                    onPressed: () async {
+                      final code = await BarcodeScannerSheet.scan(context);
+                      if (code != null && code.trim().isNotEmpty) {
+                        _itemSearchCtrl.text = code.trim();
+                        _onItemSearchSubmitted(code.trim());
+                      }
+                    },
+                    icon: Icon(Icons.camera_alt_rounded, color: accentIcon),
+                  ),
+                  if (_itemSearch.isNotEmpty)
+                    IconButton(
+                      onPressed: () {
+                        _itemSearchCtrl.clear();
+                        setState(() => _itemSearch = '');
+                      },
+                      icon: const Icon(Icons.clear_rounded),
+                    ),
+                ],
+              ),
             ),
             onChanged: (v) => setState(() => _itemSearch = v.trim()),
           ),
@@ -946,6 +1010,33 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
             decoration: InputDecoration(
               hintText: 'ابحث باسم المورد أو رقم الفاتورة...',
               prefixIcon: Icon(Icons.search_rounded, color: accentIcon),
+              suffixIcon: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'تصوير رقم الفاتورة بالكاميرا',
+                    onPressed: () async {
+                      final code = await BarcodeScannerSheet.scan(context);
+                      if (code != null && code.trim().isNotEmpty) {
+                        _searchCtrl.text = code.trim();
+                        setState(() => _searchQuery = code.trim());
+                      }
+                    },
+                    icon: Icon(
+                      Icons.qr_code_scanner_rounded,
+                      color: accentIcon,
+                    ),
+                  ),
+                  if (_searchQuery.isNotEmpty)
+                    IconButton(
+                      onPressed: () {
+                        _searchCtrl.clear();
+                        setState(() => _searchQuery = '');
+                      },
+                      icon: const Icon(Icons.clear_rounded),
+                    ),
+                ],
+              ),
             ),
             onChanged: (v) => setState(() => _searchQuery = v.trim()),
           ),
