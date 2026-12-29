@@ -82,7 +82,39 @@ class DbHelper {
   static Database? _db;
 
   static const String _dbName = 'onyx_nebras_erp.db';
-  static const int _dbVersion = 3;
+  static const int _dbVersion = 4;
+
+  static const String defaultCurrencyCode = 'YER';
+  static const String defaultCurrencyName = 'ريال يمني';
+  static const String defaultCurrencySymbol = 'ر.ي';
+  static const int defaultCurrencyDecimals = 0;
+
+  static _JsonMap _currencyMetaFor(String code) {
+    switch (code.trim().toUpperCase()) {
+      case 'USD':
+        return {
+          'code': 'USD',
+          'name': 'دولار أمريكي',
+          'symbol': '\$',
+          'decimals': 2,
+        };
+      case 'SAR':
+        return {
+          'code': 'SAR',
+          'name': 'ريال سعودي',
+          'symbol': 'ر.س',
+          'decimals': 2,
+        };
+      case 'YER':
+      default:
+        return {
+          'code': defaultCurrencyCode,
+          'name': defaultCurrencyName,
+          'symbol': defaultCurrencySymbol,
+          'decimals': defaultCurrencyDecimals,
+        };
+    }
+  }
 
   Future<Database> get database async {
     if (_db != null) return _db!;
@@ -150,7 +182,7 @@ class DbHelper {
         subtotal REAL NOT NULL DEFAULT 0,
         discount REAL NOT NULL DEFAULT 0,
         total REAL NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'USD',
+        currency TEXT NOT NULL DEFAULT 'YER',
         payment_method TEXT NOT NULL DEFAULT 'نقدي',
         status TEXT NOT NULL
       )
@@ -176,7 +208,7 @@ class DbHelper {
         type TEXT NOT NULL,
         party_name TEXT NOT NULL,
         amount REAL NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'USD',
+        currency TEXT NOT NULL DEFAULT 'YER',
         date TEXT NOT NULL
       )
     ''');
@@ -198,6 +230,8 @@ class DbHelper {
       CREATE TABLE IF NOT EXISTS currencies (
         code TEXT PRIMARY KEY,
         name TEXT NOT NULL,
+        symbol TEXT DEFAULT '',
+        decimals INTEGER NOT NULL DEFAULT 0,
         rate REAL NOT NULL DEFAULT 1,
         is_base INTEGER NOT NULL DEFAULT 0
       )
@@ -205,6 +239,7 @@ class DbHelper {
 
     await _createV2Tables(db);
     await _ensureV3Schema(db);
+    await _ensureV4Schema(db);
     await _seedDefaults(db);
   }
 
@@ -216,10 +251,14 @@ class DbHelper {
     if (oldVersion < 3) {
       await _ensureV3Schema(db);
     }
+    if (oldVersion < 4) {
+      await _ensureV4Schema(db);
+    }
   }
 
   Future<void> _onOpen(Database db) async {
     await _ensureV3Schema(db);
+    await _ensureV4Schema(db);
   }
 
   Future<void> _createV2Tables(Database db) async {
@@ -280,6 +319,38 @@ class DbHelper {
       cols.add(columnName);
     } catch (_) {
       // تجاهل إن كان العمود قد أُضيف بالفعل
+    }
+  }
+
+  Future<void> _upsertSetting(
+    DatabaseExecutor db,
+    String key,
+    String value, {
+    ConflictAlgorithm conflictAlgorithm = ConflictAlgorithm.replace,
+  }) async {
+    await db.insert(
+      'app_settings',
+      {'key': key, 'value': value},
+      conflictAlgorithm: conflictAlgorithm,
+    );
+  }
+
+  Future<void> _ensureMainWarehouse(DatabaseExecutor db) async {
+    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
+    final whCount = countRes.isEmpty ? 0 : _toInt(countRes.first['c']);
+    if (whCount == 0) {
+      await db.insert(
+        'warehouses',
+        {
+          'name': 'المستودع الرئيسي',
+          'location': 'الفرع الرئيسي',
+          'manager': 'أمين المخزن',
+          'phone': '',
+          'notes': 'المستودع الافتراضي للنظام',
+          'created_at': _formatDateTimeNow(),
+        },
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
     }
   }
 
@@ -409,28 +480,113 @@ class DbHelper {
       )
     ''');
 
-    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
-    final whCount = countRes.isEmpty ? 0 : _toInt(countRes.first['c']);
-    if (whCount == 0) {
-      await db.insert(
-        'warehouses',
-        {
-          'name': 'المستودع الرئيسي',
-          'location': 'الفرع الرئيسي',
-          'manager': 'أمين المخزن',
-          'phone': '',
-          'notes': 'المستودع الافتراضي للنظام',
-          'created_at': _formatDateTimeNow(),
-        },
+    await _ensureMainWarehouse(db);
+  }
+
+  Future<void> _ensureV4Schema(DatabaseExecutor db) async {
+    final cCols = await _getTableColumns(db, 'currencies');
+    if (cCols.isNotEmpty) {
+      await _addColumnIfMissing(
+        db,
+        cCols,
+        'currencies',
+        'symbol',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        cCols,
+        'currencies',
+        'decimals',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+
+      // استكمال الرموز والكسور للعملات المعروفة فقط دون المساس بقيم المستخدم
+      if (cCols.contains('symbol')) {
+        await db.update(
+          'currencies',
+          {'symbol': 'ر.ي', if (cCols.contains('decimals')) 'decimals': 0},
+          where: "UPPER(code) = 'YER' AND (symbol IS NULL OR symbol = '')",
+        );
+        await db.update(
+          'currencies',
+          {'symbol': '\$', if (cCols.contains('decimals')) 'decimals': 2},
+          where: "UPPER(code) = 'USD' AND (symbol IS NULL OR symbol = '')",
+        );
+        await db.update(
+          'currencies',
+          {'symbol': 'ر.س', if (cCols.contains('decimals')) 'decimals': 2},
+          where: "UPPER(code) = 'SAR' AND (symbol IS NULL OR symbol = '')",
+        );
+      }
+    }
+
+    // جدول حفظ تفضيلات مقاس ملصق الباركود (متوافق مع inventory_screen.dart)
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS label_print_prefs (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        preset_id TEXT NOT NULL DEFAULT '50x20',
+        width_mm REAL NOT NULL DEFAULT 50,
+        height_mm REAL NOT NULL DEFAULT 20,
+        is_a4_grid INTEGER NOT NULL DEFAULT 0,
+        a4_cols INTEGER NOT NULL DEFAULT 3,
+        a4_rows INTEGER NOT NULL DEFAULT 8,
+        include_header INTEGER NOT NULL DEFAULT 0,
+        include_sku INTEGER NOT NULL DEFAULT 0,
+        include_price INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+
+    final settingCols = await _getTableColumns(db, 'app_settings');
+    if (settingCols.contains('key') && settingCols.contains('value')) {
+      final baseRows = await db.query(
+        'app_settings',
+        columns: ['value'],
+        where: 'key = ?',
+        whereArgs: ['base_currency'],
+        limit: 1,
+      );
+      final currentCode = baseRows.isEmpty
+          ? defaultCurrencyCode
+          : '${baseRows.first['value'] ?? defaultCurrencyCode}'
+              .trim()
+              .toUpperCase();
+      final meta = _currencyMetaFor(currentCode);
+
+      await _upsertSetting(
+        db,
+        'currency_code',
+        '${meta['code']}',
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      await _upsertSetting(
+        db,
+        'currency_name',
+        '${meta['name']}',
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      await _upsertSetting(
+        db,
+        'currency_symbol',
+        '${meta['symbol']}',
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+      await _upsertSetting(
+        db,
+        'currency_decimals',
+        '${meta['decimals']}',
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
   }
 
-  Future<void> _seedDefaults(Database db) async {
+  Future<void> _seedDefaultAccounts(
+    DatabaseExecutor db, {
+    bool resetBalances = false,
+  }) async {
     final accounts = <_SqlRow>[
-      {'code': '1101', 'name': 'الصندوق الرئيسي', 'type': 'أصول', 'balance': 5000.0},
-      {'code': '1102', 'name': 'البنك / التحويلات', 'type': 'أصول', 'balance': 12000.0},
+      {'code': '1101', 'name': 'الصندوق الرئيسي', 'type': 'أصول', 'balance': 0.0},
+      {'code': '1102', 'name': 'البنك / التحويلات', 'type': 'أصول', 'balance': 0.0},
       {'code': '1201', 'name': 'ذمم العملاء', 'type': 'أصول', 'balance': 0.0},
       {'code': '2101', 'name': 'ذمم الموردين', 'type': 'خصوم', 'balance': 0.0},
       {'code': '4101', 'name': 'إيرادات المبيعات', 'type': 'إيرادات', 'balance': 0.0},
@@ -439,16 +595,157 @@ class DbHelper {
     for (final a in accounts) {
       await db.insert('accounts', a, conflictAlgorithm: ConflictAlgorithm.ignore);
     }
+    if (resetBalances) {
+      final accCols = await _getTableColumns(db, 'accounts');
+      final _SqlRow zeroUpdates = {};
+      for (final col in [
+        'balance',
+        'opening_balance',
+        'debit',
+        'credit',
+        'current_balance',
+      ]) {
+        if (accCols.contains(col)) zeroUpdates[col] = 0.0;
+      }
+      if (zeroUpdates.isNotEmpty) {
+        await db.update('accounts', zeroUpdates);
+      }
+    }
+  }
 
+  Future<void> _seedDefaultCurrencies(DatabaseExecutor db) async {
+    final cCols = await _getTableColumns(db, 'currencies');
     final currencies = <_SqlRow>[
-      {'code': 'USD', 'name': 'دولار أمريكي', 'rate': 1.0, 'is_base': 1},
-      {'code': 'YER', 'name': 'ريال يمني', 'rate': 535.0, 'is_base': 0},
-      {'code': 'SAR', 'name': 'ريال سعودي', 'rate': 3.75, 'is_base': 0},
+      {
+        'code': 'YER',
+        'name': 'ريال يمني',
+        if (cCols.contains('symbol')) 'symbol': 'ر.ي',
+        if (cCols.contains('decimals')) 'decimals': 0,
+        'rate': 1.0,
+        'is_base': 1,
+      },
+      {
+        'code': 'USD',
+        'name': 'دولار أمريكي',
+        if (cCols.contains('symbol')) 'symbol': '\$',
+        if (cCols.contains('decimals')) 'decimals': 2,
+        'rate': 535.0,
+        'is_base': 0,
+      },
+      {
+        'code': 'SAR',
+        'name': 'ريال سعودي',
+        if (cCols.contains('symbol')) 'symbol': 'ر.س',
+        if (cCols.contains('decimals')) 'decimals': 2,
+        'rate': 142.67,
+        'is_base': 0,
+      },
     ];
     for (final c in currencies) {
-      await db.insert('currencies', c, conflictAlgorithm: ConflictAlgorithm.ignore);
+      await db.insert(
+        'currencies',
+        c,
+        conflictAlgorithm: ConflictAlgorithm.ignore,
+      );
+    }
+  }
+
+  Future<void> _setBaseCurrencyInternal(
+    DatabaseExecutor db,
+    String code, {
+    String? customName,
+    String? customSymbol,
+    int? customDecimals,
+  }) async {
+    final normalized =
+        code.trim().isEmpty ? defaultCurrencyCode : code.trim().toUpperCase();
+    final meta = _currencyMetaFor(normalized);
+    final effectiveName =
+        (customName != null && customName.trim().isNotEmpty)
+            ? customName.trim()
+            : '${meta['name']}';
+    final effectiveSymbol =
+        (customSymbol != null && customSymbol.trim().isNotEmpty)
+            ? customSymbol.trim()
+            : '${meta['symbol']}';
+    final effectiveDecimals =
+        customDecimals ?? _toInt(meta['decimals']);
+
+    final cCols = await _getTableColumns(db, 'currencies');
+    if (cCols.isNotEmpty) {
+      await _seedDefaultCurrencies(db);
+      if (cCols.contains('is_base')) {
+        await db.update('currencies', {'is_base': 0});
+      }
+
+      final existing = await db.query(
+        'currencies',
+        where: 'UPPER(code) = ?',
+        whereArgs: [normalized],
+        limit: 1,
+      );
+
+      final _SqlRow baseRow = {
+        'code': normalized,
+        'name': effectiveName,
+        if (cCols.contains('symbol')) 'symbol': effectiveSymbol,
+        if (cCols.contains('decimals')) 'decimals': effectiveDecimals,
+        'rate': 1.0,
+        if (cCols.contains('is_base')) 'is_base': 1,
+      };
+
+      if (existing.isNotEmpty) {
+        await db.update(
+          'currencies',
+          baseRow,
+          where: 'UPPER(code) = ?',
+          whereArgs: [normalized],
+        );
+      } else {
+        await db.insert('currencies', baseRow);
+      }
+
+      // تصحيح أسعار الصرف عند التحويل من قاعدة USD القديمة إلى YER
+      if (normalized == 'YER') {
+        final usdRows = await db.query(
+          'currencies',
+          columns: ['rate'],
+          where: "UPPER(code) = 'USD'",
+          limit: 1,
+        );
+        if (usdRows.isNotEmpty && _toDouble(usdRows.first['rate']) <= 1.0) {
+          await db.update(
+            'currencies',
+            {'rate': 535.0},
+            where: "UPPER(code) = 'USD'",
+          );
+        }
+        final sarRows = await db.query(
+          'currencies',
+          columns: ['rate'],
+          where: "UPPER(code) = 'SAR'",
+          limit: 1,
+        );
+        if (sarRows.isNotEmpty && _toDouble(sarRows.first['rate']) <= 5.0) {
+          await db.update(
+            'currencies',
+            {'rate': 142.67},
+            where: "UPPER(code) = 'SAR'",
+          );
+        }
+      }
     }
 
+    await _upsertSetting(db, 'base_currency', normalized);
+    await _upsertSetting(db, 'currency_code', normalized);
+    await _upsertSetting(db, 'currency_name', effectiveName);
+    await _upsertSetting(db, 'currency_symbol', effectiveSymbol);
+    await _upsertSetting(db, 'currency_decimals', '$effectiveDecimals');
+  }
+
+  Future<void> _seedDefaults(Database db) async {
+    await _seedDefaultAccounts(db);
+    await _seedDefaultCurrencies(db);
     await _seedUsersAndSettings(db);
   }
 
@@ -460,14 +757,19 @@ class DbHelper {
       'tax_rate': '0',
       'sector': 'إلكترونيات وهواتف',
       'printer_size': '80mm حراري',
-      'base_currency': 'USD',
+      'base_currency': defaultCurrencyCode,
+      'currency_code': defaultCurrencyCode,
+      'currency_name': defaultCurrencyName,
+      'currency_symbol': defaultCurrencySymbol,
+      'currency_decimals': '$defaultCurrencyDecimals',
       'auto_backup': '1',
       'offline_lock': '1',
     };
     for (final entry in defaultSettings.entries) {
-      await db.insert(
-        'app_settings',
-        {'key': entry.key, 'value': entry.value},
+      await _upsertSetting(
+        db,
+        entry.key,
+        entry.value,
         conflictAlgorithm: ConflictAlgorithm.ignore,
       );
     }
@@ -518,7 +820,7 @@ class DbHelper {
     }
   }
 
-  // ---- الإعدادات (app_settings) ----
+  // ---- الإعدادات (app_settings) والعملة الافتراضية ----
   Future<_JsonMap> getAllSettings() async {
     final db = await database;
     final rows = await db.query('app_settings');
@@ -527,6 +829,19 @@ class DbHelper {
       result['${r['key'] ?? ''}'] = '${r['value'] ?? ''}';
     }
     return result;
+  }
+
+  Future<String> getSetting(String key, {String fallback = ''}) async {
+    final db = await database;
+    final rows = await db.query(
+      'app_settings',
+      columns: ['value'],
+      where: 'key = ?',
+      whereArgs: [key],
+      limit: 1,
+    );
+    if (rows.isEmpty) return fallback;
+    return '${rows.first['value'] ?? fallback}';
   }
 
   Future<void> saveSettingsMap(Map values) async {
@@ -540,6 +855,247 @@ class DbHelper {
       );
     }
     await batch.commit(noResult: true);
+  }
+
+  Future<_JsonMap> getBaseCurrencyInfo() async {
+    final db = await database;
+    final rows = await db.query(
+      'app_settings',
+      where: 'key IN (?, ?, ?, ?, ?)',
+      whereArgs: [
+        'base_currency',
+        'currency_code',
+        'currency_name',
+        'currency_symbol',
+        'currency_decimals',
+      ],
+    );
+    final Map<String, String> settings = {};
+    for (final r in rows) {
+      settings['${r['key'] ?? ''}'] = '${r['value'] ?? ''}';
+    }
+
+    String code = (settings['currency_code'] ?? settings['base_currency'] ?? '')
+        .trim()
+        .toUpperCase();
+    if (code.isEmpty) {
+      final baseCur = await db.query(
+        'currencies',
+        where: 'is_base = 1',
+        limit: 1,
+      );
+      code = baseCur.isEmpty
+          ? defaultCurrencyCode
+          : '${baseCur.first['code'] ?? defaultCurrencyCode}'.toUpperCase();
+    }
+
+    final meta = _currencyMetaFor(code);
+    final name = (settings['currency_name'] ?? '').trim().isNotEmpty
+        ? settings['currency_name']!.trim()
+        : '${meta['name']}';
+    final symbol = (settings['currency_symbol'] ?? '').trim().isNotEmpty
+        ? settings['currency_symbol']!.trim()
+        : '${meta['symbol']}';
+    final decimals =
+        int.tryParse((settings['currency_decimals'] ?? '').trim()) ??
+            _toInt(meta['decimals']);
+
+    return {
+      'code': code,
+      'name': name,
+      'symbol': symbol,
+      'decimals': decimals,
+    };
+  }
+
+  Future<void> setBaseCurrency(
+    String code, {
+    String? customName,
+    String? customSymbol,
+    int? customDecimals,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      await _setBaseCurrencyInternal(
+        txn,
+        code,
+        customName: customName,
+        customSymbol: customSymbol,
+        customDecimals: customDecimals,
+      );
+    });
+  }
+
+  // ---- التصفير الآمن عند الشراء / التفعيل ----
+  Future<bool> isPurchaseResetDone() async {
+    final flag = await getSetting('factory_reset_done', fallback: '0');
+    return flag.trim() == '1';
+  }
+
+  Future<void> markPurchaseResetDone({
+    bool setYemeniCurrencyDefault = false,
+  }) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      if (setYemeniCurrencyDefault) {
+        await _setBaseCurrencyInternal(txn, defaultCurrencyCode);
+      }
+      await _upsertSetting(txn, 'factory_reset_done', '1');
+      await _upsertSetting(txn, 'system_mode', 'licensed');
+      await _upsertSetting(
+        txn,
+        'purchased_reset_at',
+        DateTime.now().toIso8601String(),
+      );
+    });
+  }
+
+  /// تصفير البيانات التشغيلية والتجريبية عند الشراء/التفعيل مع حفظ:
+  /// هيكل دليل الحسابات (بأرصدة 0)، مستخدم admin، إعدادات ملصقات الباركود، وبيانات التفعيل.
+  /// يُرجع مسار النسخة الاحتياطية التي أُنشئت قبل التصفير (أو null إن تعطّلت/تعذّرت).
+  Future<String?> resetSystemForPurchase({
+    bool createBackupFirst = true,
+    bool setYemeniCurrencyDefault = true,
+    bool removeDemoUsers = true,
+    bool resetCompanyProfile = false,
+  }) async {
+    String? backupPath;
+    if (createBackupFirst) {
+      try {
+        backupPath = await backupDatabase();
+      } catch (_) {
+        backupPath = null;
+      }
+    }
+
+    final db = await database;
+
+    // ترتيب الحذف: الجداول الفرعية أولاً ثم الرئيسية لتجنب أي قيود Foreign Keys
+    const List<String> tablesToClear = [
+      'invoice_items',
+      'sale_items',
+      'purchase_items',
+      'journal_entry_lines',
+      'journal_lines',
+      'stock_adjustments',
+      'stock_transfers',
+      'item_serials',
+      'warehouse_stock',
+      'invoices',
+      'sales',
+      'purchases',
+      'vouchers',
+      'journal_entries',
+      'items',
+      'customers',
+      'suppliers',
+      'warehouses',
+    ];
+
+    await db.transaction((txn) async {
+      final existingRows = await txn.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      );
+      final existingTables = existingRows
+          .map((r) => '${r['name'] ?? ''}'.trim())
+          .where((n) => n.isNotEmpty)
+          .toSet();
+
+      for (final table in tablesToClear) {
+        if (existingTables.contains(table)) {
+          await txn.delete(table);
+        }
+      }
+
+      if (existingTables.contains('sqlite_sequence')) {
+        for (final table in tablesToClear) {
+          await txn.delete(
+            'sqlite_sequence',
+            where: 'name = ?',
+            whereArgs: [table],
+          );
+        }
+      }
+
+      if (existingTables.contains('accounts')) {
+        await _seedDefaultAccounts(txn, resetBalances: true);
+      }
+
+      if (existingTables.contains('warehouses')) {
+        await _ensureMainWarehouse(txn);
+      }
+
+      if (removeDemoUsers && existingTables.contains('users')) {
+        await txn.delete(
+          'users',
+          where: 'LOWER(username) IN (?, ?)',
+          whereArgs: ['khalid_agent', 'store_keeper'],
+        );
+
+        final adminRows = await txn.query(
+          'users',
+          columns: ['id'],
+          where: "(LOWER(username) = 'admin' OR role = 'مدير نظام') AND active = 1",
+          limit: 1,
+        );
+        if (adminRows.isEmpty) {
+          await txn.insert(
+            'users',
+            {
+              'name': 'المدير المالي',
+              'username': 'admin',
+              'password': '1234',
+              'role': 'مدير نظام',
+              'active': 1,
+              'last_login': 'اليوم',
+              'p_sales': 1,
+              'p_purchases': 1,
+              'p_inventory': 1,
+              'p_reports': 1,
+              'p_settings': 1,
+            },
+            conflictAlgorithm: ConflictAlgorithm.replace,
+          );
+        }
+      }
+
+      if (setYemeniCurrencyDefault) {
+        await _setBaseCurrencyInternal(txn, defaultCurrencyCode);
+      }
+
+      if (resetCompanyProfile && existingTables.contains('app_settings')) {
+        const profileDefaults = <String, String>{
+          'company_name': 'أونكس نبراس - Onyx Nebras ERP',
+          'phone': '',
+          'address': 'صنعاء - اليمن',
+          'tax_rate': '0',
+          'sector': 'إلكترونيات وهواتف',
+          'printer_size': '80mm حراري',
+        };
+        for (final entry in profileDefaults.entries) {
+          await _upsertSetting(txn, entry.key, entry.value);
+        }
+      }
+
+      if (existingTables.contains('app_settings')) {
+        await _upsertSetting(txn, 'factory_reset_done', '1');
+        await _upsertSetting(txn, 'system_mode', 'licensed');
+        await _upsertSetting(
+          txn,
+          'purchased_reset_at',
+          DateTime.now().toIso8601String(),
+        );
+      }
+    });
+
+    // تحرير المساحة الفارغة خارج الـ transaction
+    try {
+      await db.execute('VACUUM');
+    } catch (_) {
+      // تجاهل إن لم تسمح المنصة بتنفيذ VACUUM أثناء الاتصال الحالي
+    }
+
+    return backupPath;
   }
 
   // ---- المستخدمين والصلاحيات (users) ----
