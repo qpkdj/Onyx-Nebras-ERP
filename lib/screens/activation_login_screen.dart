@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../database/db_helper.dart';
 import '../services/license_service.dart';
 import '../theme/app_theme.dart';
 
@@ -210,6 +211,85 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     );
   }
 
+  Future<void> _completeActivation(
+    LocalLicenseInfo license, {
+    bool applyEnteredShopInfo = false,
+    bool isReturningLogin = false,
+  }) async {
+    bool alreadyReset = false;
+    try {
+      alreadyReset = await DbHelper.instance.isPurchaseResetDone();
+    } catch (_) {
+      // في حال تعذّر فحص قاعدة البيانات المحلية لا يُمنع المستخدم من الدخول بعد التفعيل
+      alreadyReset = true;
+    }
+
+    if (!mounted) return;
+    if (alreadyReset) {
+      widget.onActivated(license);
+      return;
+    }
+
+    final result = await showDialog<_PurchaseSetupResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _PurchaseSetupDialog(
+        defaultResetData: !isReturningLogin,
+        isReturningLogin: isReturningLogin,
+      ),
+    );
+
+    if (!mounted) return;
+
+    if (applyEnteredShopInfo && result != null && result.didReset) {
+      final shop = _shopCtrl.text.trim();
+      final phone = _phoneCtrl.text.trim();
+      final Map<String, String> shopUpdates = {};
+      if (shop.isNotEmpty) {
+        shopUpdates['company_name'] = shop;
+        if (_selectedSector.trim().isNotEmpty) {
+          shopUpdates['sector'] = _selectedSector.trim();
+        }
+      }
+      if (phone.isNotEmpty) {
+        shopUpdates['phone'] = phone;
+      }
+      if (shopUpdates.isNotEmpty) {
+        try {
+          await DbHelper.instance.saveSettingsMap(shopUpdates);
+        } catch (_) {
+          // تجاهل خطأ تحديث بيانات المنشأة غير الحرج
+        }
+      }
+    }
+
+    if (!mounted) return;
+
+    if (result != null) {
+      final String? note = result.didReset
+          ? (result.didSetYemeniCurrency
+              ? (result.backupCreated
+                  ? 'تم أخذ نسخة احتياطية وتصفير البيانات التجريبية وضبط الريال اليمني (${DbHelper.defaultCurrencySymbol}) افتراضياً.'
+                  : 'تم تصفير البيانات التجريبية وضبط الريال اليمني (${DbHelper.defaultCurrencySymbol}) افتراضياً.')
+              : 'تم تصفير البيانات التجريبية والبدء بنظام نظيف.')
+          : (result.didSetYemeniCurrency
+              ? 'تم الاحتفاظ بالبيانات الحالية وضبط الريال اليمني (${DbHelper.defaultCurrencySymbol}) افتراضياً.'
+              : null);
+
+      if (note != null) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            backgroundColor: AppTheme.primaryTeal,
+            duration: const Duration(seconds: 4),
+            content: Text(note),
+          ),
+        );
+      }
+    }
+
+    widget.onActivated(license);
+  }
+
   void _onAgentCodeChanged(String value) {
     final normalized = value.trim().toUpperCase();
     if (_verifiedAgentCode != null && _verifiedAgentCode != normalized) {
@@ -309,7 +389,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     setState(() => _busy = false);
 
     if (res.ok && res.status == 'approved' && res.license != null) {
-      widget.onActivated(res.license!);
+      await _completeActivation(res.license!, applyEnteredShopInfo: true);
       return;
     }
 
@@ -392,7 +472,7 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     setState(() => _busy = false);
 
     if (res.ok && res.license != null) {
-      widget.onActivated(res.license!);
+      await _completeActivation(res.license!, applyEnteredShopInfo: false);
       return;
     }
     _setFeedback(res.message, isError: true);
@@ -415,7 +495,11 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
     setState(() => _busy = false);
 
     if (res.ok && res.license != null) {
-      widget.onActivated(res.license!);
+      await _completeActivation(
+        res.license!,
+        applyEnteredShopInfo: false,
+        isReturningLogin: true,
+      );
       return;
     }
     _setFeedback(res.message, isError: true);
@@ -1474,6 +1558,325 @@ class _ActivationLoginScreenState extends State<ActivationLoginScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+class _PurchaseSetupResult {
+  final bool didReset;
+  final bool didSetYemeniCurrency;
+  final bool backupCreated;
+
+  const _PurchaseSetupResult({
+    required this.didReset,
+    required this.didSetYemeniCurrency,
+    this.backupCreated = false,
+  });
+}
+
+class _PurchaseSetupDialog extends StatefulWidget {
+  final bool defaultResetData;
+  final bool isReturningLogin;
+
+  const _PurchaseSetupDialog({
+    required this.defaultResetData,
+    required this.isReturningLogin,
+  });
+
+  @override
+  State<_PurchaseSetupDialog> createState() => _PurchaseSetupDialogState();
+}
+
+class _PurchaseSetupDialogState extends State<_PurchaseSetupDialog> {
+  late bool _resetData;
+  bool _setYemeniCurrency = true;
+  bool _applying = false;
+  String? _errorMsg;
+
+  @override
+  void initState() {
+    super.initState();
+    _resetData = widget.defaultResetData;
+  }
+
+  Future<void> _applyAndContinue() async {
+    if (_applying) return;
+    setState(() {
+      _applying = true;
+      _errorMsg = null;
+    });
+
+    try {
+      bool backupCreated = false;
+      if (_resetData) {
+        final backupPath = await DbHelper.instance.resetSystemForPurchase(
+          createBackupFirst: true,
+          setYemeniCurrencyDefault: _setYemeniCurrency,
+          removeDemoUsers: true,
+          resetCompanyProfile: false,
+        );
+        backupCreated = backupPath != null && backupPath.trim().isNotEmpty;
+      } else {
+        await DbHelper.instance.markPurchaseResetDone(
+          setYemeniCurrencyDefault: _setYemeniCurrency,
+        );
+      }
+
+      if (!mounted) return;
+      Navigator.of(context).pop(
+        _PurchaseSetupResult(
+          didReset: _resetData,
+          didSetYemeniCurrency: _setYemeniCurrency,
+          backupCreated: backupCreated,
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _errorMsg = 'تعذر إتمام التهيئة: $e';
+        _applying = false;
+      });
+    }
+  }
+
+  Widget _optionCard({
+    required bool selected,
+    required String title,
+    required String subtitle,
+    required VoidCallback? onTap,
+    required Color activeColor,
+    required Color titleColor,
+    required Color mutedColor,
+    required Color borderColor,
+  }) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(12),
+      onTap: onTap,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 150),
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: selected ? _tint(activeColor, 0.1) : Colors.transparent,
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: selected ? activeColor : borderColor,
+            width: selected ? 1.5 : 1.0,
+          ),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(
+              selected
+                  ? Icons.radio_button_checked_rounded
+                  : Icons.radio_button_unchecked_rounded,
+              color: selected ? activeColor : mutedColor,
+              size: 20,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: titleColor,
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    subtitle,
+                    style: TextStyle(
+                      fontSize: 11.4,
+                      height: 1.4,
+                      color: mutedColor,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+
+    return PopScope(
+      canPop: false,
+      child: Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          title: Row(
+            children: [
+              Container(
+                padding: const EdgeInsets.all(8),
+                decoration: BoxDecoration(
+                  color: _tint(AppTheme.primaryTeal, 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: const Icon(
+                  Icons.rocket_launch_rounded,
+                  color: AppTheme.primaryTeal,
+                  size: 21,
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'تهيئة النظام بعد التفعيل',
+                  style: TextStyle(fontSize: 16.5, fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          content: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 460),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    widget.isReturningLogin
+                        ? 'تم تسجيل الدخول وربط هذا الجهاز بنجاح. اختر طريقة تجهيز البيانات المحلية قبل الدخول:'
+                        : 'تم تفعيل نسختك بنجاح! تُعرض هذه الخطوة مرة واحدة فقط لاختيار بداية نظيفة لمنشأتك:',
+                    style: TextStyle(
+                      fontSize: 12.2,
+                      height: 1.45,
+                      color: mutedColor,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  if (_errorMsg != null) ...[
+                    Container(
+                      padding: const EdgeInsets.all(9),
+                      margin: const EdgeInsets.only(bottom: 10),
+                      decoration: BoxDecoration(
+                        color: _tint(AppTheme.dangerRed, 0.12),
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                          color: _tint(AppTheme.dangerRed, 0.45),
+                        ),
+                      ),
+                      child: Text(
+                        _errorMsg!,
+                        style: const TextStyle(
+                          fontSize: 11.8,
+                          color: AppTheme.dangerRed,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                    ),
+                  ],
+                  _optionCard(
+                    selected: _resetData,
+                    title: widget.isReturningLogin
+                        ? 'تصفير البيانات المحلية والبدء بنظام نظيف'
+                        : 'تصفير البيانات التجريبية والبدء بنظام نظيف (موصى به)',
+                    subtitle:
+                        'يمسح الأصناف والفواتير والسندات والسيريالات والمستودعات والمستخدمين التجريبيين (مع أخذ نسخة احتياطية تلقائية قبل المسح)، ويصفّر أرصدة دليل الحسابات ويُبقي التفعيل وحساب المدير (admin) وإعدادات ملصقات الباركود.',
+                    onTap: _applying
+                        ? null
+                        : () => setState(() => _resetData = true),
+                    activeColor: AppTheme.primaryTeal,
+                    titleColor: titleColor,
+                    mutedColor: mutedColor,
+                    borderColor: borderColor,
+                  ),
+                  const SizedBox(height: 8),
+                  _optionCard(
+                    selected: !_resetData,
+                    title: 'الاحتفاظ بالبيانات الحالية',
+                    subtitle:
+                        'يُبقي الأصناف والفواتير الموجودة على هذا الجهاز كما هي، ولن تتكرر هذه الرسالة عند تجديد الاشتراك.',
+                    onTap: _applying
+                        ? null
+                        : () => setState(() => _resetData = false),
+                    activeColor: AppTheme.successGreen,
+                    titleColor: titleColor,
+                    mutedColor: mutedColor,
+                    borderColor: borderColor,
+                  ),
+                  const SizedBox(height: 10),
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    activeColor: AppTheme.primaryTeal,
+                    value: _setYemeniCurrency,
+                    onChanged: _applying
+                        ? null
+                        : (v) => setState(
+                              () => _setYemeniCurrency = v ?? true,
+                            ),
+                    title: Text(
+                      'اعتماد ${DbHelper.defaultCurrencyName} (${DbHelper.defaultCurrencySymbol} - ${DbHelper.defaultCurrencyCode}) كعملة افتراضية',
+                      style: TextStyle(
+                        fontSize: 12.2,
+                        fontWeight: FontWeight.bold,
+                        color: titleColor,
+                      ),
+                    ),
+                    subtitle: Text(
+                      'يمكنك تعديل العملة وأسعار الصرف لاحقاً من شاشة الإعدادات.',
+                      style: TextStyle(fontSize: 11, color: mutedColor),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            SizedBox(
+              width: double.infinity,
+              height: 44,
+              child: ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _applying ? null : _applyAndContinue,
+                icon: _applying
+                    ? const SizedBox(
+                        width: 17,
+                        height: 17,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : Icon(
+                        _resetData
+                            ? Icons.cleaning_services_rounded
+                            : Icons.arrow_back_rounded,
+                        size: 18,
+                      ),
+                label: Text(
+                  _applying
+                      ? (_resetData
+                          ? 'جارٍ التصفير وضبط العملة...'
+                          : 'جارٍ الحفظ...')
+                      : 'تأكيد والمتابعة إلى النظام',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
