@@ -37,6 +37,11 @@ on:
         required: false
         type: boolean
         default: false
+      disable_impeller:
+        description: 'تعطيل محرك Impeller (خيار احتياطي إذا استمر خطأ الكاميرا على بعض الأجهزة)'
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -237,8 +242,11 @@ jobs:
       - name: Patch Android in-app auto-updater & Barcode Permissions
         working-directory: ${{ steps.proj.outputs.dir }}
         shell: bash
+        env:
+          DISABLE_IMPELLER: ${{ github.event.inputs.disable_impeller || 'false' }}
         run: |
           python3 - <<'PY'
+          import os
           import pathlib
           import re
 
@@ -287,6 +295,41 @@ jobs:
                       count=1,
                   )
 
+          # 3) إضافة تعريف ML Kit Barcode لتجنب فشل تهيئة الماسح
+          if "com.google.mlkit.vision.DEPENDENCIES" not in text:
+              mlkit_meta = (
+                  '        <meta-data\n'
+                  '            android:name="com.google.mlkit.vision.DEPENDENCIES"\n'
+                  '            android:value="barcode" />\n'
+              )
+              text, count = re.subn(
+                  r"[ \t]*</application>",
+                  lambda m: mlkit_meta + m.group(0),
+                  text,
+                  count=1,
+              )
+              if count == 0:
+                  print("::warning::Could not insert ML Kit meta-data into AndroidManifest.xml")
+              else:
+                  print("Added ML Kit barcode meta-data to AndroidManifest.xml.")
+
+          # 4) خيار احتياطي لتعطيل Impeller إذا تم تفعيله من workflow_dispatch
+          if os.environ.get("DISABLE_IMPELLER", "false").lower() == "true":
+              if "io.flutter.embedding.android.EnableImpeller" not in text:
+                  impeller_meta = (
+                      '        <meta-data\n'
+                      '            android:name="io.flutter.embedding.android.EnableImpeller"\n'
+                      '            android:value="false" />\n'
+                  )
+                  text, count = re.subn(
+                      r"[ \t]*</application>",
+                      lambda m: impeller_meta + m.group(0),
+                      text,
+                      count=1,
+                  )
+                  if count > 0:
+                      print("Disabled Impeller in AndroidManifest.xml (workflow_dispatch option).")
+
           if "FILE_PROVIDER_PATHS" not in text:
               provider = (
                   "        <provider\n"
@@ -309,10 +352,10 @@ jobs:
                   print("::warning::Could not insert FileProvider into AndroidManifest.xml")
 
           manifest.write_text(text, encoding="utf-8")
-          print("AndroidManifest.xml checked/patched with updater & barcode permissions.")
-          print("=== AndroidManifest.xml (Permissions Preview) ===")
+          print("AndroidManifest.xml checked/patched with updater & barcode settings.")
+          print("=== AndroidManifest.xml (Permissions / Features / Meta Preview) ===")
           for line in text.splitlines():
-              if "uses-permission" in line or "uses-feature" in line:
+              if any(k in line for k in ("uses-permission", "uses-feature", "mlkit.vision", "EnableImpeller")):
                   print(line)
 
           xml_dir = pathlib.Path("android/app/src/main/res/xml")
@@ -451,6 +494,133 @@ jobs:
                   kt.write_text(kt_code, encoding="utf-8")
                   print(f"Patched {kt} with updater MethodChannel.")
           PY
+
+      - name: Configure ProGuard & Disable R8 Shrinking (Barcode Fix)
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          mkdir -p android/app
+
+          cat <<'EOF' > android/app/proguard-rules.pro
+          # ML Kit & Google Play Services Barcode
+          -keep class com.google.mlkit.** { *; }
+          -keep class com.google.android.gms.internal.mlkit_vision_barcode.** { *; }
+          -keep class com.google.android.gms.internal.mlkit_vision_common.** { *; }
+          -keep class com.google.android.gms.internal.mlkit_common.** { *; }
+          -keep class com.google.android.gms.vision.** { *; }
+          -keep class com.google.android.gms.common.** { *; }
+          -keep class com.google.android.gms.tasks.** { *; }
+          -dontwarn com.google.mlkit.**
+          -dontwarn com.google.android.gms.**
+
+          # CameraX & Lifecycle
+          -keep class androidx.camera.** { *; }
+          -keep interface androidx.camera.** { *; }
+          -keep class androidx.lifecycle.** { *; }
+          -dontwarn androidx.camera.**
+
+          # Barcode / QR / Camera / Permission Plugins
+          -keep class dev.steenbakker.mobile_scanner.** { *; }
+          -keep class io.flutter.plugins.camera.** { *; }
+          -keep class com.google.zxing.** { *; }
+          -keep class com.journeyapps.** { *; }
+          -keep class net.touchcapture.qr.flutterqr.** { *; }
+          -keep class com.baseflow.permissionhandler.** { *; }
+          -dontwarn dev.steenbakker.mobile_scanner.**
+          -dontwarn com.google.zxing.**
+          -dontwarn com.journeyapps.**
+
+          # Keep reflection metadata
+          -keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+          EOF
+
+          python3 - <<'PY'
+          import os
+          import re
+
+          def find_block_span(text, pattern):
+              m = re.search(pattern, text)
+              if not m:
+                  return None
+              start = text.find("{", m.start())
+              if start == -1:
+                  return None
+              depth = 0
+              for i in range(start, len(text)):
+                  ch = text[i]
+                  if ch == "{":
+                      depth += 1
+                  elif ch == "}":
+                      depth -= 1
+                      if depth == 0:
+                          return (start, i)
+              return None
+
+          patched_any = False
+          for path in ("android/app/build.gradle.kts", "android/app/build.gradle"):
+              if not os.path.isfile(path):
+                  continue
+              with open(path, "r", encoding="utf-8") as f:
+                  content = f.read()
+
+              bt = find_block_span(content, r"(?m)^[ \t]*buildTypes\s*\{")
+              if not bt:
+                  print(f"::warning::buildTypes block not found in {path}")
+                  continue
+
+              bt_body = content[bt[0] + 1 : bt[1]]
+              rel_pattern = r'(?:^|\n)[ \t]*(?:(?:getByName|create|named)\(\s*["\']release["\']\s*\)|release)\s*\{'
+              rel = find_block_span(bt_body, rel_pattern)
+              if not rel:
+                  print(f"::warning::release block not found inside buildTypes in {path}")
+                  continue
+
+              rel_body = bt_body[rel[0] + 1 : rel[1]]
+              is_kts = path.endswith(".kts")
+              inserts = []
+
+              if is_kts:
+                  rel_body = re.sub(r"(?m)^([ \t]*)isMinifyEnabled\s*=\s*true\b", r"\1isMinifyEnabled = false", rel_body)
+                  rel_body = re.sub(r"(?m)^([ \t]*)isShrinkResources\s*=\s*true\b", r"\1isShrinkResources = false", rel_body)
+                  if not re.search(r"(?m)^[ \t]*isMinifyEnabled\s*=", rel_body):
+                      inserts.append("isMinifyEnabled = false")
+                  if not re.search(r"(?m)^[ \t]*isShrinkResources\s*=", rel_body):
+                      inserts.append("isShrinkResources = false")
+                  if not re.search(r"(?m)^[ \t]*proguardFiles\s*\(", rel_body):
+                      inserts.append('proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")')
+                  elif "proguard-rules.pro" not in rel_body:
+                      print(f"::warning::{path} already defines proguardFiles without proguard-rules.pro; verify manually.")
+              else:
+                  rel_body = re.sub(r"(?m)^([ \t]*)minifyEnabled(?:\s*=\s*|\s+)true\b", r"\1minifyEnabled false", rel_body)
+                  rel_body = re.sub(r"(?m)^([ \t]*)shrinkResources(?:\s*=\s*|\s+)true\b", r"\1shrinkResources false", rel_body)
+                  if not re.search(r"(?m)^[ \t]*minifyEnabled\b", rel_body):
+                      inserts.append("minifyEnabled false")
+                  if not re.search(r"(?m)^[ \t]*shrinkResources\b", rel_body):
+                      inserts.append("shrinkResources false")
+                  if not re.search(r"(?m)^[ \t]*proguardFiles\b", rel_body):
+                      inserts.append("proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'")
+                  elif "proguard-rules.pro" not in rel_body:
+                      print(f"::warning::{path} already defines proguardFiles without proguard-rules.pro; verify manually.")
+
+              if inserts:
+                  rel_body = "\n            " + "\n            ".join(inserts) + rel_body
+
+              new_bt = bt_body[:rel[0] + 1] + rel_body + bt_body[rel[1]:]
+              new_content = content[:bt[0] + 1] + new_bt + content[bt[1]:]
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write(new_content)
+              patched_any = True
+              print(f"Patched R8/ProGuard settings in {path}")
+              print(f"=== {path} (release settings preview) ===")
+              for line in new_content.splitlines():
+                  if any(k in line for k in ("Minify", "minify", "Shrink", "shrink", "proguard", "compileSdk", "minSdk", "targetSdk")):
+                      print(line)
+
+          if not patched_any:
+              print("::warning::No build.gradle(.kts) file was patched for R8/ProGuard.")
+          PY
+
+          ls -la android/app/proguard-rules.pro
 
       - name: Restore Android Release Keystore and patch signing
         working-directory: ${{ steps.proj.outputs.dir }}
@@ -640,6 +810,17 @@ jobs:
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
+
+      - name: Log scanner/camera package versions
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          echo "=== pubspec.yaml (scanner / camera / permission) ==="
+          grep -niE "scanner|barcode|qr|camera|mlkit|permission" pubspec.yaml || true
+          if [ -f "pubspec.lock" ]; then
+            echo "=== pubspec.lock (resolved versions) ==="
+            grep -niEA 4 "^  (mobile_scanner|qr_code_scanner|simple_barcode_scanner|flutter_barcode_scanner|google_mlkit_barcode_scanning|camera|permission_handler):" pubspec.lock || true
+          fi
 
       - name: Flutter analyze (report only)
         working-directory: ${{ steps.proj.outputs.dir }}
