@@ -1752,6 +1752,7 @@ class InventoryScreen extends StatefulWidget {
   @override
   State<InventoryScreen> createState() => InventoryScreenState();
 }
+
 class InventoryScreenState extends State<InventoryScreen> {
   final _searchCtrl = TextEditingController();
   final _serialSearchCtrl = TextEditingController();
@@ -1875,7 +1876,6 @@ class InventoryScreenState extends State<InventoryScreen> {
       }
     });
   }
-
   Future<void> reload() => _loadAll();
   Future<void> openAddItem({String? initialBarcode}) =>
       _openItemDialog(initialBarcode: initialBarcode);
