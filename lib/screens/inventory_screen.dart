@@ -1335,7 +1335,7 @@ class InventoryScreen extends StatefulWidget {
 
   static Future<void> printSerialLabels(
     BuildContext context,
-    List> serialEntries, {
+    List<_JsonMap> serialEntries, {
     String fileTag = 'serials',
     ValueChanged<String>? onLabelConfigChanged,
   }) async {
@@ -1399,8 +1399,10 @@ class InventoryScreen extends StatefulWidget {
     final db = await DbHelper.instance.database;
     await _ensureInventoryTablesDb(db);
     final rawItems = await DbHelper.instance.getItems();
-    final items =
-        rawItems.whereType().map((e) => _JsonMap.from(e)).toList();
+    final items = rawItems
+        .where((e) => e is Map)
+        .map((e) => _JsonMap.from(e as Map))
+        .toList();
     if (!context.mounted) return;
     if (items.isEmpty) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -1468,8 +1470,8 @@ class InventoryScreen extends StatefulWidget {
     final db = await DbHelper.instance.database;
     await _ensureInventoryTablesDb(db);
     final items = (await DbHelper.instance.getItems())
-        .whereType()
-        .map((e) => _JsonMap.from(e))
+        .where((e) => e is Map)
+        .map((e) => _JsonMap.from(e as Map))
         .toList();
     if (!context.mounted) return false;
     if (items.isEmpty) {
@@ -1506,8 +1508,8 @@ class InventoryScreen extends StatefulWidget {
     final db = await DbHelper.instance.database;
     await _ensureInventoryTablesDb(db);
     final items = (await DbHelper.instance.getItems())
-        .whereType()
-        .map((e) => _JsonMap.from(e))
+        .where((e) => e is Map)
+        .map((e) => _JsonMap.from(e as Map))
         .toList();
     final warehouses = await _loadWarehouseNamesDb(db);
     if (!context.mounted) return false;
@@ -1555,8 +1557,8 @@ class InventoryScreen extends StatefulWidget {
     final db = await DbHelper.instance.database;
     await _ensureInventoryTablesDb(db);
     final items = (await DbHelper.instance.getItems())
-        .whereType()
-        .map((e) => _JsonMap.from(e))
+        .where((e) => e is Map)
+        .map((e) => _JsonMap.from(e as Map))
         .toList();
     if (!context.mounted) return null;
     if (items.isEmpty) {
@@ -1595,8 +1597,8 @@ class InventoryScreen extends StatefulWidget {
     final db = await DbHelper.instance.database;
     await _ensureInventoryTablesDb(db);
     final items = (await DbHelper.instance.getItems())
-        .whereType()
-        .map((e) => _JsonMap.from(e))
+        .where((e) => e is Map)
+        .map((e) => _JsonMap.from(e as Map))
         .toList();
     if (!context.mounted) return false;
     if (items.isEmpty) {
@@ -1876,6 +1878,7 @@ class InventoryScreenState extends State<InventoryScreen> {
       }
     });
   }
+
   Future<void> reload() => _loadAll();
   Future<void> openAddItem({String? initialBarcode}) =>
       _openItemDialog(initialBarcode: initialBarcode);
@@ -2046,7 +2049,6 @@ class InventoryScreenState extends State<InventoryScreen> {
       }
     });
   }
-
   static Future<void> _loadPdfFontsIfAvailable() async {
     if (_pdfFontsChecked) return;
     _pdfFontsChecked = true;
