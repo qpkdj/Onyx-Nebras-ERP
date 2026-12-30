@@ -86,6 +86,127 @@ String _sanitizeAsciiPrefix(String raw, {String fallback = 'SN'}) {
   return cleaned.length > 10 ? cleaned.substring(0, 10) : cleaned;
 }
 
+double _parseDoubleSafe(String raw, {double fallback = 0.0}) {
+  final cleaned = raw.trim().replaceAll(',', '.');
+  if (cleaned.isEmpty) return fallback;
+  return double.tryParse(cleaned) ?? fallback;
+}
+
+int _parseIntSafe(String raw, {int fallback = 0}) {
+  final cleaned = raw.trim();
+  if (cleaned.isEmpty) return fallback;
+  return int.tryParse(cleaned) ?? fallback;
+}
+
+double _parseAnyDouble(dynamic value) {
+  if (value == null) return 0.0;
+  if (value is num) return value.toDouble();
+  return double.tryParse('$value'.trim()) ?? 0.0;
+}
+
+String _dlgItemName(_JsonMap item) {
+  final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
+  return name.isEmpty ? 'صنف' : name;
+}
+
+String _dlgItemCode(_JsonMap item) {
+  return '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
+}
+
+String _dlgItemSerial(_JsonMap item) {
+  return '${item['serial_number'] ?? item['serial'] ?? item['imei'] ?? ''}'
+      .trim();
+}
+
+String _dlgItemCategory(_JsonMap item) {
+  final cat =
+      '${item['category'] ?? item['group_name'] ?? item['cat'] ?? ''}'.trim();
+  return cat.isEmpty ? 'عام' : cat;
+}
+
+String _dlgItemUnit(_JsonMap item) {
+  final unit = '${item['unit'] ?? ''}'.trim();
+  return unit.isEmpty ? 'حبة' : unit;
+}
+
+String _dlgItemWarehouse(_JsonMap item) {
+  final wh = '${item['warehouse'] ?? item['warehouse_name'] ?? ''}'.trim();
+  return wh.isEmpty ? 'المستودع الرئيسي' : wh;
+}
+
+double _dlgItemCost(_JsonMap item) {
+  final raw = item['cost_price'] ??
+      item['buy_price'] ??
+      item['purchase_price'] ??
+      item['cost'];
+  if (raw is num) return raw.toDouble();
+  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
+}
+
+double _dlgItemSale(_JsonMap item) {
+  final raw = item['sale_price'] ?? item['price'] ?? item['unit_price'];
+  if (raw is num) return raw.toDouble();
+  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
+}
+
+double _dlgItemQty(_JsonMap item) {
+  final raw = item['qty'] ?? item['quantity'] ?? item['stock'];
+  if (raw is num) return raw.toDouble();
+  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
+}
+
+double _dlgItemMinQty(_JsonMap item) {
+  final raw = item['min_qty'] ?? item['reorder_level'];
+  if (raw == null) return 15.0;
+  final val = raw is num
+      ? raw.toDouble()
+      : (double.tryParse('$raw'.trim()) ?? 15.0);
+  return val <= 0 ? 15.0 : val;
+}
+
+int _findItemIndex(List<_JsonMap> items, _JsonMap target) {
+  final targetId = target['id'];
+  final targetCode = _dlgItemCode(target).toLowerCase();
+  final targetName = _dlgItemName(target).toLowerCase();
+  return items.indexWhere((it) {
+    if (targetId != null && it['id'] != null) {
+      return it['id'] == targetId;
+    }
+    if (targetCode.isNotEmpty &&
+        _dlgItemCode(it).toLowerCase() == targetCode) {
+      return true;
+    }
+    return _dlgItemName(it).toLowerCase() == targetName;
+  });
+}
+
+String _safeAsciiBarcodeOf(_JsonMap item) {
+  final raw = _dlgItemCode(item);
+  if (raw.isNotEmpty && _code128TextRegex.hasMatch(raw)) return raw;
+  final id = item['id'];
+  if (id != null) return 'ITEM-$id';
+  final hash = _dlgItemName(item).hashCode.abs().toString();
+  return 'ITEM-${hash.length > 6 ? hash.substring(0, 6) : hash}';
+}
+
+bool _serialBelongsToItemOf(_JsonMap serialRow, _JsonMap item) {
+  final itemId = item['id'];
+  final sItemId = serialRow['item_id'];
+  if (itemId != null && sItemId != null && itemId == sItemId) {
+    return true;
+  }
+  final itemCode = _dlgItemCode(item).toLowerCase();
+  final sCode = '${serialRow['item_barcode'] ?? ''}'.trim().toLowerCase();
+  if (itemCode.isNotEmpty && sCode.isNotEmpty && itemCode == sCode) {
+    return true;
+  }
+  if (itemId == null && itemCode.isEmpty) {
+    return '${serialRow['item_name'] ?? ''}'.trim().toLowerCase() ==
+        _dlgItemName(item).toLowerCase();
+  }
+  return false;
+}
+
 bool _itemMatchesWarehouseStock(_JsonMap wsRow, _JsonMap item) {
   final itemId = item['id'];
   final rItemId = wsRow['item_id'];
@@ -420,6 +541,294 @@ MapEntry<String, Object>? _resolveItemWhereKey(
   return null;
 }
 
+Future<void> _addColumnIfMissingDb(
+  DatabaseExecutor db,
+  _ColumnSet cols,
+  String table,
+  String colName,
+  String definition,
+) async {
+  if (cols.contains(colName)) return;
+  try {
+    await db.execute('ALTER TABLE $table ADD COLUMN $colName $definition');
+    cols.add(colName);
+  } catch (_) {
+    // تجاهل إن أُضيف العمود بالفعل
+  }
+}
+
+Future<void> _ensureInventoryTablesDb(DatabaseExecutor db) async {
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      barcode TEXT DEFAULT '',
+      serial_number TEXT DEFAULT '',
+      category TEXT DEFAULT 'عام',
+      unit TEXT DEFAULT 'حبة',
+      cost_price REAL NOT NULL DEFAULT 0,
+      sale_price REAL NOT NULL DEFAULT 0,
+      qty REAL NOT NULL DEFAULT 0,
+      min_qty REAL NOT NULL DEFAULT 15,
+      warehouse TEXT DEFAULT 'المستودع الرئيسي'
+    )
+  ''');
+
+  final itemCols = await _readTableColumns(db, 'items');
+  if (itemCols.isNotEmpty) {
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'barcode',
+      "TEXT DEFAULT ''",
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'serial_number',
+      "TEXT DEFAULT ''",
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'category',
+      "TEXT DEFAULT 'عام'",
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'unit',
+      "TEXT DEFAULT 'حبة'",
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'cost_price',
+      'REAL NOT NULL DEFAULT 0',
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'min_qty',
+      'REAL NOT NULL DEFAULT 15',
+    );
+    await _addColumnIfMissingDb(
+      db,
+      itemCols,
+      'items',
+      'warehouse',
+      "TEXT DEFAULT 'المستودع الرئيسي'",
+    );
+  }
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS item_serials (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id INTEGER,
+      item_barcode TEXT DEFAULT '',
+      item_name TEXT NOT NULL,
+      serial_no TEXT UNIQUE NOT NULL,
+      warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
+      status TEXT DEFAULT 'متاح',
+      note TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS warehouses (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT UNIQUE NOT NULL,
+      location TEXT DEFAULT '',
+      manager TEXT DEFAULT '',
+      phone TEXT DEFAULT '',
+      notes TEXT DEFAULT '',
+      created_at TEXT NOT NULL
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS warehouse_stock (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      item_id INTEGER,
+      item_barcode TEXT DEFAULT '',
+      item_name TEXT NOT NULL,
+      warehouse_name TEXT NOT NULL,
+      qty REAL NOT NULL DEFAULT 0,
+      updated_at TEXT NOT NULL
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS stock_adjustments (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref_no TEXT NOT NULL,
+      item_id INTEGER,
+      item_name TEXT NOT NULL,
+      warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
+      adj_type TEXT NOT NULL,
+      old_qty REAL NOT NULL DEFAULT 0,
+      change_qty REAL NOT NULL DEFAULT 0,
+      new_qty REAL NOT NULL DEFAULT 0,
+      reason TEXT DEFAULT '',
+      date TEXT NOT NULL
+    )
+  ''');
+
+  await db.execute('''
+    CREATE TABLE IF NOT EXISTS stock_transfers (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      ref_no TEXT NOT NULL,
+      item_id INTEGER,
+      item_name TEXT NOT NULL,
+      from_warehouse TEXT NOT NULL,
+      to_warehouse TEXT NOT NULL,
+      qty REAL NOT NULL DEFAULT 0,
+      note TEXT DEFAULT '',
+      date TEXT NOT NULL
+    )
+  ''');
+
+  await _ensureLabelPrefsTable(db);
+
+  final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
+  final count = countRes.isEmpty
+      ? 0
+      : ((_JsonMap.from(countRes.first)['c'] as num?)?.toInt() ?? 0);
+
+  if (count == 0) {
+    final _SqlRow mainWh = {
+      'name': 'المستودع الرئيسي',
+      'location': 'الفرع الرئيسي',
+      'manager': 'أمين المخزن',
+      'phone': '',
+      'notes': 'المستودع الافتراضي للنظام',
+      'created_at': _formatDateTimeNow(),
+    };
+    await db.insert(
+      'warehouses',
+      mainWh,
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
+  }
+
+  final wsCountRes = await db.rawQuery(
+    'SELECT COUNT(*) as c FROM warehouse_stock',
+  );
+  final wsCount = wsCountRes.isEmpty
+      ? 0
+      : ((_JsonMap.from(wsCountRes.first)['c'] as num?)?.toInt() ?? 0);
+
+  if (wsCount == 0 && itemCols.isNotEmpty) {
+    final nameCol = _pickColumn(itemCols, ['name', 'item_name']);
+    final codeCol = _pickColumn(itemCols, ['barcode', 'code', 'sku']);
+    final qtyCol = _pickColumn(itemCols, ['qty', 'quantity', 'stock']);
+    final whCol = _pickColumn(itemCols, ['warehouse', 'warehouse_name']);
+    if (nameCol.isNotEmpty && qtyCol.isNotEmpty) {
+      final existingItems = await db.query('items');
+      for (final raw in existingItems) {
+        final it = _JsonMap.from(raw);
+        final name = '${it[nameCol] ?? 'صنف'}'.trim();
+        final bc = codeCol.isNotEmpty ? '${it[codeCol] ?? ''}'.trim() : '';
+        final wh = whCol.isNotEmpty ? '${it[whCol] ?? ''}'.trim() : '';
+        final qty = _parseAnyDouble(it[qtyCol]);
+        await _upsertWarehouseStockQtyDb(
+          db,
+          itemId: itemCols.contains('id') ? it['id'] : null,
+          itemBarcode: bc,
+          itemName: name.isEmpty ? 'صنف' : name,
+          warehouseName: wh.isEmpty ? 'المستودع الرئيسي' : wh,
+          qty: qty,
+        );
+      }
+    }
+  }
+}
+
+Future<List<String>> _loadWarehouseNamesDb(DatabaseExecutor db) async {
+  final rows = await db.query('warehouses', orderBy: 'id ASC');
+  final List<String> names = [];
+  for (final r in rows) {
+    final n = '${r['name'] ?? ''}'.trim();
+    if (n.isNotEmpty && !names.contains(n)) {
+      names.add(n);
+    }
+  }
+  if (names.isEmpty) {
+    names.add('المستودع الرئيسي');
+  }
+  return names;
+}
+
+Future<String?> _generateBarcodeForSingleItemDb(
+  _JsonMap item, {
+  bool ean13 = false,
+}) async {
+  final db = await DbHelper.instance.database;
+  String? generatedCode;
+  await db.transaction((txn) async {
+    final cols = await _readTableColumns(txn, 'items');
+    final codeCol = _pickColumn(cols, ['barcode', 'code', 'sku']);
+    final nameCol = _pickColumn(cols, ['name', 'item_name']);
+    if (codeCol.isEmpty) {
+      throw StateError('عمود الباركود غير موجود في جدول الأصناف.');
+    }
+    final whereEntry = _resolveItemWhereKey(
+      cols,
+      item,
+      nameCol: nameCol,
+      codeCol: codeCol,
+    );
+    if (whereEntry == null) {
+      throw StateError('تعذر تحديد مفتاح الصنف لتوليد الباركود.');
+    }
+    final newCode = await _generateUniqueBarcodeDb(txn, ean13: ean13);
+    final affected = await txn.update(
+      'items',
+      {codeCol: newCode},
+      where: '${whereEntry.key} = ?',
+      whereArgs: [whereEntry.value],
+    );
+    if (affected > 0) {
+      generatedCode = newCode;
+      if (cols.contains('id') && item['id'] != null) {
+        await txn.update(
+          'warehouse_stock',
+          {'item_barcode': newCode},
+          where: 'item_id = ?',
+          whereArgs: [item['id']],
+        );
+        await txn.update(
+          'item_serials',
+          {'item_barcode': newCode},
+          where: 'item_id = ?',
+          whereArgs: [item['id']],
+        );
+      } else {
+        await txn.update(
+          'warehouse_stock',
+          {'item_barcode': newCode},
+          where: 'LOWER(item_name) = LOWER(?)',
+          whereArgs: [_dlgItemName(item)],
+        );
+        await txn.update(
+          'item_serials',
+          {'item_barcode': newCode},
+          where: 'LOWER(item_name) = LOWER(?)',
+          whereArgs: [_dlgItemName(item)],
+        );
+      }
+    }
+  });
+  return generatedCode;
+}
+
 class _LabelPreset {
   final String id;
   final String label;
@@ -668,14 +1077,682 @@ class _SerialPrintRequest {
   });
 }
 
-class InventoryScreen extends StatefulWidget {
-  const InventoryScreen({super.key});
+class InventoryScanMatch {
+  final Map<String, dynamic> item;
+  final String? matchedSerial;
+  final String scannedCode;
 
-  @override
-  State<InventoryScreen> createState() => _InventoryScreenState();
+  const InventoryScanMatch({
+    required this.item,
+    required this.scannedCode,
+    this.matchedSerial,
+  });
 }
 
-class _InventoryScreenState extends State<InventoryScreen> {
+enum InventoryInitialAction {
+  none,
+  addItem,
+  scanBarcode,
+  printBarcode,
+  labelSettings,
+  generateMissingBarcodes,
+  batchSerials,
+  singleSerial,
+  addWarehouse,
+  adjustment,
+  transfer,
+  printReport,
+}
+
+class InventoryScreen extends StatefulWidget {
+  final int initialTab;
+  final String initialStockFilter;
+  final String initialSerialStatusFilter;
+  final String initialQuery;
+  final String? initialBarcodeForNewItem;
+  final InventoryInitialAction initialAction;
+  final ValueChanged<String>? onLabelConfigChanged;
+
+  const InventoryScreen({
+    super.key,
+    this.initialTab = 0,
+    this.initialStockFilter = 'الكل',
+    this.initialSerialStatusFilter = 'الكل',
+    this.initialQuery = '',
+    this.initialBarcodeForNewItem,
+    this.initialAction = InventoryInitialAction.none,
+    this.onLabelConfigChanged,
+  });
+
+  static Future<String?> scanBarcode(BuildContext context) {
+    return BarcodeScannerSheet.scan(context);
+  }
+
+  static Future<String> getSavedLabelSummary() async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final cfg = await _loadLabelPrintConfigDb(db);
+    return cfg.displaySummary;
+  }
+
+  static Future<InventoryScanMatch?> findItemByCodeOrSerial(
+    String rawCode,
+  ) async {
+    final code = rawCode.trim();
+    if (code.isEmpty) return null;
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final cols = await _readTableColumns(db, 'items');
+    final lowerCode = code.toLowerCase();
+
+    final candidateCols = <String>[
+      'barcode',
+      'code',
+      'sku',
+      'serial_number',
+      'serial',
+      'imei',
+    ].where(cols.contains).toList();
+
+    for (final col in candidateCols) {
+      final rows = await db.query(
+        'items',
+        where: 'LOWER(TRIM($col)) = ?',
+        whereArgs: [lowerCode],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        final item = _JsonMap.from(rows.first);
+        final isSerialCol =
+            col == 'serial_number' || col == 'serial' || col == 'imei';
+        return InventoryScanMatch(
+          item: item,
+          scannedCode: code,
+          matchedSerial: isSerialCol ? code : null,
+        );
+      }
+    }
+
+    final sRows = await db.query(
+      'item_serials',
+      where: 'LOWER(TRIM(serial_no)) = ?',
+      whereArgs: [lowerCode],
+      limit: 1,
+    );
+    if (sRows.isNotEmpty) {
+      final sr = _JsonMap.from(sRows.first);
+      final sn = '${sr['serial_no'] ?? code}'.trim();
+      final sItemId = sr['item_id'];
+      if (cols.contains('id') && sItemId != null) {
+        final rows = await db.query(
+          'items',
+          where: 'id = ?',
+          whereArgs: [sItemId],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          return InventoryScanMatch(
+            item: _JsonMap.from(rows.first),
+            scannedCode: code,
+            matchedSerial: sn,
+          );
+        }
+      }
+      final sBarcode = '${sr['item_barcode'] ?? ''}'.trim().toLowerCase();
+      if (sBarcode.isNotEmpty && cols.contains('barcode')) {
+        final rows = await db.query(
+          'items',
+          where: 'LOWER(TRIM(barcode)) = ?',
+          whereArgs: [sBarcode],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          return InventoryScanMatch(
+            item: _JsonMap.from(rows.first),
+            scannedCode: code,
+            matchedSerial: sn,
+          );
+        }
+      }
+      final sName = '${sr['item_name'] ?? ''}'.trim().toLowerCase();
+      final nameCol = _pickColumn(cols, ['name', 'item_name']);
+      if (sName.isNotEmpty && nameCol.isNotEmpty) {
+        final rows = await db.query(
+          'items',
+          where: 'LOWER(TRIM($nameCol)) = ?',
+          whereArgs: [sName],
+          limit: 1,
+        );
+        if (rows.isNotEmpty) {
+          return InventoryScanMatch(
+            item: _JsonMap.from(rows.first),
+            scannedCode: code,
+            matchedSerial: sn,
+          );
+        }
+      }
+    }
+    return null;
+  }
+
+  static Future<String?> openLabelSettings(BuildContext context) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final current = await _loadLabelPrintConfigDb(db);
+    if (!context.mounted) return null;
+
+    final req = await showDialog<_SerialPrintRequest>(
+      context: context,
+      builder: (ctx) => _SerialLabelPrintDialog(
+        title: 'إعداد مقاس ملصق الباركود',
+        confirmLabel: 'حفظ المقاس',
+        labelCount: 0,
+        initialConfig: current,
+        defaultSaveAsDefault: true,
+      ),
+    );
+    if (req == null) return null;
+    await _saveLabelPrintConfigDb(db, req.config);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.primaryTeal,
+          content: Text(
+            'تم حفظ مقاس الملصق الافتراضي: ${req.config.displaySummary}',
+          ),
+        ),
+      );
+    }
+    return req.config.displaySummary;
+  }
+
+  static Future<void> printItemBarcode(
+    BuildContext context,
+    Map<String, dynamic> item, {
+    ValueChanged<String>? onLabelConfigChanged,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final savedConfig = await _loadLabelPrintConfigDb(db);
+    final rawSerials = await db.query('item_serials', orderBy: 'id DESC');
+    final itemSerials = rawSerials
+        .map((r) => _JsonMap.from(r))
+        .where((s) => _serialBelongsToItemOf(s, item))
+        .map((s) => '${s['serial_no'] ?? ''}'.trim())
+        .where((sn) => sn.isNotEmpty && _code128TextRegex.hasMatch(sn))
+        .toList();
+    if (!context.mounted) return;
+
+    final req = await showDialog<_BarcodePrintRequest>(
+      context: context,
+      builder: (ctx) => _BarcodePrintDialog(
+        itemName: _dlgItemName(item),
+        barcodeValue: _safeAsciiBarcodeOf(item),
+        itemSerial: _dlgItemSerial(item),
+        availableSerials: itemSerials,
+        initialConfig: savedConfig,
+      ),
+    );
+    if (req == null) return;
+
+    if (req.saveAsDefault) {
+      await _saveLabelPrintConfigDb(db, req.config);
+      onLabelConfigChanged?.call(req.config.displaySummary);
+    }
+
+    try {
+      if (req.printSerials && req.serials.isNotEmpty) {
+        await InventoryScreenState._printSerialLabelsPdfCore(
+          req.serials
+              .map((sn) => <String, dynamic>{
+                    'serial_no': sn,
+                    'item_name': _dlgItemName(item),
+                    'item_barcode': _safeAsciiBarcodeOf(item),
+                    'price': _dlgItemSale(item),
+                  })
+              .toList(),
+          fileTag: _safeAsciiBarcodeOf(item),
+          config: req.config,
+        );
+      } else {
+        await InventoryScreenState._printBarcodeLabelsPdfCore(
+          item,
+          req.count,
+          includeItemSerial: req.includeItemSerial,
+          config: req.config,
+        );
+      }
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر طباعة ملصقات الباركود: $e'),
+        ),
+      );
+    }
+  }
+
+  static Future<void> printSerialLabels(
+    BuildContext context,
+    List> serialEntries, {
+    String fileTag = 'serials',
+    ValueChanged<String>? onLabelConfigChanged,
+  }) async {
+    final validEntries = serialEntries.where((e) {
+      final sn = '${e['serial_no'] ?? ''}'.trim();
+      return sn.isNotEmpty && _code128TextRegex.hasMatch(sn);
+    }).take(200).toList();
+
+    if (validEntries.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('لا توجد أرقام تسلسلية صالحة للطباعة (ASCII).'),
+        ),
+      );
+      return;
+    }
+
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final savedConfig = await _loadLabelPrintConfigDb(db);
+    if (!context.mounted) return;
+
+    final req = await showDialog<_SerialPrintRequest>(
+      context: context,
+      builder: (ctx) => _SerialLabelPrintDialog(
+        title: 'طباعة ملصقات الأرقام التسلسلية',
+        confirmLabel: 'طباعة',
+        labelCount: validEntries.length,
+        initialConfig: savedConfig,
+      ),
+    );
+    if (req == null) return;
+
+    if (req.saveAsDefault) {
+      await _saveLabelPrintConfigDb(db, req.config);
+      onLabelConfigChanged?.call(req.config.displaySummary);
+    }
+
+    try {
+      await InventoryScreenState._printSerialLabelsPdfCore(
+        validEntries,
+        fileTag: fileTag,
+        config: req.config,
+      );
+    } catch (e) {
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر طباعة ملصقات الأرقام التسلسلية: $e'),
+        ),
+      );
+    }
+  }
+
+  static Future<void> openBarcodePrintPicker(
+    BuildContext context, {
+    ValueChanged<String>? onLabelConfigChanged,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final rawItems = await DbHelper.instance.getItems();
+    final items =
+        rawItems.whereType().map((e) => _JsonMap.from(e)).toList();
+    if (!context.mounted) return;
+    if (items.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('لا توجد أصناف مسجلة لطباعة باركودها.'),
+        ),
+      );
+      return;
+    }
+
+    final initialSummary = (await _loadLabelPrintConfigDb(db)).displaySummary;
+    if (!context.mounted) return;
+
+    final picked = await showModalBottomSheet<_JsonMap>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _InventoryItemPickerSheet(
+        title: 'اختر صنفاً لطباعة الباركود',
+        items: items,
+        initialLabelSummary: initialSummary,
+        getLabelSummary: getSavedLabelSummary,
+        onOpenLabelSettings: () async {
+          if (!ctx.mounted) return;
+          final updated = await openLabelSettings(ctx);
+          if (updated != null) onLabelConfigChanged?.call(updated);
+        },
+      ),
+    );
+
+    if (picked == null || !context.mounted) return;
+    await printItemBarcode(
+      context,
+      picked,
+      onLabelConfigChanged: onLabelConfigChanged,
+    );
+  }
+
+  static Future<bool> openItemForm(
+    BuildContext context, {
+    Map<String, dynamic>? existing,
+    String? initialBarcode,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final warehouses = await _loadWarehouseNamesDb(db);
+    if (!context.mounted) return false;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _ItemFormDialog(
+        existing: existing,
+        warehouses: warehouses,
+        initialBarcode: initialBarcode,
+      ),
+    );
+    return saved == true;
+  }
+
+  static Future<bool> openQuickAdjustment(
+    BuildContext context, {
+    Map<String, dynamic>? initialItem,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final items = (await DbHelper.instance.getItems())
+        .whereType()
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return false;
+    if (items.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أضف صنفاً واحداً على الأقل قبل تنفيذ تسوية جردية.'),
+        ),
+      );
+      return false;
+    }
+    final warehouses = await _loadWarehouseNamesDb(db);
+    final ws = (await db.query('warehouse_stock'))
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return false;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _AdjustmentFormDialog(
+        items: items,
+        warehouses: warehouses,
+        warehouseStocks: ws,
+        initialItem: initialItem,
+      ),
+    );
+    return saved == true;
+  }
+
+  static Future<bool> openQuickTransfer(
+    BuildContext context, {
+    Map<String, dynamic>? initialItem,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final items = (await DbHelper.instance.getItems())
+        .whereType()
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    final warehouses = await _loadWarehouseNamesDb(db);
+    if (!context.mounted) return false;
+    if (items.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أضف أصنافاً أولاً قبل تنفيذ تحويل مخزني.'),
+        ),
+      );
+      return false;
+    }
+    if (warehouses.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text(
+            'أضف مستودعاً ثانياً على الأقل لإتمام التحويل بين المستودعات.',
+          ),
+        ),
+      );
+      return false;
+    }
+    final ws = (await db.query('warehouse_stock'))
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return false;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _TransferFormDialog(
+        items: items,
+        warehouses: warehouses,
+        warehouseStocks: ws,
+        initialItem: initialItem,
+      ),
+    );
+    return saved == true;
+  }
+
+  static Future<int?> openQuickBatchSerials(
+    BuildContext context, {
+    Map<String, dynamic>? initialItem,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final items = (await DbHelper.instance.getItems())
+        .whereType()
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return null;
+    if (items.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text(
+            'أضف صنفاً واحداً على الأقل قبل توليد الأرقام التسلسلية.',
+          ),
+        ),
+      );
+      return null;
+    }
+    final warehouses = await _loadWarehouseNamesDb(db);
+    final serials = (await db.query('item_serials'))
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return null;
+    return showDialog<int>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _BatchSerialGeneratorDialog(
+        items: items,
+        warehouses: warehouses,
+        initialItem: initialItem,
+        existingSerialsCountOf: (it) =>
+            serials.where((s) => _serialBelongsToItemOf(s, it)).length,
+      ),
+    );
+  }
+
+  static Future<bool> openQuickSingleSerial(
+    BuildContext context, {
+    Map<String, dynamic>? initialItem,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    final items = (await DbHelper.instance.getItems())
+        .whereType()
+        .map((e) => _JsonMap.from(e))
+        .toList();
+    if (!context.mounted) return false;
+    if (items.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أضف صنفاً واحداً على الأقل أولاً.'),
+        ),
+      );
+      return false;
+    }
+    final warehouses = await _loadWarehouseNamesDb(db);
+    if (!context.mounted) return false;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _AddSingleSerialDialog(
+        items: items,
+        warehouses: warehouses,
+        initialItem: initialItem,
+      ),
+    );
+    return saved == true;
+  }
+
+  static Future<bool> openQuickWarehouseForm(
+    BuildContext context, {
+    Map<String, dynamic>? existing,
+  }) async {
+    final db = await DbHelper.instance.database;
+    await _ensureInventoryTablesDb(db);
+    if (!context.mounted) return false;
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (ctx) => _WarehouseFormDialog(existing: existing),
+    );
+    return saved == true;
+  }
+
+  static Future<void> scanAndHandleBarcode(
+    BuildContext context, {
+    ValueChanged<String>? onLabelConfigChanged,
+  }) async {
+    final code = await scanBarcode(context);
+    if (!context.mounted || code == null || code.trim().isEmpty) return;
+    final cleanCode = code.trim();
+    final match = await findItemByCodeOrSerial(cleanCode);
+    if (!context.mounted) return;
+
+    if (match == null) {
+      final decision = await _showBarcodeNotFoundDialog(context, cleanCode);
+      if (!context.mounted || decision == null) return;
+      if (decision == 'copy') {
+        await Clipboard.setData(ClipboardData(text: cleanCode));
+        if (!context.mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: AppTheme.primaryTeal,
+            content: Text('تم نسخ الرمز: $cleanCode'),
+          ),
+        );
+      } else if (decision == 'add') {
+        await openItemForm(context, initialBarcode: cleanCode);
+      }
+      return;
+    }
+
+    final action = await _showItemQuickActionsModal(
+      context,
+      item: match.item,
+      matchedSerial: match.matchedSerial,
+      canLocateInTable: false,
+    );
+    if (!context.mounted || action == null) return;
+
+    switch (action) {
+      case 'print':
+        await printItemBarcode(
+          context,
+          match.item,
+          onLabelConfigChanged: onLabelConfigChanged,
+        );
+        break;
+      case 'print_serial':
+        if (match.matchedSerial != null) {
+          await printSerialLabels(
+            context,
+            [
+              {
+                'serial_no': match.matchedSerial,
+                'item_name': _dlgItemName(match.item),
+                'item_barcode': _safeAsciiBarcodeOf(match.item),
+                'price': _dlgItemSale(match.item),
+              },
+            ],
+            fileTag: match.matchedSerial!,
+            onLabelConfigChanged: onLabelConfigChanged,
+          );
+        }
+        break;
+      case 'edit':
+        await openItemForm(context, existing: match.item);
+        break;
+      case 'batch_sn':
+        await openQuickBatchSerials(context, initialItem: match.item);
+        break;
+      case 'single_sn':
+        await openQuickSingleSerial(context, initialItem: match.item);
+        break;
+      case 'adjust':
+        await openQuickAdjustment(context, initialItem: match.item);
+        break;
+      case 'transfer':
+        await openQuickTransfer(context, initialItem: match.item);
+        break;
+      case 'generate_code':
+        try {
+          final newCode = await _generateBarcodeForSingleItemDb(match.item);
+          if (!context.mounted || newCode == null) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: AppTheme.primaryTeal,
+              content: Text('تم توليد وحفظ الباركود: $newCode'),
+            ),
+          );
+        } catch (e) {
+          if (!context.mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: AppTheme.dangerRed,
+              content: Text('تعذر توليد الباركود: $e'),
+            ),
+          );
+        }
+        break;
+      case 'copy_code':
+        final bc = _dlgItemCode(match.item);
+        if (bc.isNotEmpty) {
+          await Clipboard.setData(ClipboardData(text: bc));
+          if (!context.mounted) return;
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              backgroundColor: AppTheme.primaryTeal,
+              content: Text('تم نسخ الباركود: $bc'),
+            ),
+          );
+        }
+        break;
+    }
+  }
+
+  @override
+  State<InventoryScreen> createState() => InventoryScreenState();
+}
+class InventoryScreenState extends State<InventoryScreen> {
   final _searchCtrl = TextEditingController();
   final _serialSearchCtrl = TextEditingController();
 
@@ -687,6 +1764,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
   // 0: الأصناف، 1: المستودعات، 2: التسويات، 3: التحويلات، 4: الأرقام التسلسلية
   int _activeTab = 0;
   bool _loading = true;
+  bool _initialActionHandled = false;
   String _itemQuery = '';
   String _stockFilter = 'الكل';
   String _serialQuery = '';
@@ -715,10 +1793,59 @@ class _InventoryScreenState extends State<InventoryScreen> {
     'مرتجع',
   ];
 
+  String get labelConfigSummary => _labelConfig.displaySummary;
+
   @override
   void initState() {
     super.initState();
+    _activeTab = widget.initialTab.clamp(0, 4).toInt();
+    if (_stockFilters.contains(widget.initialStockFilter)) {
+      _stockFilter = widget.initialStockFilter;
+    }
+    if (_serialStatusFilters.contains(widget.initialSerialStatusFilter)) {
+      _serialStatusFilter = widget.initialSerialStatusFilter;
+    }
+    final q = widget.initialQuery.trim();
+    if (q.isNotEmpty) {
+      if (_activeTab == 4) {
+        _serialQuery = q;
+        _serialSearchCtrl.text = q;
+      } else {
+        _itemQuery = q;
+        _searchCtrl.text = q;
+      }
+    }
     _loadAll();
+  }
+
+  @override
+  void didUpdateWidget(covariant InventoryScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.initialTab != widget.initialTab ||
+        oldWidget.initialStockFilter != widget.initialStockFilter ||
+        oldWidget.initialSerialStatusFilter !=
+            widget.initialSerialStatusFilter ||
+        oldWidget.initialQuery != widget.initialQuery) {
+      setState(() {
+        _activeTab = widget.initialTab.clamp(0, 4).toInt();
+        if (_stockFilters.contains(widget.initialStockFilter)) {
+          _stockFilter = widget.initialStockFilter;
+        }
+        if (_serialStatusFilters.contains(widget.initialSerialStatusFilter)) {
+          _serialStatusFilter = widget.initialSerialStatusFilter;
+        }
+        if (oldWidget.initialQuery != widget.initialQuery) {
+          final q = widget.initialQuery.trim();
+          if (_activeTab == 4) {
+            _serialQuery = q;
+            _serialSearchCtrl.text = q;
+          } else {
+            _itemQuery = q;
+            _searchCtrl.text = q;
+          }
+        }
+      });
+    }
   }
 
   @override
@@ -726,6 +1853,198 @@ class _InventoryScreenState extends State<InventoryScreen> {
     _searchCtrl.dispose();
     _serialSearchCtrl.dispose();
     super.dispose();
+  }
+
+  // ---- واجهات التحكم المباشرة لربط ItemsHubScreen ----
+  void selectTab(int tab, {String? stockFilter, String? query}) {
+    final safeTab = tab.clamp(0, 4).toInt();
+    setState(() {
+      _activeTab = safeTab;
+      if (stockFilter != null && _stockFilters.contains(stockFilter)) {
+        _stockFilter = stockFilter;
+      }
+      if (query != null) {
+        final trimmed = query.trim();
+        if (safeTab == 4) {
+          _serialQuery = trimmed;
+          _serialSearchCtrl.text = trimmed;
+        } else {
+          _itemQuery = trimmed;
+          _searchCtrl.text = trimmed;
+        }
+      }
+    });
+  }
+
+  Future<void> reload() => _loadAll();
+  Future<void> openAddItem({String? initialBarcode}) =>
+      _openItemDialog(initialBarcode: initialBarcode);
+  Future<void> openEditItem(_JsonMap item) => _openItemDialog(existing: item);
+  Future<void> openBarcodePrintForItem(_JsonMap item) =>
+      _promptAndPrintBarcode(item);
+  Future<void> openLabelSettings() => _openLabelSettingsDialog();
+  Future<void> openBatchSerials({_JsonMap? initialItem}) =>
+      _openBatchSerialDialog(initialItem: initialItem);
+  Future<void> openSingleSerial({_JsonMap? initialItem}) =>
+      _openSingleSerialDialog(initialItem: initialItem);
+  Future<void> openWarehouseForm({_JsonMap? existing}) =>
+      _openWarehouseDialog(existing: existing);
+  Future<void> openAdjustment({_JsonMap? initialItem}) =>
+      _openAdjustmentDialog(initialItem: initialItem);
+  Future<void> openTransfer({_JsonMap? initialItem}) =>
+      _openTransferDialog(initialItem: initialItem);
+  Future<void> generateMissingBarcodes() =>
+      _generateMissingBarcodesForAllItems();
+  Future<void> printInventoryReport() => _printInventoryReportPdf();
+
+  Future<void> openBarcodePrintPicker() async {
+    if (_items.isEmpty) {
+      _showSnack('لا توجد أصناف مسجلة لطباعة باركودها.', isError: true);
+      return;
+    }
+    final picked = await showModalBottomSheet<_JsonMap>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => _InventoryItemPickerSheet(
+        title: 'اختر صنفاً لطباعة الباركود',
+        items: _items,
+        initialLabelSummary: _labelConfig.displaySummary,
+        getLabelSummary: () async => _labelConfig.displaySummary,
+        onOpenLabelSettings: _openLabelSettingsDialog,
+      ),
+    );
+    if (picked == null || !mounted) return;
+    await _promptAndPrintBarcode(picked);
+  }
+
+  Future<void> scanAndHandleBarcode() async {
+    final code = await BarcodeScannerSheet.scan(context);
+    if (!mounted || code == null || code.trim().isEmpty) return;
+    final cleanCode = code.trim();
+    final match = await InventoryScreen.findItemByCodeOrSerial(cleanCode);
+    if (!mounted) return;
+
+    if (match == null) {
+      final decision = await _showBarcodeNotFoundDialog(context, cleanCode);
+      if (!mounted || decision == null) return;
+      if (decision == 'copy') {
+        await Clipboard.setData(ClipboardData(text: cleanCode));
+        _showSnack('تم نسخ الرمز: $cleanCode');
+      } else if (decision == 'add') {
+        await _openItemDialog(initialBarcode: cleanCode);
+      }
+      return;
+    }
+
+    final action = await _showItemQuickActionsModal(
+      context,
+      item: match.item,
+      matchedSerial: match.matchedSerial,
+      canLocateInTable: true,
+    );
+    if (!mounted || action == null) return;
+
+    switch (action) {
+      case 'print':
+        await _promptAndPrintBarcode(match.item);
+        break;
+      case 'print_serial':
+        if (match.matchedSerial != null) {
+          await _promptAndPrintSerials(
+            [
+              {
+                'serial_no': match.matchedSerial,
+                'item_name': _itemName(match.item),
+                'item_barcode': _safeAsciiBarcode(match.item),
+                'price': _itemSalePrice(match.item),
+              },
+            ],
+            fileTag: match.matchedSerial!,
+          );
+        }
+        break;
+      case 'edit':
+        await _openItemDialog(existing: match.item);
+        break;
+      case 'batch_sn':
+        await _openBatchSerialDialog(initialItem: match.item);
+        break;
+      case 'single_sn':
+        await _openSingleSerialDialog(initialItem: match.item);
+        break;
+      case 'adjust':
+        await _openAdjustmentDialog(initialItem: match.item);
+        break;
+      case 'transfer':
+        await _openTransferDialog(initialItem: match.item);
+        break;
+      case 'generate_code':
+        await _generateBarcodeForSingleItem(match.item);
+        break;
+      case 'copy_code':
+        final bc = _itemCode(match.item);
+        if (bc.isNotEmpty) {
+          await Clipboard.setData(ClipboardData(text: bc));
+          _showSnack('تم نسخ الباركود: $bc');
+        }
+        break;
+      case 'locate':
+        if (match.matchedSerial != null) {
+          selectTab(4, query: match.matchedSerial);
+        } else {
+          selectTab(0, stockFilter: 'الكل', query: cleanCode);
+        }
+        break;
+    }
+  }
+
+  void _runInitialActionIfNeeded() {
+    if (_initialActionHandled ||
+        widget.initialAction == InventoryInitialAction.none) {
+      return;
+    }
+    _initialActionHandled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      switch (widget.initialAction) {
+        case InventoryInitialAction.none:
+          break;
+        case InventoryInitialAction.addItem:
+          openAddItem(initialBarcode: widget.initialBarcodeForNewItem);
+          break;
+        case InventoryInitialAction.scanBarcode:
+          scanAndHandleBarcode();
+          break;
+        case InventoryInitialAction.printBarcode:
+          openBarcodePrintPicker();
+          break;
+        case InventoryInitialAction.labelSettings:
+          openLabelSettings();
+          break;
+        case InventoryInitialAction.generateMissingBarcodes:
+          generateMissingBarcodes();
+          break;
+        case InventoryInitialAction.batchSerials:
+          openBatchSerials();
+          break;
+        case InventoryInitialAction.singleSerial:
+          openSingleSerial();
+          break;
+        case InventoryInitialAction.addWarehouse:
+          openWarehouseForm();
+          break;
+        case InventoryInitialAction.adjustment:
+          openAdjustment();
+          break;
+        case InventoryInitialAction.transfer:
+          openTransfer();
+          break;
+        case InventoryInitialAction.printReport:
+          printInventoryReport();
+          break;
+      }
+    });
   }
 
   static Future<void> _loadPdfFontsIfAvailable() async {
@@ -762,6 +2081,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return pw.Barcode.code128();
   }
 
+  static String _pdfSafeTextStatic(String raw, String fallback) {
+    final cleaned = raw.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
+    return cleaned.isEmpty ? fallback : cleaned;
+  }
+
   _JsonMap _toMap(dynamic raw) {
     if (raw is Map) {
       return _JsonMap.from(raw);
@@ -769,100 +2093,23 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return {};
   }
 
-  double _toDouble(dynamic value) {
-    if (value == null) return 0.0;
-    if (value is num) return value.toDouble();
-    return double.tryParse('$value'.trim()) ?? 0.0;
-  }
-
+  double _toDouble(dynamic value) => _parseAnyDouble(value);
   String _formatQty(double qty) => _formatQtyValue(qty);
-
-  String _itemName(_JsonMap item) {
-    final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
-    return name.isEmpty ? 'صنف' : name;
-  }
-
-  String _itemCode(_JsonMap item) {
-    return '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
-  }
-
-  String _itemSerial(_JsonMap item) {
-    return '${item['serial_number'] ?? item['serial'] ?? item['imei'] ?? ''}'
-        .trim();
-  }
-
-  String _itemCategory(_JsonMap item) {
-    final cat =
-        '${item['category'] ?? item['group_name'] ?? item['cat'] ?? ''}'.trim();
-    return cat.isEmpty ? 'عام' : cat;
-  }
-
-  String _itemUnit(_JsonMap item) {
-    final unit = '${item['unit'] ?? ''}'.trim();
-    return unit.isEmpty ? 'حبة' : unit;
-  }
-
-  String _itemWarehouse(_JsonMap item) {
-    final wh = '${item['warehouse'] ?? item['warehouse_name'] ?? ''}'.trim();
-    return wh.isEmpty ? 'المستودع الرئيسي' : wh;
-  }
-
-  double _itemCost(_JsonMap item) {
-    final raw = item['cost_price'] ??
-        item['buy_price'] ??
-        item['purchase_price'] ??
-        item['cost'];
-    return _toDouble(raw);
-  }
-
-  double _itemSalePrice(_JsonMap item) {
-    final raw = item['sale_price'] ?? item['price'] ?? item['unit_price'];
-    return _toDouble(raw);
-  }
-
-  double _itemQty(_JsonMap item) {
-    final raw = item['qty'] ?? item['quantity'] ?? item['stock'];
-    return _toDouble(raw);
-  }
-
-  double _itemMinQty(_JsonMap item) {
-    final raw = item['min_qty'] ?? item['reorder_level'];
-    if (raw == null) return 15.0;
-    final val = _toDouble(raw);
-    return val <= 0 ? 15.0 : val;
-  }
-
-  String _safeAsciiBarcode(_JsonMap item) {
-    final raw = _itemCode(item);
-    if (raw.isNotEmpty && _code128TextRegex.hasMatch(raw)) return raw;
-    final id = item['id'];
-    if (id != null) return 'ITEM-$id';
-    final hash = _itemName(item).hashCode.abs().toString();
-    return 'ITEM-${hash.length > 6 ? hash.substring(0, 6) : hash}';
-  }
-
-  String _pdfSafeText(String raw, String fallback) {
-    final cleaned = raw.replaceAll(RegExp(r'[^\x20-\x7E]'), '').trim();
-    return cleaned.isEmpty ? fallback : cleaned;
-  }
-
-  bool _serialBelongsToItem(_JsonMap serialRow, _JsonMap item) {
-    final itemId = item['id'];
-    final sItemId = serialRow['item_id'];
-    if (itemId != null && sItemId != null && itemId == sItemId) {
-      return true;
-    }
-    final itemCode = _itemCode(item).toLowerCase();
-    final sCode = '${serialRow['item_barcode'] ?? ''}'.trim().toLowerCase();
-    if (itemCode.isNotEmpty && sCode.isNotEmpty && itemCode == sCode) {
-      return true;
-    }
-    if (itemId == null && itemCode.isEmpty) {
-      return '${serialRow['item_name'] ?? ''}'.trim().toLowerCase() ==
-          _itemName(item).toLowerCase();
-    }
-    return false;
-  }
+  String _itemName(_JsonMap item) => _dlgItemName(item);
+  String _itemCode(_JsonMap item) => _dlgItemCode(item);
+  String _itemSerial(_JsonMap item) => _dlgItemSerial(item);
+  String _itemCategory(_JsonMap item) => _dlgItemCategory(item);
+  String _itemUnit(_JsonMap item) => _dlgItemUnit(item);
+  String _itemWarehouse(_JsonMap item) => _dlgItemWarehouse(item);
+  double _itemCost(_JsonMap item) => _dlgItemCost(item);
+  double _itemSalePrice(_JsonMap item) => _dlgItemSale(item);
+  double _itemQty(_JsonMap item) => _dlgItemQty(item);
+  double _itemMinQty(_JsonMap item) => _dlgItemMinQty(item);
+  String _safeAsciiBarcode(_JsonMap item) => _safeAsciiBarcodeOf(item);
+  String _pdfSafeText(String raw, String fallback) =>
+      _pdfSafeTextStatic(raw, fallback);
+  bool _serialBelongsToItem(_JsonMap serialRow, _JsonMap item) =>
+      _serialBelongsToItemOf(serialRow, item);
 
   List<_JsonMap> _serialsForItem(_JsonMap item) {
     return _serials.where((s) => _serialBelongsToItem(s, item)).toList();
@@ -883,215 +2130,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
     return _itemWarehouse(item);
   }
 
-  Future<void> _addColumnIfMissing(
-    DatabaseExecutor db,
-    _ColumnSet cols,
-    String table,
-    String colName,
-    String definition,
-  ) async {
-    if (cols.contains(colName)) return;
-    try {
-      await db.execute('ALTER TABLE $table ADD COLUMN $colName $definition');
-      cols.add(colName);
-    } catch (_) {
-      // تجاهل إن أُضيف العمود بالفعل
-    }
-  }
-
-  Future<void> _ensureInventoryTables(DatabaseExecutor db) async {
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS items (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT NOT NULL,
-        barcode TEXT DEFAULT '',
-        serial_number TEXT DEFAULT '',
-        category TEXT DEFAULT 'عام',
-        unit TEXT DEFAULT 'حبة',
-        cost_price REAL NOT NULL DEFAULT 0,
-        sale_price REAL NOT NULL DEFAULT 0,
-        qty REAL NOT NULL DEFAULT 0,
-        min_qty REAL NOT NULL DEFAULT 15,
-        warehouse TEXT DEFAULT 'المستودع الرئيسي'
-      )
-    ''');
-
-    final itemCols = await _readTableColumns(db, 'items');
-    if (itemCols.isNotEmpty) {
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'barcode',
-        "TEXT DEFAULT ''",
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'serial_number',
-        "TEXT DEFAULT ''",
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'category',
-        "TEXT DEFAULT 'عام'",
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'unit',
-        "TEXT DEFAULT 'حبة'",
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'cost_price',
-        'REAL NOT NULL DEFAULT 0',
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'min_qty',
-        'REAL NOT NULL DEFAULT 15',
-      );
-      await _addColumnIfMissing(
-        db,
-        itemCols,
-        'items',
-        'warehouse',
-        "TEXT DEFAULT 'المستودع الرئيسي'",
-      );
-    }
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS item_serials (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        item_id INTEGER,
-        item_barcode TEXT DEFAULT '',
-        item_name TEXT NOT NULL,
-        serial_no TEXT UNIQUE NOT NULL,
-        warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
-        status TEXT DEFAULT 'متاح',
-        note TEXT DEFAULT '',
-        created_at TEXT NOT NULL
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS warehouses (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name TEXT UNIQUE NOT NULL,
-        location TEXT DEFAULT '',
-        manager TEXT DEFAULT '',
-        phone TEXT DEFAULT '',
-        notes TEXT DEFAULT '',
-        created_at TEXT NOT NULL
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS warehouse_stock (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        item_id INTEGER,
-        item_barcode TEXT DEFAULT '',
-        item_name TEXT NOT NULL,
-        warehouse_name TEXT NOT NULL,
-        qty REAL NOT NULL DEFAULT 0,
-        updated_at TEXT NOT NULL
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS stock_adjustments (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ref_no TEXT NOT NULL,
-        item_id INTEGER,
-        item_name TEXT NOT NULL,
-        warehouse_name TEXT DEFAULT 'المستودع الرئيسي',
-        adj_type TEXT NOT NULL,
-        old_qty REAL NOT NULL DEFAULT 0,
-        change_qty REAL NOT NULL DEFAULT 0,
-        new_qty REAL NOT NULL DEFAULT 0,
-        reason TEXT DEFAULT '',
-        date TEXT NOT NULL
-      )
-    ''');
-
-    await db.execute('''
-      CREATE TABLE IF NOT EXISTS stock_transfers (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        ref_no TEXT NOT NULL,
-        item_id INTEGER,
-        item_name TEXT NOT NULL,
-        from_warehouse TEXT NOT NULL,
-        to_warehouse TEXT NOT NULL,
-        qty REAL NOT NULL DEFAULT 0,
-        note TEXT DEFAULT '',
-        date TEXT NOT NULL
-      )
-    ''');
-
-    await _ensureLabelPrefsTable(db);
-
-    final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
-    final count = countRes.isEmpty
-        ? 0
-        : ((_toMap(countRes.first)['c'] as num?)?.toInt() ?? 0);
-
-    if (count == 0) {
-      final _SqlRow mainWh = {
-        'name': 'المستودع الرئيسي',
-        'location': 'الفرع الرئيسي',
-        'manager': 'أمين المخزن',
-        'phone': '',
-        'notes': 'المستودع الافتراضي للنظام',
-        'created_at': _formatDateTimeNow(),
-      };
-      await db.insert(
-        'warehouses',
-        mainWh,
-        conflictAlgorithm: ConflictAlgorithm.ignore,
-      );
-    }
-
-    final wsCountRes = await db.rawQuery(
-      'SELECT COUNT(*) as c FROM warehouse_stock',
-    );
-    final wsCount = wsCountRes.isEmpty
-        ? 0
-        : ((_toMap(wsCountRes.first)['c'] as num?)?.toInt() ?? 0);
-
-    if (wsCount == 0 && itemCols.isNotEmpty) {
-      final nameCol = _pickColumn(itemCols, ['name', 'item_name']);
-      final codeCol = _pickColumn(itemCols, ['barcode', 'code', 'sku']);
-      final qtyCol = _pickColumn(itemCols, ['qty', 'quantity', 'stock']);
-      final whCol = _pickColumn(itemCols, ['warehouse', 'warehouse_name']);
-      if (nameCol.isNotEmpty && qtyCol.isNotEmpty) {
-        final existingItems = await db.query('items');
-        for (final raw in existingItems) {
-          final it = _toMap(raw);
-          final name = '${it[nameCol] ?? 'صنف'}'.trim();
-          final bc = codeCol.isNotEmpty ? '${it[codeCol] ?? ''}'.trim() : '';
-          final wh = whCol.isNotEmpty ? '${it[whCol] ?? ''}'.trim() : '';
-          final qty = _toDouble(it[qtyCol]);
-          await _upsertWarehouseStockQtyDb(
-            db,
-            itemId: itemCols.contains('id') ? it['id'] : null,
-            itemBarcode: bc,
-            itemName: name.isEmpty ? 'صنف' : name,
-            warehouseName: wh.isEmpty ? 'المستودع الرئيسي' : wh,
-            qty: qty,
-          );
-        }
-      }
-    }
-  }
+  Future<void> _ensureInventoryTables(DatabaseExecutor db) =>
+      _ensureInventoryTablesDb(db);
 
   Future<void> _loadAll() async {
     try {
@@ -1124,6 +2164,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
         _labelConfig = savedLabelConfig;
         _loading = false;
       });
+      widget.onLabelConfigChanged?.call(savedLabelConfig.displaySummary);
+      _runInitialActionIfNeeded();
     } catch (e) {
       if (!mounted) return;
       setState(() => _loading = false);
@@ -1140,6 +2182,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     } else {
       _labelConfig = config;
     }
+    widget.onLabelConfigChanged?.call(config.displaySummary);
     if (!saveAsDefault) return;
     try {
       final db = await DbHelper.instance.database;
@@ -1243,6 +2286,18 @@ class _InventoryScreenState extends State<InventoryScreen> {
     }).toList();
   }
 
+  Future<void> _generateBarcodeForSingleItem(_JsonMap item) async {
+    try {
+      final newCode = await _generateBarcodeForSingleItemDb(item);
+      await _loadAll();
+      if (newCode != null) {
+        _showSnack('تم توليد وحفظ الباركود: $newCode');
+      }
+    } catch (e) {
+      _showSnack('تعذر توليد الباركود: $e', isError: true);
+    }
+  }
+
   Future<void> _generateMissingBarcodesForAllItems() async {
     final missing = _items.where((it) => _itemCode(it).isEmpty).toList();
     if (missing.isEmpty) {
@@ -1322,9 +2377,21 @@ class _InventoryScreenState extends State<InventoryScreen> {
                 where: 'item_id = ?',
                 whereArgs: [it['id']],
               );
+              await txn.update(
+                'item_serials',
+                {'item_barcode': newCode},
+                where: 'item_id = ?',
+                whereArgs: [it['id']],
+              );
             } else {
               await txn.update(
                 'warehouse_stock',
+                {'item_barcode': newCode},
+                where: 'LOWER(item_name) = LOWER(?)',
+                whereArgs: [_itemName(it)],
+              );
+              await txn.update(
+                'item_serials',
                 {'item_barcode': newCode},
                 where: 'LOWER(item_name) = LOWER(?)',
                 whereArgs: [_itemName(it)],
@@ -1342,13 +2409,17 @@ class _InventoryScreenState extends State<InventoryScreen> {
     }
   }
 
-  Future<void> _openItemDialog({_JsonMap? existing}) async {
+  Future<void> _openItemDialog({
+    _JsonMap? existing,
+    String? initialBarcode,
+  }) async {
     final saved = await showDialog<bool>(
       context: context,
       barrierDismissible: false,
       builder: (ctx) => _ItemFormDialog(
         existing: existing,
         warehouses: _warehouseNames,
+        initialBarcode: initialBarcode,
       ),
     );
     if (saved == true) {
@@ -1627,7 +2698,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     }
   }
 
-  Future<void> _openAdjustmentDialog() async {
+  Future<void> _openAdjustmentDialog({_JsonMap? initialItem}) async {
     if (_items.isEmpty) {
       _showSnack(
         'أضف صنفاً واحداً على الأقل قبل تنفيذ تسوية جردية',
@@ -1642,6 +2713,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         items: _items,
         warehouses: _warehouseNames,
         warehouseStocks: _warehouseStocks,
+        initialItem: initialItem,
       ),
     );
     if (saved == true) {
@@ -1692,7 +2764,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     }
   }
 
-  Future<void> _openTransferDialog() async {
+  Future<void> _openTransferDialog({_JsonMap? initialItem}) async {
     if (_items.isEmpty) {
       _showSnack('أضف أصنافاً أولاً قبل تنفيذ تحويل مخزني', isError: true);
       return;
@@ -1711,6 +2783,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
         items: _items,
         warehouses: _warehouseNames,
         warehouseStocks: _warehouseStocks,
+        initialItem: initialItem,
       ),
     );
     if (saved == true) {
@@ -1758,7 +2831,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
       _showSnack('تعذر حذف السجل: $e', isError: true);
     }
   }
-    Future<void> _openLabelSettingsDialog() async {
+
+  Future<void> _openLabelSettingsDialog() async {
     final req = await showDialog<_SerialPrintRequest>(
       context: context,
       builder: (ctx) => _SerialLabelPrintDialog(
@@ -1852,7 +2926,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 
-  pw.Widget _buildSingleLabelWidget(
+  static pw.Widget _buildSingleLabelWidget(
     _LabelPrintItem item, {
     required _LabelPrintConfig config,
     required bool hasArabicFont,
@@ -2025,8 +3099,8 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
 
     final double padH = (compact ? 1.5 : 2.2) * PdfPageFormat.mm;
-    final double padV = (veryShort ? 0.7 : (compact ? 1.0 : 1.8)) *
-        PdfPageFormat.mm;
+    final double padV =
+        (veryShort ? 0.7 : (compact ? 1.0 : 1.8)) * PdfPageFormat.mm;
 
     return pw.Container(
       padding: pw.EdgeInsets.symmetric(horizontal: padH, vertical: padV),
@@ -2040,7 +3114,7 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 
-  Future<void> _printLabelItemsPdf({
+  static Future<void> _printLabelItemsPdf({
     required List<_LabelPrintItem> items,
     required _LabelPrintConfig config,
     required String fileName,
@@ -2142,6 +3216,86 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 
+  static Future<void> _printBarcodeLabelsPdfCore(
+    _JsonMap item,
+    int count, {
+    bool includeItemSerial = false,
+    required _LabelPrintConfig config,
+  }) async {
+    await _loadPdfFontsIfAvailable();
+    final hasArabicFont = (_pdfRegularFont ?? _pdfBoldFont) != null;
+    final safeCount = count.clamp(1, 100).toInt();
+    final code = _safeAsciiBarcodeOf(item);
+    final rawName = _dlgItemName(item);
+    final labelName = hasArabicFont
+        ? rawName
+        : _pdfSafeTextStatic(rawName, 'Item #${item['id'] ?? code}');
+    final price = _dlgItemSale(item);
+    final sn = _dlgItemSerial(item);
+    final showSn =
+        includeItemSerial && sn.isNotEmpty && _code128TextRegex.hasMatch(sn);
+
+    final items = List.generate(
+      safeCount,
+      (_) => _LabelPrintItem(
+        itemName: labelName,
+        barcodeData: code,
+        sku: code,
+        price: price,
+        serialLine: showSn ? sn : '',
+        isSerialLabel: false,
+      ),
+    );
+
+    await _printLabelItemsPdf(
+      items: items,
+      config: config,
+      fileName: 'barcode_$code.pdf',
+    );
+  }
+
+  static Future<void> _printSerialLabelsPdfCore(
+    List<_JsonMap> serialEntries, {
+    String fileTag = 'serials',
+    required _LabelPrintConfig config,
+  }) async {
+    final validEntries = serialEntries.where((e) {
+      final sn = '${e['serial_no'] ?? ''}'.trim();
+      return sn.isNotEmpty && _code128TextRegex.hasMatch(sn);
+    }).take(200).toList();
+
+    if (validEntries.isEmpty) {
+      throw StateError('لا توجد أرقام تسلسلية صالحة للطباعة (ASCII).');
+    }
+
+    await _loadPdfFontsIfAvailable();
+    final hasArabicFont = (_pdfRegularFont ?? _pdfBoldFont) != null;
+
+    final items = validEntries.map((entry) {
+      final sn = '${entry['serial_no'] ?? ''}'.trim();
+      final rawName = '${entry['item_name'] ?? 'Item'}'.trim();
+      final labelName =
+          hasArabicFont ? rawName : _pdfSafeTextStatic(rawName, 'Item');
+      final itemCode = '${entry['item_barcode'] ?? ''}'.trim();
+      final price = _parseAnyDouble(entry['price']);
+      return _LabelPrintItem(
+        itemName: labelName,
+        barcodeData: sn,
+        sku: itemCode,
+        price: price,
+        serialLine: sn,
+        isSerialLabel: true,
+      );
+    }).toList();
+
+    final safeTag = _sanitizeAsciiPrefix(fileTag, fallback: 'SERIALS');
+    await _printLabelItemsPdf(
+      items: items,
+      config: config,
+      fileName: 'serial_labels_$safeTag.pdf',
+    );
+  }
+
   Future<void> _printBarcodeLabelsPdf(
     _JsonMap item,
     int count, {
@@ -2149,35 +3303,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
     _LabelPrintConfig? config,
   }) async {
     try {
-      await _loadPdfFontsIfAvailable();
-      final hasArabicFont = (_pdfRegularFont ?? _pdfBoldFont) != null;
-      final safeCount = count.clamp(1, 100).toInt();
-      final code = _safeAsciiBarcode(item);
-      final rawName = _itemName(item);
-      final labelName = hasArabicFont
-          ? rawName
-          : _pdfSafeText(rawName, 'Item #${item['id'] ?? code}');
-      final price = _itemSalePrice(item);
-      final sn = _itemSerial(item);
-      final showSn =
-          includeItemSerial && sn.isNotEmpty && _code128TextRegex.hasMatch(sn);
-
-      final items = List.generate(
-        safeCount,
-        (_) => _LabelPrintItem(
-          itemName: labelName,
-          barcodeData: code,
-          sku: code,
-          price: price,
-          serialLine: showSn ? sn : '',
-          isSerialLabel: false,
-        ),
-      );
-
-      await _printLabelItemsPdf(
-        items: items,
+      await _printBarcodeLabelsPdfCore(
+        item,
+        count,
+        includeItemSerial: includeItemSerial,
         config: config ?? _labelConfig,
-        fileName: 'barcode_$code.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة ملصقات الباركود: $e', isError: true);
@@ -2189,42 +3319,11 @@ class _InventoryScreenState extends State<InventoryScreen> {
     String fileTag = 'serials',
     _LabelPrintConfig? config,
   }) async {
-    final validEntries = serialEntries.where((e) {
-      final sn = '${e['serial_no'] ?? ''}'.trim();
-      return sn.isNotEmpty && _code128TextRegex.hasMatch(sn);
-    }).take(200).toList();
-
-    if (validEntries.isEmpty) {
-      _showSnack('لا توجد أرقام تسلسلية صالحة للطباعة (ASCII).', isError: true);
-      return;
-    }
-
     try {
-      await _loadPdfFontsIfAvailable();
-      final hasArabicFont = (_pdfRegularFont ?? _pdfBoldFont) != null;
-
-      final items = validEntries.map((entry) {
-        final sn = '${entry['serial_no'] ?? ''}'.trim();
-        final rawName = '${entry['item_name'] ?? 'Item'}'.trim();
-        final labelName =
-            hasArabicFont ? rawName : _pdfSafeText(rawName, 'Item');
-        final itemCode = '${entry['item_barcode'] ?? ''}'.trim();
-        final price = _toDouble(entry['price']);
-        return _LabelPrintItem(
-          itemName: labelName,
-          barcodeData: sn,
-          sku: itemCode,
-          price: price,
-          serialLine: sn,
-          isSerialLabel: true,
-        );
-      }).toList();
-
-      final safeTag = _sanitizeAsciiPrefix(fileTag, fallback: 'SERIALS');
-      await _printLabelItemsPdf(
-        items: items,
+      await _printSerialLabelsPdfCore(
+        serialEntries,
+        fileTag: fileTag,
         config: config ?? _labelConfig,
-        fileName: 'serial_labels_$safeTag.pdf',
       );
     } catch (e) {
       _showSnack('تعذر طباعة ملصقات الأرقام التسلسلية: $e', isError: true);
@@ -2630,6 +3729,17 @@ class _InventoryScreenState extends State<InventoryScreen> {
             spacing: 8,
             runSpacing: 8,
             children: [
+              OutlinedButton.icon(
+                onPressed: scanAndHandleBarcode,
+                icon: const Icon(Icons.qr_code_scanner_rounded, size: 17),
+                label: const Text('مسح بالكاميرا'),
+              ),
+              if (_activeTab == 0 || _activeTab == 4)
+                OutlinedButton.icon(
+                  onPressed: openBarcodePrintPicker,
+                  icon: const Icon(Icons.qr_code_2_rounded, size: 17),
+                  label: const Text('طباعة باركود'),
+                ),
               if (_activeTab == 0 || _activeTab == 4)
                 OutlinedButton.icon(
                   onPressed: _openLabelSettingsDialog,
@@ -2805,10 +3915,13 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           tooltip: 'تصوير / مسح الباركود',
                           onPressed: () async {
                             final code = await BarcodeScannerSheet.scan(context);
-                            if (code != null && code.trim().isNotEmpty) {
-                              _searchCtrl.text = code.trim();
-                              setState(() => _itemQuery = code.trim());
+                            if (!mounted ||
+                                code == null ||
+                                code.trim().isEmpty) {
+                              return;
                             }
+                            _searchCtrl.text = code.trim();
+                            setState(() => _itemQuery = code.trim());
                           },
                           icon: const Icon(Icons.qr_code_scanner_rounded),
                         ),
@@ -3036,6 +4149,60 @@ class _InventoryScreenState extends State<InventoryScreen> {
                                   color: AppTheme.dangerRed,
                                 ),
                               ),
+                              PopupMenuButton<String>(
+                                tooltip: 'المزيد من الخيارات',
+                                icon: Icon(
+                                  Icons.more_vert_rounded,
+                                  size: 20,
+                                  color: mutedColor,
+                                ),
+                                onSelected: (val) {
+                                  switch (val) {
+                                    case 'single_sn':
+                                      _openSingleSerialDialog(initialItem: it);
+                                      break;
+                                    case 'adjust':
+                                      _openAdjustmentDialog(initialItem: it);
+                                      break;
+                                    case 'transfer':
+                                      _openTransferDialog(initialItem: it);
+                                      break;
+                                    case 'generate_code':
+                                      _generateBarcodeForSingleItem(it);
+                                      break;
+                                    case 'copy_code':
+                                      Clipboard.setData(
+                                        ClipboardData(text: code),
+                                      );
+                                      _showSnack('تم نسخ الباركود: $code');
+                                      break;
+                                  }
+                                },
+                                itemBuilder: (_) => [
+                                  const PopupMenuItem(
+                                    value: 'single_sn',
+                                    child: Text('إضافة رقم تسلسلي / IMEI مفرد'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'adjust',
+                                    child: Text('تسوية جردية لهذا الصنف'),
+                                  ),
+                                  const PopupMenuItem(
+                                    value: 'transfer',
+                                    child: Text('تحويل مخزني لهذا الصنف'),
+                                  ),
+                                  if (code.isEmpty)
+                                    const PopupMenuItem(
+                                      value: 'generate_code',
+                                      child: Text('توليد باركود للصنف'),
+                                    )
+                                  else
+                                    const PopupMenuItem(
+                                      value: 'copy_code',
+                                      child: Text('نسخ الباركود'),
+                                    ),
+                                ],
+                              ),
                             ],
                           ),
                         ],
@@ -3161,10 +4328,13 @@ class _InventoryScreenState extends State<InventoryScreen> {
                           tooltip: 'تصوير / مسح S/N أو IMEI',
                           onPressed: () async {
                             final code = await BarcodeScannerSheet.scan(context);
-                            if (code != null && code.trim().isNotEmpty) {
-                              _serialSearchCtrl.text = code.trim();
-                              setState(() => _serialQuery = code.trim());
+                            if (!mounted ||
+                                code == null ||
+                                code.trim().isEmpty) {
+                              return;
                             }
+                            _serialSearchCtrl.text = code.trim();
+                            setState(() => _serialQuery = code.trim());
                           },
                           icon: const Icon(Icons.qr_code_scanner_rounded),
                         ),
@@ -3973,88 +5143,1301 @@ class _InventoryScreenState extends State<InventoryScreen> {
     );
   }
 }
-double _parseDoubleSafe(String raw, {double fallback = 0.0}) {
-  final cleaned = raw.trim().replaceAll(',', '.');
-  if (cleaned.isEmpty) return fallback;
-  return double.tryParse(cleaned) ?? fallback;
+Future<String?> _showBarcodeNotFoundDialog(
+  BuildContext context,
+  String cleanCode,
+) {
+  return showDialog<String>(
+    context: context,
+    builder: (ctx) => Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.qr_code_2_rounded, color: AppTheme.accentGold),
+            SizedBox(width: 8),
+            Expanded(child: Text('الرمز غير مسجل')),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('لم يتم العثور على صنف أو رقم تسلسلي مطابق للرمز:'),
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+              decoration: BoxDecoration(
+                color: _tint(AppTheme.primaryTeal, 0.1),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: _tint(AppTheme.primaryTeal, 0.35)),
+              ),
+              child: Directionality(
+                textDirection: TextDirection.ltr,
+                child: SelectableText(
+                  cleanCode,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.w800,
+                    fontSize: 14,
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(),
+            child: const Text('إغلاق'),
+          ),
+          OutlinedButton.icon(
+            onPressed: () => Navigator.of(ctx).pop('copy'),
+            icon: const Icon(Icons.copy_rounded, size: 17),
+            label: const Text('نسخ الرمز'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(ctx).pop('add'),
+            icon: const Icon(Icons.add_rounded, size: 18),
+            label: const Text('إضافة صنف جديد'),
+          ),
+        ],
+      ),
+    ),
+  );
 }
 
-int _parseIntSafe(String raw, {int fallback = 0}) {
-  final cleaned = raw.trim();
-  if (cleaned.isEmpty) return fallback;
-  return int.tryParse(cleaned) ?? fallback;
+Future<String?> _showItemQuickActionsModal(
+  BuildContext context, {
+  required _JsonMap item,
+  String? matchedSerial,
+  required bool canLocateInTable,
+}) {
+  final isDark = AppTheme.isDark;
+  final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+  final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+  final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+  final name = _dlgItemName(item);
+  final code = _dlgItemCode(item);
+  final qty = _dlgItemQty(item);
+  final unit = _dlgItemUnit(item);
+  final sale = _dlgItemSale(item);
+
+  Widget actionTile(
+    String value,
+    IconData icon,
+    String label, {
+    Color? color,
+  }) {
+    final c = color ?? (isDark ? AppTheme.lightGold : AppTheme.primaryTeal);
+    return ListTile(
+      dense: true,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+      leading: Container(
+        padding: const EdgeInsets.all(7),
+        decoration: BoxDecoration(
+          color: _tint(c, 0.14),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Icon(icon, size: 18, color: c),
+      ),
+      title: Text(
+        label,
+        style: TextStyle(
+          fontSize: 13,
+          fontWeight: FontWeight.w700,
+          color: titleColor,
+        ),
+      ),
+      trailing: Icon(Icons.chevron_left_rounded, size: 18, color: mutedColor),
+      onTap: () => Navigator.of(context).pop(value),
+    );
+  }
+
+  return showModalBottomSheet<String>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (ctx) => Directionality(
+      textDirection: TextDirection.rtl,
+      child: Container(
+        constraints: BoxConstraints(
+          maxHeight: MediaQuery.of(ctx).size.height * 0.85,
+        ),
+        decoration: BoxDecoration(
+          color: isDark ? AppTheme.darkSurface : Colors.white,
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+          border: Border.all(color: borderColor),
+        ),
+        child: SafeArea(
+          top: false,
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Center(
+                  child: Container(
+                    width: 42,
+                    height: 4,
+                    margin: const EdgeInsets.only(bottom: 12),
+                    decoration: BoxDecoration(
+                      color: borderColor,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                  ),
+                ),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        name,
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.w800,
+                          color: titleColor,
+                        ),
+                      ),
+                      const SizedBox(height: 4),
+                      Text(
+                        '${code.isEmpty ? "بدون باركود" : "باركود: $code"}  •  الرصيد: ${_formatQtyValue(qty)} $unit  •  البيع: \$${sale.toStringAsFixed(2)}',
+                        style: TextStyle(fontSize: 11.5, color: mutedColor),
+                      ),
+                      if (matchedSerial != null && matchedSerial.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 3,
+                          ),
+                          decoration: BoxDecoration(
+                            color: _tint(AppTheme.brightTeal, 0.16),
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              'S/N: $matchedSerial',
+                              style: const TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.bold,
+                                color: AppTheme.brightTeal,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                if (canLocateInTable)
+                  actionTile(
+                    'locate',
+                    Icons.manage_search_rounded,
+                    'إظهار في جدول المخزن',
+                    color: AppTheme.brightTeal,
+                  ),
+                actionTile(
+                  'print',
+                  Icons.qr_code_2_rounded,
+                  'طباعة ملصقات باركود الصنف',
+                ),
+                if (matchedSerial != null && matchedSerial.isNotEmpty)
+                  actionTile(
+                    'print_serial',
+                    Icons.print_rounded,
+                    'طباعة ملصق الرقم التسلسلي ($matchedSerial)',
+                    color: AppTheme.accentGold,
+                  ),
+                actionTile('edit', Icons.edit_outlined, 'تعديل بيانات الصنف'),
+                actionTile(
+                  'batch_sn',
+                  Icons.auto_fix_high_rounded,
+                  'توليد دفعة أرقام تسلسلية',
+                  color: AppTheme.successGreen,
+                ),
+                actionTile(
+                  'single_sn',
+                  Icons.confirmation_number_outlined,
+                  'إضافة رقم تسلسلي / IMEI مفرد',
+                ),
+                actionTile(
+                  'adjust',
+                  Icons.tune_rounded,
+                  'تنفيذ تسوية جردية للصنف',
+                  color: AppTheme.accentGold,
+                ),
+                actionTile(
+                  'transfer',
+                  Icons.swap_horiz_rounded,
+                  'تحويل مخزني بين المستودعات',
+                  color: AppTheme.brightTeal,
+                ),
+                if (code.isEmpty)
+                  actionTile(
+                    'generate_code',
+                    Icons.qr_code_rounded,
+                    'توليد باركود تلقائي للصنف',
+                    color: AppTheme.successGreen,
+                  )
+                else
+                  actionTile(
+                    'copy_code',
+                    Icons.copy_rounded,
+                    'نسخ الباركود ($code)',
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
-String _dlgItemName(_JsonMap item) {
-  final name = '${item['name'] ?? item['item_name'] ?? 'صنف'}'.trim();
-  return name.isEmpty ? 'صنف' : name;
+class _InventoryItemPickerSheet extends StatefulWidget {
+  final String title;
+  final List<_JsonMap> items;
+  final String initialLabelSummary;
+  final Future<String> Function() getLabelSummary;
+  final Future<void> Function() onOpenLabelSettings;
+
+  const _InventoryItemPickerSheet({
+    required this.title,
+    required this.items,
+    required this.initialLabelSummary,
+    required this.getLabelSummary,
+    required this.onOpenLabelSettings,
+  });
+
+  @override
+  State<_InventoryItemPickerSheet> createState() =>
+      _InventoryItemPickerSheetState();
 }
 
-String _dlgItemCode(_JsonMap item) {
-  return '${item['barcode'] ?? item['code'] ?? item['sku'] ?? ''}'.trim();
+class _InventoryItemPickerSheetState extends State<_InventoryItemPickerSheet> {
+  final _searchCtrl = TextEditingController();
+  String _query = '';
+  late String _labelSummary;
+
+  @override
+  void initState() {
+    super.initState();
+    _labelSummary = widget.initialLabelSummary;
+  }
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<_JsonMap> get _filtered {
+    final q = _query.trim().toLowerCase();
+    if (q.isEmpty) return widget.items;
+    return widget.items.where((it) {
+      final hay =
+          '${_dlgItemName(it)} ${_dlgItemCode(it)} ${_dlgItemSerial(it)} ${_dlgItemCategory(it)}'
+              .toLowerCase();
+      return hay.contains(q);
+    }).toList();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final list = _filtered;
+
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: Padding(
+        padding: EdgeInsets.only(
+          bottom: MediaQuery.of(context).viewInsets.bottom,
+        ),
+        child: Container(
+          height: MediaQuery.of(context).size.height * 0.78,
+          decoration: BoxDecoration(
+            color: isDark ? AppTheme.darkSurface : Colors.white,
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+            border: Border.all(color: borderColor),
+          ),
+          child: SafeArea(
+            top: false,
+            child: Column(
+              children: [
+                Container(
+                  width: 42,
+                  height: 4,
+                  margin: const EdgeInsets.only(top: 10, bottom: 10),
+                  decoration: BoxDecoration(
+                    color: borderColor,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          widget.title,
+                          style: TextStyle(
+                            fontSize: 15.5,
+                            fontWeight: FontWeight.w800,
+                            color: titleColor,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        onPressed: () async {
+                          await widget.onOpenLabelSettings();
+                          final updated = await widget.getLabelSummary();
+                          if (!mounted) return;
+                          setState(() => _labelSummary = updated);
+                        },
+                        icon: const Icon(Icons.straighten_rounded, size: 17),
+                        label: Text(
+                          _labelSummary,
+                          style: const TextStyle(fontSize: 11.5),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+                  child: TextField(
+                    controller: _searchCtrl,
+                    onChanged: (v) => setState(() => _query = v),
+                    decoration: InputDecoration(
+                      hintText: 'ابحث باسم الصنف أو الباركود...',
+                      prefixIcon: const Icon(Icons.search_rounded),
+                      isDense: true,
+                      suffixIcon: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            tooltip: 'مسح بالكاميرا',
+                            onPressed: () async {
+                              final code =
+                                  await BarcodeScannerSheet.scan(context);
+                              if (!mounted ||
+                                  code == null ||
+                                  code.trim().isEmpty) {
+                                return;
+                              }
+                              _searchCtrl.text = code.trim();
+                              setState(() => _query = code.trim());
+                            },
+                            icon: const Icon(Icons.qr_code_scanner_rounded),
+                          ),
+                          if (_query.isNotEmpty)
+                            IconButton(
+                              onPressed: () {
+                                _searchCtrl.clear();
+                                setState(() => _query = '');
+                              },
+                              icon: const Icon(Icons.clear_rounded),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+                Divider(height: 1, color: borderColor),
+                Expanded(
+                  child: list.isEmpty
+                      ? Center(
+                          child: Text(
+                            'لا توجد أصناف مطابقة للبحث',
+                            style: TextStyle(color: mutedColor),
+                          ),
+                        )
+                      : ListView.separated(
+                          padding: const EdgeInsets.all(12),
+                          itemCount: list.length,
+                          separatorBuilder: (_, __) =>
+                              const SizedBox(height: 8),
+                          itemBuilder: (ctx, i) {
+                            final it = list[i];
+                            final name = _dlgItemName(it);
+                            final code = _dlgItemCode(it);
+                            final qty = _dlgItemQty(it);
+                            final unit = _dlgItemUnit(it);
+                            final sale = _dlgItemSale(it);
+                            return InkWell(
+                              borderRadius: BorderRadius.circular(12),
+                              onTap: () => Navigator.of(context).pop(it),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isDark
+                                      ? AppTheme.darkCanvasBg
+                                      : AppTheme.canvasBg,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: borderColor),
+                                ),
+                                child: Row(
+                                  children: [
+                                    CircleAvatar(
+                                      radius: 17,
+                                      backgroundColor:
+                                          _tint(AppTheme.primaryTeal, 0.14),
+                                      child: const Icon(
+                                        Icons.qr_code_2_rounded,
+                                        color: AppTheme.primaryTeal,
+                                        size: 18,
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            name,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 13,
+                                              fontWeight: FontWeight.bold,
+                                              color: titleColor,
+                                            ),
+                                          ),
+                                          Text(
+                                            code.isEmpty
+                                                ? 'سيُولّد رمز تلقائي عند الطباعة'
+                                                : 'باركود: $code',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 11,
+                                              color: mutedColor,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        Text(
+                                          '${_formatQtyValue(qty)} $unit',
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: titleColor,
+                                          ),
+                                        ),
+                                        Text(
+                                          '\$${sale.toStringAsFixed(2)}',
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: isDark
+                                                ? AppTheme.lightGold
+                                                : AppTheme.primaryTeal,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
-String _dlgItemSerial(_JsonMap item) {
-  return '${item['serial_number'] ?? item['serial'] ?? item['imei'] ?? ''}'
-      .trim();
+class _LabelSizeEditorSection extends StatefulWidget {
+  final _LabelPrintConfig config;
+  final ValueChanged<_LabelPrintConfig> onChanged;
+  final String previewTitle;
+  final String previewCode;
+
+  const _LabelSizeEditorSection({
+    required this.config,
+    required this.onChanged,
+    this.previewTitle = 'معاينة اسم الصنف',
+    this.previewCode = 'ONX-00001',
+  });
+
+  @override
+  State<_LabelSizeEditorSection> createState() =>
+      _LabelSizeEditorSectionState();
 }
 
-String _dlgItemCategory(_JsonMap item) {
-  final cat =
-      '${item['category'] ?? item['group_name'] ?? item['cat'] ?? ''}'.trim();
-  return cat.isEmpty ? 'عام' : cat;
+class _LabelSizeEditorSectionState extends State<_LabelSizeEditorSection> {
+  late final TextEditingController _widthCtrl;
+  late final TextEditingController _heightCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _widthCtrl =
+        TextEditingController(text: _formatMm(widget.config.widthMm));
+    _heightCtrl =
+        TextEditingController(text: _formatMm(widget.config.heightMm));
+  }
+
+  @override
+  void dispose() {
+    _widthCtrl.dispose();
+    _heightCtrl.dispose();
+    super.dispose();
+  }
+
+  void _selectPreset(_LabelPreset preset) {
+    final bool keepCustom = preset.id == 'custom' && !widget.config.isA4Grid;
+    final double w = keepCustom ? widget.config.widthMm : preset.widthMm;
+    final double h = keepCustom ? widget.config.heightMm : preset.heightMm;
+    if (!preset.isA4Grid) {
+      _widthCtrl.text = _formatMm(w);
+      _heightCtrl.text = _formatMm(h);
+    }
+    widget.onChanged(
+      widget.config.copyWith(
+        presetId: preset.id,
+        widthMm: w,
+        heightMm: h,
+        isA4Grid: preset.isA4Grid,
+        a4Columns: preset.isA4Grid ? preset.a4Columns : widget.config.a4Columns,
+        a4Rows: preset.isA4Grid ? preset.a4Rows : widget.config.a4Rows,
+      ),
+    );
+  }
+
+  void _emitCustomSize() {
+    final w = _parseDoubleSafe(_widthCtrl.text, fallback: widget.config.widthMm)
+        .clamp(25.0, 210.0)
+        .toDouble();
+    final h =
+        _parseDoubleSafe(_heightCtrl.text, fallback: widget.config.heightMm)
+            .clamp(12.0, 297.0)
+            .toDouble();
+    widget.onChanged(
+      widget.config.copyWith(
+        presetId: 'custom',
+        widthMm: w,
+        heightMm: h,
+        isA4Grid: false,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final cfg = widget.config;
+    final isDark = AppTheme.isDark;
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final aspect = cfg.isA4Grid
+        ? 2.2
+        : (cfg.widthMm / cfg.heightMm).clamp(1.1, 4.0).toDouble();
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          'مقاس الملصق / الورق',
+          style: TextStyle(
+            fontSize: 12.5,
+            fontWeight: FontWeight.bold,
+            color: titleColor,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: _kLabelPresets.map((p) {
+            final selected = cfg.presetId == p.id;
+            return ChoiceChip(
+              label: Text(p.label, style: const TextStyle(fontSize: 11)),
+              selected: selected,
+              selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+              onSelected: (_) => _selectPreset(p),
+            );
+          }).toList(),
+        ),
+        if (cfg.presetId == 'custom' && !cfg.isA4Grid) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: TextField(
+                  controller: _widthCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => _emitCustomSize(),
+                  decoration: const InputDecoration(
+                    labelText: 'العرض (مم)',
+                    helperText: '25 - 210',
+                    isDense: true,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: TextField(
+                  controller: _heightCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  onChanged: (_) => _emitCustomSize(),
+                  decoration: const InputDecoration(
+                    labelText: 'الارتفاع (مم)',
+                    helperText: '12 - 297',
+                    isDense: true,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
+        if (cfg.isA4Grid) ...[
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: DropdownButtonFormField<int>(
+                  key: ValueKey('a4_cols_${cfg.a4Columns}'),
+                  initialValue: cfg.a4Columns,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'الأعمدة في الصفحة',
+                    isDense: true,
+                  ),
+                  items: [2, 3, 4, 5]
+                      .map((c) => DropdownMenuItem(value: c, child: Text('$c')))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    widget.onChanged(cfg.copyWith(a4Columns: v));
+                  },
+                ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: DropdownButtonFormField<int>(
+                  key: ValueKey('a4_rows_${cfg.a4Rows}'),
+                  initialValue: cfg.a4Rows,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'الصفوف في الصفحة',
+                    isDense: true,
+                  ),
+                  items: [4, 5, 6, 7, 8, 9, 10, 11, 12]
+                      .map((r) => DropdownMenuItem(value: r, child: Text('$r')))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    widget.onChanged(cfg.copyWith(a4Rows: v));
+                  },
+                ),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 6),
+        CheckboxListTile(
+          value: cfg.includeHeader,
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: const Text(
+            'إظهار ترويسة النظام (ONYX NEBRAS ERP)',
+            style: TextStyle(fontSize: 12),
+          ),
+          onChanged: (v) =>
+              widget.onChanged(cfg.copyWith(includeHeader: v ?? false)),
+        ),
+        CheckboxListTile(
+          value: cfg.includeSku,
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: const Text(
+            'إظهار رمز SKU / الباركود الإضافي',
+            style: TextStyle(fontSize: 12),
+          ),
+          onChanged: (v) =>
+              widget.onChanged(cfg.copyWith(includeSku: v ?? false)),
+        ),
+        CheckboxListTile(
+          value: cfg.includePrice,
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          controlAffinity: ListTileControlAffinity.leading,
+          title: const Text(
+            'إظهار سعر البيع على الملصق',
+            style: TextStyle(fontSize: 12),
+          ),
+          onChanged: (v) =>
+              widget.onChanged(cfg.copyWith(includePrice: v ?? false)),
+        ),
+        const SizedBox(height: 6),
+        Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 260),
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg,
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: borderColor),
+            ),
+            child: Column(
+              children: [
+                Text(
+                  'معاينة تخطيطية (${cfg.displaySummary})',
+                  style: TextStyle(fontSize: 10.5, color: mutedColor),
+                ),
+                const SizedBox(height: 6),
+                AspectRatio(
+                  aspectRatio: aspect,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      borderRadius: BorderRadius.circular(4),
+                      border: Border.all(color: Colors.black54, width: 0.9),
+                    ),
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        if (cfg.includeHeader)
+                          const Text(
+                            'ONYX NEBRAS ERP',
+                            maxLines: 1,
+                            style: TextStyle(
+                              fontSize: 7,
+                              fontWeight: FontWeight.bold,
+                              color: Colors.black54,
+                            ),
+                          ),
+                        Text(
+                          widget.previewTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 8.5,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black87,
+                          ),
+                        ),
+                        Expanded(
+                          child: Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: const BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  Colors.black,
+                                  Colors.white,
+                                  Colors.black,
+                                  Colors.black,
+                                  Colors.white,
+                                  Colors.black,
+                                  Colors.white,
+                                  Colors.black,
+                                  Colors.white,
+                                  Colors.black,
+                                  Colors.black,
+                                  Colors.white,
+                                  Colors.black,
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        Text(
+                          cfg.includePrice
+                              ? '${widget.previewCode}   \$10.00'
+                              : widget.previewCode,
+                          maxLines: 1,
+                          style: const TextStyle(
+                            fontSize: 7.5,
+                            fontWeight: FontWeight.bold,
+                            color: Colors.black,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
 }
 
-String _dlgItemUnit(_JsonMap item) {
-  final unit = '${item['unit'] ?? ''}'.trim();
-  return unit.isEmpty ? 'حبة' : unit;
+class _BarcodePrintDialog extends StatefulWidget {
+  final String itemName;
+  final String barcodeValue;
+  final String itemSerial;
+  final List<String> availableSerials;
+  final _LabelPrintConfig initialConfig;
+
+  const _BarcodePrintDialog({
+    required this.itemName,
+    required this.barcodeValue,
+    required this.itemSerial,
+    required this.availableSerials,
+    required this.initialConfig,
+  });
+
+  @override
+  State<_BarcodePrintDialog> createState() => _BarcodePrintDialogState();
 }
 
-String _dlgItemWarehouse(_JsonMap item) {
-  final wh = '${item['warehouse'] ?? item['warehouse_name'] ?? ''}'.trim();
-  return wh.isEmpty ? 'المستودع الرئيسي' : wh;
+class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
+  final _countCtrl = TextEditingController(text: '1');
+  bool _printSerials = false;
+  bool _includeItemSerial = false;
+  bool _saveAsDefault = true;
+  late _LabelPrintConfig _config;
+  late final Set<String> _selectedSerials;
+
+  @override
+  void initState() {
+    super.initState();
+    _config = widget.initialConfig;
+    _includeItemSerial = widget.itemSerial.isNotEmpty;
+    _selectedSerials = widget.availableSerials.take(50).toSet();
+  }
+
+  @override
+  void dispose() {
+    _countCtrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    if (_printSerials) {
+      if (_selectedSerials.isEmpty) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: AppTheme.dangerRed,
+            content: Text('اختر رقماً تسلسلياً واحداً على الأقل للطباعة.'),
+          ),
+        );
+        return;
+      }
+      Navigator.of(context).pop(
+        _BarcodePrintRequest(
+          printSerials: true,
+          count: _selectedSerials.length,
+          includeItemSerial: false,
+          serials: widget.availableSerials
+              .where(_selectedSerials.contains)
+              .toList(),
+          config: _config,
+          saveAsDefault: _saveAsDefault,
+        ),
+      );
+      return;
+    }
+
+    final count = _parseIntSafe(_countCtrl.text, fallback: 1).clamp(1, 100);
+    Navigator.of(context).pop(
+      _BarcodePrintRequest(
+        printSerials: false,
+        count: count,
+        includeItemSerial: _includeItemSerial,
+        serials: const [],
+        config: _config,
+        saveAsDefault: _saveAsDefault,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hasSerials = widget.availableSerials.isNotEmpty;
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: const Row(
+          children: [
+            Icon(Icons.qr_code_2_rounded, color: AppTheme.primaryTeal),
+            SizedBox(width: 8),
+            Expanded(child: Text('طباعة ملصقات الباركود')),
+          ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  widget.itemName,
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 13.5,
+                  ),
+                ),
+                Directionality(
+                  textDirection: TextDirection.ltr,
+                  child: Text(
+                    widget.barcodeValue,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      color: AppTheme.textMuted,
+                    ),
+                  ),
+                ),
+                if (hasSerials) ...[
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    children: [
+                      ChoiceChip(
+                        label: const Text('باركود الصنف'),
+                        selected: !_printSerials,
+                        selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+                        onSelected: (_) =>
+                            setState(() => _printSerials = false),
+                      ),
+                      ChoiceChip(
+                        label: Text(
+                          'الأرقام التسلسلية (${widget.availableSerials.length})',
+                        ),
+                        selected: _printSerials,
+                        selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+                        onSelected: (_) => setState(() => _printSerials = true),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 10),
+                if (!_printSerials) ...[
+                  TextField(
+                    controller: _countCtrl,
+                    keyboardType: TextInputType.number,
+                    decoration: const InputDecoration(
+                      labelText: 'عدد الملصقات (1 - 100)',
+                      prefixIcon: Icon(Icons.layers_rounded),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Wrap(
+                    spacing: 6,
+                    children: [1, 5, 10, 20, 50].map((n) {
+                      return ActionChip(
+                        label: Text('$n', style: const TextStyle(fontSize: 11)),
+                        onPressed: () =>
+                            setState(() => _countCtrl.text = '$n'),
+                      );
+                    }).toList(),
+                  ),
+                  if (widget.itemSerial.isNotEmpty)
+                    CheckboxListTile(
+                      value: _includeItemSerial,
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      controlAffinity: ListTileControlAffinity.leading,
+                      title: Text(
+                        'إظهار السيريال الأساسي (${widget.itemSerial})',
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      onChanged: (v) =>
+                          setState(() => _includeItemSerial = v ?? false),
+                    ),
+                ] else ...[
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        'المحدد: ${_selectedSerials.length}',
+                        style: const TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      Wrap(
+                        spacing: 6,
+                        children: [
+                          TextButton(
+                            onPressed: () => setState(() {
+                              _selectedSerials
+                                ..clear()
+                                ..addAll(widget.availableSerials);
+                            }),
+                            child: const Text('تحديد الكل'),
+                          ),
+                          TextButton(
+                            onPressed: () =>
+                                setState(() => _selectedSerials.clear()),
+                            child: const Text('مسح'),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                  Container(
+                    constraints: const BoxConstraints(maxHeight: 150),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: AppTheme.isDark
+                            ? AppTheme.darkBorder
+                            : AppTheme.borderLight,
+                      ),
+                    ),
+                    child: ListView.builder(
+                      shrinkWrap: true,
+                      itemCount: widget.availableSerials.length,
+                      itemBuilder: (ctx, i) {
+                        final sn = widget.availableSerials[i];
+                        return CheckboxListTile(
+                          value: _selectedSerials.contains(sn),
+                          dense: true,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          title: Directionality(
+                            textDirection: TextDirection.ltr,
+                            child: Text(
+                              sn,
+                              style: const TextStyle(fontSize: 12),
+                            ),
+                          ),
+                          onChanged: (v) {
+                            setState(() {
+                              if (v == true) {
+                                _selectedSerials.add(sn);
+                              } else {
+                                _selectedSerials.remove(sn);
+                              }
+                            });
+                          },
+                        );
+                      },
+                    ),
+                  ),
+                ],
+                const Divider(height: 18),
+                _LabelSizeEditorSection(
+                  config: _config,
+                  onChanged: (next) => setState(() => _config = next),
+                  previewTitle: widget.itemName,
+                  previewCode: _printSerials && _selectedSerials.isNotEmpty
+                      ? 'S/N: ${_selectedSerials.first}'
+                      : widget.barcodeValue,
+                ),
+                CheckboxListTile(
+                  value: _saveAsDefault,
+                  dense: true,
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: const Text(
+                    'حفظ هذا المقاس كإعداد افتراضي للنظام',
+                    style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                  ),
+                  onChanged: (v) =>
+                      setState(() => _saveAsDefault = v ?? false),
+                ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: _submit,
+            icon: const Icon(Icons.print_rounded, size: 18),
+            label: Text(_printSerials ? 'طباعة السيريالات' : 'طباعة الملصقات'),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
-double _dlgItemCost(_JsonMap item) {
-  final raw = item['cost_price'] ??
-      item['buy_price'] ??
-      item['purchase_price'] ??
-      item['cost'];
-  if (raw is num) return raw.toDouble();
-  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
+class _SerialLabelPrintDialog extends StatefulWidget {
+  final String title;
+  final String confirmLabel;
+  final int labelCount;
+  final _LabelPrintConfig initialConfig;
+  final bool defaultSaveAsDefault;
+
+  const _SerialLabelPrintDialog({
+    required this.title,
+    required this.confirmLabel,
+    required this.labelCount,
+    required this.initialConfig,
+    this.defaultSaveAsDefault = false,
+  });
+
+  @override
+  State<_SerialLabelPrintDialog> createState() =>
+      _SerialLabelPrintDialogState();
 }
 
-double _dlgItemSale(_JsonMap item) {
-  final raw = item['sale_price'] ?? item['price'] ?? item['unit_price'];
-  if (raw is num) return raw.toDouble();
-  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
+class _SerialLabelPrintDialogState extends State<_SerialLabelPrintDialog> {
+  late _LabelPrintConfig _config;
+  late bool _saveAsDefault;
+
+  @override
+  void initState() {
+    super.initState();
+    _config = widget.initialConfig;
+    _saveAsDefault = widget.defaultSaveAsDefault;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: Row(
+          children: [
+            const Icon(Icons.straighten_rounded, color: AppTheme.primaryTeal),
+            const SizedBox(width: 8),
+            Expanded(child: Text(widget.title)),
+          ],
+        ),
+        content: SizedBox(
+          width: 440,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (widget.labelCount > 0) ...[
+                  Container(
+                    width: double.infinity,
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 7,
+                    ),
+                    decoration: BoxDecoration(
+                      color: _tint(AppTheme.primaryTeal, 0.1),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      'عدد الملصقات المجهزة للطباعة: ${widget.labelCount}',
+                      style: const TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                ],
+                _LabelSizeEditorSection(
+                  config: _config,
+                  onChanged: (next) => setState(() => _config = next),
+                  previewTitle: widget.labelCount > 0
+                      ? 'ملصق رقم تسلسلي'
+                      : 'معاينة اسم الصنف',
+                  previewCode: widget.labelCount > 0
+                      ? 'S/N: SN-2026-0001'
+                      : 'ONX-00001',
+                ),
+                if (!widget.defaultSaveAsDefault)
+                  CheckboxListTile(
+                    value: _saveAsDefault,
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: const Text(
+                      'حفظ هذا المقاس كإعداد افتراضي للنظام',
+                      style:
+                          TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
+                    ),
+                    onChanged: (v) =>
+                        setState(() => _saveAsDefault = v ?? false),
+                  ),
+              ],
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(context).pop(
+              _SerialPrintRequest(
+                config: _config,
+                saveAsDefault: _saveAsDefault,
+              ),
+            ),
+            icon: Icon(
+              widget.labelCount > 0 ? Icons.print_rounded : Icons.save_rounded,
+              size: 18,
+            ),
+            label: Text(widget.confirmLabel),
+          ),
+        ],
+      ),
+    );
+  }
 }
 
-double _dlgItemQty(_JsonMap item) {
-  final raw = item['qty'] ?? item['quantity'] ?? item['stock'];
-  if (raw is num) return raw.toDouble();
-  return double.tryParse('${raw ?? ''}'.trim()) ?? 0.0;
-}
-
-double _dlgItemMinQty(_JsonMap item) {
-  final raw = item['min_qty'] ?? item['reorder_level'];
-  if (raw == null) return 15.0;
-  final val = raw is num
-      ? raw.toDouble()
-      : (double.tryParse('$raw'.trim()) ?? 15.0);
-  return val <= 0 ? 15.0 : val;
-}
-
-// ---------------------------------------------------------------------------
-// 1) نافذة إضافة / تعديل الصنف
-// ---------------------------------------------------------------------------
 class _ItemFormDialog extends StatefulWidget {
   final _JsonMap? existing;
   final List<String> warehouses;
+  final String? initialBarcode;
 
   const _ItemFormDialog({
     this.existing,
     required this.warehouses,
+    this.initialBarcode,
   });
 
   @override
@@ -4063,61 +6446,55 @@ class _ItemFormDialog extends StatefulWidget {
 
 class _ItemFormDialogState extends State<_ItemFormDialog> {
   final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _barcodeCtrl;
-  late final TextEditingController _serialCtrl;
-  late final TextEditingController _catCtrl;
-  late final TextEditingController _unitCtrl;
-  late final TextEditingController _costCtrl;
-  late final TextEditingController _saleCtrl;
-  late final TextEditingController _qtyCtrl;
-  late final TextEditingController _minQtyCtrl;
+  final _nameCtrl = TextEditingController();
+  final _barcodeCtrl = TextEditingController();
+  final _serialCtrl = TextEditingController();
+  final _categoryCtrl = TextEditingController();
+  final _unitCtrl = TextEditingController();
+  final _costCtrl = TextEditingController();
+  final _saleCtrl = TextEditingController();
+  final _qtyCtrl = TextEditingController();
+  final _minQtyCtrl = TextEditingController();
 
-  late List<String> _warehouseOptions;
+  late final List<String> _warehouseOptions;
   late String _selectedWarehouse;
-  late double _initialQty;
   bool _saving = false;
   bool _generatingCode = false;
-  String? _errorMsg;
+
+  bool get _isEdit => widget.existing != null;
 
   @override
   void initState() {
     super.initState();
-    final ex = widget.existing;
-    _warehouseOptions = List<String>.from(widget.warehouses);
+    _warehouseOptions = [...widget.warehouses];
     if (_warehouseOptions.isEmpty) {
       _warehouseOptions.add('المستودع الرئيسي');
     }
 
-    final existingWh =
-        ex != null ? _dlgItemWarehouse(ex) : _warehouseOptions.first;
-    if (!_warehouseOptions.contains(existingWh)) {
-      _warehouseOptions.insert(0, existingWh);
+    final ex = widget.existing;
+    if (ex != null) {
+      _nameCtrl.text = _dlgItemName(ex);
+      _barcodeCtrl.text = _dlgItemCode(ex);
+      _serialCtrl.text = _dlgItemSerial(ex);
+      _categoryCtrl.text = _dlgItemCategory(ex);
+      _unitCtrl.text = _dlgItemUnit(ex);
+      _costCtrl.text = '${_numOrInt(_dlgItemCost(ex))}';
+      _saleCtrl.text = '${_numOrInt(_dlgItemSale(ex))}';
+      _qtyCtrl.text = _formatQtyValue(_dlgItemQty(ex));
+      _minQtyCtrl.text = _formatQtyValue(_dlgItemMinQty(ex));
+      final wh = _dlgItemWarehouse(ex);
+      if (!_warehouseOptions.contains(wh)) _warehouseOptions.add(wh);
+      _selectedWarehouse = wh;
+    } else {
+      _barcodeCtrl.text = widget.initialBarcode?.trim() ?? '';
+      _categoryCtrl.text = 'عام';
+      _unitCtrl.text = 'حبة';
+      _costCtrl.text = '0';
+      _saleCtrl.text = '0';
+      _qtyCtrl.text = '0';
+      _minQtyCtrl.text = '15';
+      _selectedWarehouse = _warehouseOptions.first;
     }
-    _selectedWarehouse = existingWh;
-    _initialQty = ex != null ? _dlgItemQty(ex) : 0.0;
-
-    _nameCtrl = TextEditingController(text: ex != null ? _dlgItemName(ex) : '');
-    _barcodeCtrl =
-        TextEditingController(text: ex != null ? _dlgItemCode(ex) : '');
-    _serialCtrl =
-        TextEditingController(text: ex != null ? _dlgItemSerial(ex) : '');
-    _catCtrl =
-        TextEditingController(text: ex != null ? _dlgItemCategory(ex) : 'عام');
-    _unitCtrl =
-        TextEditingController(text: ex != null ? _dlgItemUnit(ex) : 'حبة');
-    _costCtrl = TextEditingController(
-      text: ex != null ? _numOrInt(_dlgItemCost(ex)).toString() : '0',
-    );
-    _saleCtrl = TextEditingController(
-      text: ex != null ? _numOrInt(_dlgItemSale(ex)).toString() : '0',
-    );
-    _qtyCtrl = TextEditingController(
-      text: ex != null ? _numOrInt(_initialQty).toString() : '0',
-    );
-    _minQtyCtrl = TextEditingController(
-      text: ex != null ? _numOrInt(_dlgItemMinQty(ex)).toString() : '15',
-    );
   }
 
   @override
@@ -4125,7 +6502,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
     _nameCtrl.dispose();
     _barcodeCtrl.dispose();
     _serialCtrl.dispose();
-    _catCtrl.dispose();
+    _categoryCtrl.dispose();
     _unitCtrl.dispose();
     _costCtrl.dispose();
     _saleCtrl.dispose();
@@ -4135,62 +6512,65 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
   }
 
   Future<void> _generateCode({required bool ean13}) async {
-    setState(() {
-      _generatingCode = true;
-      _errorMsg = null;
-    });
+    setState(() => _generatingCode = true);
     try {
       final db = await DbHelper.instance.database;
       final code = await _generateUniqueBarcodeDb(db, ean13: ean13);
       if (!mounted) return;
-      setState(() {
-        _barcodeCtrl.text = code;
-        _generatingCode = false;
-      });
+      setState(() => _barcodeCtrl.text = code);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _errorMsg = 'تعذر توليد الباركود: $e';
-        _generatingCode = false;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر توليد الباركود: $e'),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _generatingCode = false);
     }
   }
 
-  Future<void> _scanTo(TextEditingController ctrl) async {
-    final code = await BarcodeScannerSheet.scan(context);
-    if (!mounted || code == null || code.trim().isEmpty) return;
-    setState(() => ctrl.text = code.trim());
-  }
-
   Future<void> _save() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    final name = _nameCtrl.text.trim();
+    String barcode = _barcodeCtrl.text.trim();
+    final serial = _serialCtrl.text.trim();
+    final category = _categoryCtrl.text.trim().isEmpty
+        ? 'عام'
+        : _categoryCtrl.text.trim();
+    final unit =
+        _unitCtrl.text.trim().isEmpty ? 'حبة' : _unitCtrl.text.trim();
+    final cost = _parseDoubleSafe(_costCtrl.text, fallback: 0.0);
+    final sale = _parseDoubleSafe(_saleCtrl.text, fallback: 0.0);
+    final qty = _parseDoubleSafe(_qtyCtrl.text, fallback: 0.0);
+    final minQtyRaw = _parseDoubleSafe(_minQtyCtrl.text, fallback: 15.0);
+    final minQty = minQtyRaw <= 0 ? 15.0 : minQtyRaw;
 
+    if (barcode.isNotEmpty && !_asciiBarcodeRegex.hasMatch(barcode)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('الباركود يجب أن يحتوي على أحرف إنجليزية وأرقام بدون مسافات.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
     try {
       final db = await DbHelper.instance.database;
-      final name = _nameCtrl.text.trim();
-      final serial = _serialCtrl.text.trim();
-      final cat = _catCtrl.text.trim().isEmpty ? 'عام' : _catCtrl.text.trim();
-      final unit =
-          _unitCtrl.text.trim().isEmpty ? 'حبة' : _unitCtrl.text.trim();
-      final cost = _parseDoubleSafe(_costCtrl.text).clamp(0.0, 1e12).toDouble();
-      final sale = _parseDoubleSafe(_saleCtrl.text).clamp(0.0, 1e12).toDouble();
-      final qty = _parseDoubleSafe(_qtyCtrl.text).clamp(0.0, 1e12).toDouble();
-      final minQty =
-          _parseDoubleSafe(_minQtyCtrl.text, fallback: 15.0) <= 0
-              ? 15.0
-              : _parseDoubleSafe(_minQtyCtrl.text, fallback: 15.0);
-
       await db.transaction((txn) async {
+        await _ensureInventoryTablesDb(txn);
+        if (barcode.isEmpty) {
+          barcode = await _generateUniqueBarcodeDb(txn, ean13: false);
+        }
+
         final cols = await _readTableColumns(txn, 'items');
         final nameCol = _pickColumn(cols, ['name', 'item_name']);
         final codeCol = _pickColumn(cols, ['barcode', 'code', 'sku']);
-        final serialCol = _pickColumn(cols, ['serial_number', 'serial', 'imei']);
+        final snCol = _pickColumn(cols, ['serial_number', 'serial', 'imei']);
         final catCol = _pickColumn(cols, ['category', 'group_name', 'cat']);
-        final unitCol = _pickColumn(cols, ['unit']);
         final costCol = _pickColumn(
           cols,
           ['cost_price', 'buy_price', 'purchase_price', 'cost'],
@@ -4200,35 +6580,24 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
         final minCol = _pickColumn(cols, ['min_qty', 'reorder_level']);
         final whCol = _pickColumn(cols, ['warehouse', 'warehouse_name']);
 
-        String barcode = _barcodeCtrl.text.trim();
-        if (barcode.isEmpty) {
-          barcode = await _generateUniqueBarcodeDb(txn, ean13: false);
-        }
+        final _SqlRow payload = {};
+        if (nameCol.isNotEmpty) payload[nameCol] = name;
+        if (codeCol.isNotEmpty) payload[codeCol] = barcode;
+        if (snCol.isNotEmpty) payload[snCol] = serial;
+        if (catCol.isNotEmpty) payload[catCol] = category;
+        if (cols.contains('unit')) payload['unit'] = unit;
+        if (costCol.isNotEmpty) payload[costCol] = cost;
+        if (saleCol.isNotEmpty) payload[saleCol] = sale;
+        if (qtyCol.isNotEmpty) payload[qtyCol] = qty;
+        if (minCol.isNotEmpty) payload[minCol] = minQty;
+        if (whCol.isNotEmpty) payload[whCol] = _selectedWarehouse;
 
-        final _SqlRow data = {};
-        if (nameCol.isNotEmpty) data[nameCol] = name;
-        if (codeCol.isNotEmpty) data[codeCol] = barcode;
-        if (serialCol.isNotEmpty) data[serialCol] = serial;
-        if (catCol.isNotEmpty) data[catCol] = cat;
-        if (unitCol.isNotEmpty) data[unitCol] = unit;
-        if (costCol.isNotEmpty) data[costCol] = _numOrInt(cost);
-        if (saleCol.isNotEmpty) data[saleCol] = _numOrInt(sale);
-        if (qtyCol.isNotEmpty) data[qtyCol] = _numOrInt(qty);
-        if (minCol.isNotEmpty) data[minCol] = _numOrInt(minQty);
-        if (whCol.isNotEmpty) data[whCol] = _selectedWarehouse;
-
-        final ex = widget.existing;
-        if (ex == null) {
-          final newId = await txn.insert('items', data);
-          await _upsertWarehouseStockQtyDb(
-            txn,
-            itemId: cols.contains('id') ? newId : null,
-            itemBarcode: barcode,
-            itemName: name,
-            warehouseName: _selectedWarehouse,
-            qty: qty,
-          );
-        } else {
+        if (_isEdit) {
+          final ex = widget.existing!;
+          final oldId = cols.contains('id') ? ex['id'] : null;
+          final oldCode = _dlgItemCode(ex);
+          final oldName = _dlgItemName(ex);
+          final oldTotalQty = _dlgItemQty(ex);
           final whereEntry = _resolveItemWhereKey(
             cols,
             ex,
@@ -4236,56 +6605,51 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
             codeCol: codeCol,
           );
           if (whereEntry == null) {
-            throw StateError('تعذر تحديد مفتاح الصنف للتعديل.');
+            throw StateError('تعذر تحديد مفتاح الصنف للتحديث.');
           }
           await txn.update(
             'items',
-            data,
+            payload,
             where: '${whereEntry.key} = ?',
             whereArgs: [whereEntry.value],
           );
 
-          final itemId = cols.contains('id') ? ex['id'] : null;
-          final oldCode = _dlgItemCode(ex);
-          final oldName = _dlgItemName(ex);
-
-          // مزامنة الاسم والباركود في جدول أرصدة المستودعات والسيريال
-          if (itemId != null) {
+          if (oldId != null) {
             await txn.update(
               'warehouse_stock',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'item_id = ?',
-              whereArgs: [itemId],
+              whereArgs: [oldId],
             );
             await txn.update(
               'item_serials',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'item_id = ?',
-              whereArgs: [itemId],
+              whereArgs: [oldId],
             );
           } else if (oldCode.isNotEmpty) {
             await txn.update(
               'warehouse_stock',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'LOWER(item_barcode) = LOWER(?)',
               whereArgs: [oldCode],
             );
             await txn.update(
               'item_serials',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'LOWER(item_barcode) = LOWER(?)',
               whereArgs: [oldCode],
             );
           } else {
             await txn.update(
               'warehouse_stock',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'LOWER(item_name) = LOWER(?)',
               whereArgs: [oldName],
             );
             await txn.update(
               'item_serials',
-              {'item_name': name, 'item_barcode': barcode},
+              {'item_barcode': barcode, 'item_name': name},
               where: 'LOWER(item_name) = LOWER(?)',
               whereArgs: [oldName],
             );
@@ -4293,54 +6657,48 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
 
           final hasWs = await _hasAnyWarehouseStockForItemDb(
             txn,
-            itemId: itemId,
+            itemId: oldId,
             itemBarcode: barcode,
             itemName: name,
           );
           if (!hasWs) {
             await _upsertWarehouseStockQtyDb(
               txn,
-              itemId: itemId,
+              itemId: oldId,
               itemBarcode: barcode,
               itemName: name,
               warehouseName: _selectedWarehouse,
               qty: qty,
             );
-          } else if ((qty - _initialQty).abs() > 0.0001) {
+          } else if ((qty - oldTotalQty).abs() > 0.0001) {
             final currentInWh = await _readWarehouseStockQtyDb(
                   txn,
-                  itemId: itemId,
+                  itemId: oldId,
                   itemBarcode: barcode,
                   itemName: name,
                   warehouseName: _selectedWarehouse,
                 ) ??
                 0.0;
-            final delta = qty - _initialQty;
-            final updatedWhQty =
-                (currentInWh + delta) < 0 ? 0.0 : (currentInWh + delta);
+            final updatedWhQty = currentInWh + (qty - oldTotalQty);
             await _upsertWarehouseStockQtyDb(
               txn,
-              itemId: itemId,
+              itemId: oldId,
               itemBarcode: barcode,
               itemName: name,
               warehouseName: _selectedWarehouse,
-              qty: updatedWhQty,
+              qty: updatedWhQty < 0 ? 0.0 : updatedWhQty,
             );
-            if (qtyCol.isNotEmpty) {
-              final realTotal = await _sumWarehouseStockForItemDb(
-                txn,
-                itemId: itemId,
-                itemBarcode: barcode,
-                itemName: name,
-              );
-              await txn.update(
-                'items',
-                {qtyCol: _numOrInt(realTotal)},
-                where: '${whereEntry.key} = ?',
-                whereArgs: [whereEntry.value],
-              );
-            }
           }
+        } else {
+          final insertedId = await txn.insert('items', payload);
+          await _upsertWarehouseStockQtyDb(
+            txn,
+            itemId: cols.contains('id') ? insertedId : null,
+            itemBarcode: barcode,
+            itemName: name,
+            warehouseName: _selectedWarehouse,
+            qty: qty,
+          );
         }
       });
 
@@ -4348,48 +6706,30 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
       Navigator.of(context).pop(true);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _errorMsg = 'تعذر حفظ الصنف: $e';
-        _saving = false;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر حفظ الصنف: $e'),
+        ),
+      );
+      setState(() => _saving = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isEdit = widget.existing != null;
     return Directionality(
       textDirection: TextDirection.rtl,
       child: AlertDialog(
-        title: Text(isEdit ? 'تعديل بيانات الصنف' : 'إضافة صنف جديد'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 480),
+        title: Text(_isEdit ? 'تعديل بيانات الصنف' : 'إضافة صنف جديد'),
+        content: SizedBox(
+          width: 440,
           child: SingleChildScrollView(
             child: Form(
               key: _formKey,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (_errorMsg != null) ...[
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      margin: const EdgeInsets.only(bottom: 10),
-                      decoration: BoxDecoration(
-                        color: _tint(AppTheme.dangerRed, 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                        border:
-                            Border.all(color: _tint(AppTheme.dangerRed, 0.4)),
-                      ),
-                      child: Text(
-                        _errorMsg!,
-                        style: const TextStyle(
-                          color: AppTheme.dangerRed,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                  ],
                   TextFormField(
                     controller: _nameCtrl,
                     decoration: const InputDecoration(
@@ -4401,77 +6741,80 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                         (v == null || v.trim().isEmpty) ? 'أدخل اسم الصنف' : null,
                   ),
                   const SizedBox(height: 10),
-                  Directionality(
+                  TextFormField(
+                    controller: _barcodeCtrl,
                     textDirection: TextDirection.ltr,
-                    child: TextFormField(
-                      controller: _barcodeCtrl,
-                      decoration: InputDecoration(
-                        labelText: 'الباركود (يولَّد تلقائياً إذا تُرك فارغاً)',
-                        prefixIcon: const Icon(Icons.qr_code_2_rounded),
-                        isDense: true,
-                        suffixIcon: IconButton(
-                          tooltip: 'مسح بالكاميرا',
-                          onPressed: () => _scanTo(_barcodeCtrl),
-                          icon: const Icon(Icons.qr_code_scanner_rounded),
-                        ),
+                    decoration: InputDecoration(
+                      labelText: 'الباركود (يولّد تلقائياً عند تركه فارغاً)',
+                      prefixIcon: const Icon(Icons.qr_code_2_rounded),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        tooltip: 'مسح بالكاميرا',
+                        onPressed: () async {
+                          final code =
+                              await BarcodeScannerSheet.scan(context);
+                          if (!mounted ||
+                              code == null ||
+                              code.trim().isEmpty) {
+                            return;
+                          }
+                          setState(() => _barcodeCtrl.text = code.trim());
+                        },
+                        icon: const Icon(Icons.qr_code_scanner_rounded),
                       ),
-                      validator: (v) {
-                        final val = (v ?? '').trim();
-                        if (val.isNotEmpty && !_code128TextRegex.hasMatch(val)) {
-                          return 'استخدم أحرفاً/أرقاماً إنجليزية فقط';
-                        }
-                        return null;
-                      },
                     ),
                   ),
                   const SizedBox(height: 6),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: Wrap(
-                      spacing: 6,
-                      runSpacing: 6,
-                      children: [
-                        ActionChip(
-                          avatar: const Icon(Icons.auto_fix_high_rounded,
-                              size: 16),
-                          label: Text(
-                            _generatingCode
-                                ? 'جارٍ التوليد...'
-                                : 'توليد Code128',
-                            style: const TextStyle(fontSize: 11.5),
-                          ),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: OutlinedButton.icon(
                           onPressed: _generatingCode
                               ? null
                               : () => _generateCode(ean13: false),
+                          icon: const Icon(Icons.auto_fix_high_rounded, size: 16),
+                          label: const Text(
+                            'توليد ONX',
+                            style: TextStyle(fontSize: 11.5),
+                          ),
                         ),
-                        ActionChip(
-                          avatar: const Icon(Icons.pin_outlined, size: 16),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: OutlinedButton.icon(
+                          onPressed: _generatingCode
+                              ? null
+                              : () => _generateCode(ean13: true),
+                          icon: const Icon(Icons.dialpad_rounded, size: 16),
                           label: const Text(
                             'توليد EAN-13',
                             style: TextStyle(fontSize: 11.5),
                           ),
-                          onPressed: _generatingCode
-                              ? null
-                              : () => _generateCode(ean13: true),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                   const SizedBox(height: 10),
-                  Directionality(
+                  TextFormField(
+                    controller: _serialCtrl,
                     textDirection: TextDirection.ltr,
-                    child: TextFormField(
-                      controller: _serialCtrl,
-                      decoration: InputDecoration(
-                        labelText: 'الرقم التسلسلي / IMEI (اختياري)',
-                        prefixIcon:
-                            const Icon(Icons.confirmation_number_outlined),
-                        isDense: true,
-                        suffixIcon: IconButton(
-                          tooltip: 'مسح S/N بالكاميرا',
-                          onPressed: () => _scanTo(_serialCtrl),
-                          icon: const Icon(Icons.qr_code_scanner_rounded),
-                        ),
+                    decoration: InputDecoration(
+                      labelText: 'الرقم التسلسلي الأساسي / IMEI (اختياري)',
+                      prefixIcon: const Icon(Icons.confirmation_number_outlined),
+                      isDense: true,
+                      suffixIcon: IconButton(
+                        tooltip: 'مسح السيريال / IMEI',
+                        onPressed: () async {
+                          final code =
+                              await BarcodeScannerSheet.scan(context);
+                          if (!mounted ||
+                              code == null ||
+                              code.trim().isEmpty) {
+                            return;
+                          }
+                          setState(() => _serialCtrl.text = code.trim());
+                        },
+                        icon: const Icon(Icons.qr_code_scanner_rounded),
                       ),
                     ),
                   ),
@@ -4480,7 +6823,7 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                     children: [
                       Expanded(
                         child: TextFormField(
-                          controller: _catCtrl,
+                          controller: _categoryCtrl,
                           decoration: const InputDecoration(
                             labelText: 'التصنيف',
                             isDense: true,
@@ -4500,23 +6843,6 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                     ],
                   ),
                   const SizedBox(height: 10),
-                  DropdownButtonFormField<String>(
-                    key: ValueKey('item_wh_$_selectedWarehouse'),
-                    initialValue: _selectedWarehouse,
-                    isExpanded: true,
-                    decoration: const InputDecoration(
-                      labelText: 'المستودع الافتراضي',
-                      prefixIcon: Icon(Icons.warehouse_outlined),
-                      isDense: true,
-                    ),
-                    items: _warehouseOptions
-                        .map((w) => DropdownMenuItem(value: w, child: Text(w)))
-                        .toList(),
-                    onChanged: (v) {
-                      if (v != null) setState(() => _selectedWarehouse = v);
-                    },
-                  ),
-                  const SizedBox(height: 10),
                   Row(
                     children: [
                       Expanded(
@@ -4526,10 +6852,13 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                             decimal: true,
                           ),
                           decoration: const InputDecoration(
-                            labelText: 'سعر التكلفة',
-                            prefixText: '\$ ',
+                            labelText: 'سعر التكلفة (\$)',
                             isDense: true,
                           ),
+                          validator: (v) {
+                            final n = _parseDoubleSafe(v ?? '', fallback: -1);
+                            return n < 0 ? 'قيمة غير صالحة' : null;
+                          },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -4540,10 +6869,13 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                             decimal: true,
                           ),
                           decoration: const InputDecoration(
-                            labelText: 'سعر البيع',
-                            prefixText: '\$ ',
+                            labelText: 'سعر البيع (\$)',
                             isDense: true,
                           ),
+                          validator: (v) {
+                            final n = _parseDoubleSafe(v ?? '', fallback: -1);
+                            return n < 0 ? 'قيمة غير صالحة' : null;
+                          },
                         ),
                       ),
                     ],
@@ -4558,11 +6890,13 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                             decimal: true,
                           ),
                           decoration: InputDecoration(
-                            labelText: isEdit
-                                ? 'إجمالي الرصيد (يُحدِّث المستودع)'
-                                : 'الكمية الابتدائية',
+                            labelText: _isEdit ? 'الكمية الإجمالية' : 'الرصيد الافتتاحي',
                             isDense: true,
                           ),
+                          validator: (v) {
+                            final n = _parseDoubleSafe(v ?? '', fallback: -1);
+                            return n < 0 ? 'قيمة غير صالحة' : null;
+                          },
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -4573,12 +6907,32 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
                             decimal: true,
                           ),
                           decoration: const InputDecoration(
-                            labelText: 'حد التنبيه (الأدنى)',
+                            labelText: 'حد التنبيه',
                             isDense: true,
                           ),
                         ),
                       ),
                     ],
+                  ),
+                  const SizedBox(height: 10),
+                  DropdownButtonFormField<String>(
+                    key: ValueKey('item_wh_$_selectedWarehouse'),
+                    initialValue: _selectedWarehouse,
+                    isDense: true,
+                    decoration: const InputDecoration(
+                      labelText: 'المستودع الرئيسي للصنف',
+                      prefixIcon: Icon(Icons.warehouse_outlined),
+                      isDense: true,
+                    ),
+                    items: _warehouseOptions
+                        .map(
+                          (w) => DropdownMenuItem(value: w, child: Text(w)),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v == null) return;
+                      setState(() => _selectedWarehouse = v);
+                    },
                   ),
                 ],
               ),
@@ -4598,15 +6952,15 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
             onPressed: _saving ? null : _save,
             icon: _saving
                 ? const SizedBox(
-                    width: 15,
-                    height: 15,
+                    width: 16,
+                    height: 16,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
                       color: Colors.white,
                     ),
                   )
                 : const Icon(Icons.save_rounded, size: 18),
-            label: Text(isEdit ? 'حفظ التعديلات' : 'إضافة الصنف'),
+            label: Text(_isEdit ? 'حفظ التعديلات' : 'إضافة الصنف'),
           ),
         ],
       ),
@@ -4614,630 +6968,6 @@ class _ItemFormDialogState extends State<_ItemFormDialog> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 2) نافذة توليد دفعة أرقام تسلسلية تلقائياً
-// ---------------------------------------------------------------------------
-class _BatchSerialGeneratorDialog extends StatefulWidget {
-  final List<_JsonMap> items;
-  final List<String> warehouses;
-  final _JsonMap? initialItem;
-  final int Function(_JsonMap item) existingSerialsCountOf;
-
-  const _BatchSerialGeneratorDialog({
-    required this.items,
-    required this.warehouses,
-    this.initialItem,
-    required this.existingSerialsCountOf,
-  });
-
-  @override
-  State<_BatchSerialGeneratorDialog> createState() =>
-      _BatchSerialGeneratorDialogState();
-}
-
-class _BatchSerialGeneratorDialogState
-    extends State<_BatchSerialGeneratorDialog> {
-  late int _selectedItemIndex;
-  late String _selectedWarehouse;
-  late final TextEditingController _prefixCtrl;
-  late final TextEditingController _countCtrl;
-  late final TextEditingController _noteCtrl;
-  bool _saving = false;
-  String? _errorMsg;
-
-  @override
-  void initState() {
-    super.initState();
-    int idx = 0;
-    if (widget.initialItem != null) {
-      final found = widget.items.indexWhere(
-        (it) =>
-            (it['id'] != null && it['id'] == widget.initialItem!['id']) ||
-            (_dlgItemName(it) == _dlgItemName(widget.initialItem!)),
-      );
-      if (found >= 0) idx = found;
-    }
-    _selectedItemIndex = idx;
-    final current = widget.items[_selectedItemIndex];
-    final wh = _dlgItemWarehouse(current);
-    _selectedWarehouse = widget.warehouses.contains(wh)
-        ? wh
-        : (widget.warehouses.isNotEmpty
-            ? widget.warehouses.first
-            : 'المستودع الرئيسي');
-
-    _prefixCtrl = TextEditingController(text: _suggestPrefix(current));
-    final q = _dlgItemQty(current).round();
-    final defaultCount = (q > 0 && q <= 50) ? q : 10;
-    _countCtrl = TextEditingController(text: '$defaultCount');
-    _noteCtrl = TextEditingController();
-  }
-
-  String _suggestPrefix(_JsonMap item) {
-    final code = _dlgItemCode(item);
-    if (code.isNotEmpty) {
-      return _sanitizeAsciiPrefix(code, fallback: 'SN');
-    }
-    final name = _dlgItemName(item);
-    return _sanitizeAsciiPrefix(name, fallback: 'SN');
-  }
-
-  @override
-  void dispose() {
-    _prefixCtrl.dispose();
-    _countCtrl.dispose();
-    _noteCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _generateAndSave() async {
-    final count = _parseIntSafe(_countCtrl.text);
-    if (count < 1 || count > 500) {
-      setState(() => _errorMsg = 'أدخل عدداً صحيحاً بين 1 و 500.');
-      return;
-    }
-
-    final prefix = _sanitizeAsciiPrefix(_prefixCtrl.text, fallback: 'SN');
-    final item = widget.items[_selectedItemIndex];
-
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
-
-    try {
-      final db = await DbHelper.instance.database;
-      int inserted = 0;
-
-      await db.transaction((txn) async {
-        final generated = await _generateUniqueSerialsBatchDb(
-          txn,
-          count: count,
-          prefix: prefix,
-        );
-        inserted = await _insertSerialBatchDb(
-          txn,
-          serials: generated,
-          itemId: item['id'],
-          itemBarcode: _dlgItemCode(item),
-          itemName: _dlgItemName(item),
-          warehouseName: _selectedWarehouse,
-          status: 'متاح',
-          note: _noteCtrl.text.trim(),
-        );
-      });
-
-      if (!mounted) return;
-      Navigator.of(context).pop(inserted);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _errorMsg = 'تعذر توليد الأرقام التسلسلية: $e';
-        _saving = false;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final item = widget.items[_selectedItemIndex];
-    final existingCount = widget.existingSerialsCountOf(item);
-    final sanitizedPrefix =
-        _sanitizeAsciiPrefix(_prefixCtrl.text, fallback: 'SN');
-
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        title: const Text('توليد دفعة أرقام تسلسلية'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 460),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (_errorMsg != null) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(8),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: _tint(AppTheme.dangerRed, 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      _errorMsg!,
-                      style: const TextStyle(
-                        color: AppTheme.dangerRed,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
-                DropdownButtonFormField<int>(
-                  key: ValueKey('bs_item_$_selectedItemIndex'),
-                  initialValue: _selectedItemIndex,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'الصنف',
-                    isDense: true,
-                  ),
-                  items: List.generate(widget.items.length, (i) {
-                    final it = widget.items[i];
-                    return DropdownMenuItem(
-                      value: i,
-                      child: Text(
-                        _dlgItemName(it),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    );
-                  }),
-                  onChanged: (v) {
-                    if (v == null) return;
-                    final nextItem = widget.items[v];
-                    setState(() {
-                      _selectedItemIndex = v;
-                      _prefixCtrl.text = _suggestPrefix(nextItem);
-                      final wh = _dlgItemWarehouse(nextItem);
-                      if (widget.warehouses.contains(wh)) {
-                        _selectedWarehouse = wh;
-                      }
-                    });
-                  },
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  'الأرقام المسجلة حالياً لهذا الصنف: $existingCount  •  كمية المخزون: ${_formatQtyValue(_dlgItemQty(item))}',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: AppTheme.isDark
-                        ? AppTheme.darkTextMuted
-                        : AppTheme.textMuted,
-                  ),
-                ),
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  key: ValueKey('bs_wh_$_selectedWarehouse'),
-                  initialValue: _selectedWarehouse,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'المستودع',
-                    isDense: true,
-                  ),
-                  items: widget.warehouses
-                      .map((w) => DropdownMenuItem(value: w, child: Text(w)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) setState(() => _selectedWarehouse = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: Directionality(
-                        textDirection: TextDirection.ltr,
-                        child: TextField(
-                          controller: _prefixCtrl,
-                          onChanged: (_) => setState(() {}),
-                          decoration: const InputDecoration(
-                            labelText: 'البادئة (ASCII)',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _countCtrl,
-                        keyboardType: TextInputType.number,
-                        decoration: const InputDecoration(
-                          labelText: 'العدد (1 - 500)',
-                          isDense: true,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 6),
-                Wrap(
-                  spacing: 6,
-                  children: [5, 10, 20, 50].map((n) {
-                    return ActionChip(
-                      label: Text('$n', style: const TextStyle(fontSize: 11.5)),
-                      onPressed: () => setState(() => _countCtrl.text = '$n'),
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 8),
-                Container(
-                  width: double.infinity,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                  decoration: BoxDecoration(
-                    color: _tint(AppTheme.primaryTeal, 0.1),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Directionality(
-                    textDirection: TextDirection.ltr,
-                    child: Text(
-                      'Format: $sanitizedPrefix-${_formatDateCompact(DateTime.now())}-XXXX',
-                      style: const TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _noteCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'ملاحظة الدفعة (اختياري)',
-                    isDense: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _saving ? null : () => Navigator.of(context).pop(),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryTeal,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: _saving ? null : _generateAndSave,
-            icon: _saving
-                ? const SizedBox(
-                    width: 15,
-                    height: 15,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.auto_fix_high_rounded, size: 18),
-            label: const Text('توليد وحفظ'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 3) نافذة إضافة رقم تسلسلي / IMEI مفرد يدوياً أو بالمسح
-// ---------------------------------------------------------------------------
-class _AddSingleSerialDialog extends StatefulWidget {
-  final List<_JsonMap> items;
-  final List<String> warehouses;
-  final _JsonMap? initialItem;
-
-  const _AddSingleSerialDialog({
-    required this.items,
-    required this.warehouses,
-    this.initialItem,
-  });
-
-  @override
-  State<_AddSingleSerialDialog> createState() => _AddSingleSerialDialogState();
-}
-
-class _AddSingleSerialDialogState extends State<_AddSingleSerialDialog> {
-  late int _selectedItemIndex;
-  late String _selectedWarehouse;
-  String _selectedStatus = 'متاح';
-  final _serialCtrl = TextEditingController();
-  final _noteCtrl = TextEditingController();
-  bool _saving = false;
-  String? _errorMsg;
-
-  static const List<String> _statuses = ['متاح', 'مباع', 'مرتجع', 'تالف'];
-
-  @override
-  void initState() {
-    super.initState();
-    int idx = 0;
-    if (widget.initialItem != null) {
-      final found = widget.items.indexWhere(
-        (it) =>
-            (it['id'] != null && it['id'] == widget.initialItem!['id']) ||
-            (_dlgItemName(it) == _dlgItemName(widget.initialItem!)),
-      );
-      if (found >= 0) idx = found;
-    }
-    _selectedItemIndex = idx;
-    final wh = _dlgItemWarehouse(widget.items[_selectedItemIndex]);
-    _selectedWarehouse = widget.warehouses.contains(wh)
-        ? wh
-        : (widget.warehouses.isNotEmpty
-            ? widget.warehouses.first
-            : 'المستودع الرئيسي');
-  }
-
-  @override
-  void dispose() {
-    _serialCtrl.dispose();
-    _noteCtrl.dispose();
-    super.dispose();
-  }
-
-  Future<void> _scanSerial() async {
-    final code = await BarcodeScannerSheet.scan(context);
-    if (!mounted || code == null || code.trim().isEmpty) return;
-    setState(() => _serialCtrl.text = code.trim());
-  }
-
-  Future<void> _generateOne() async {
-    try {
-      final db = await DbHelper.instance.database;
-      final item = widget.items[_selectedItemIndex];
-      final prefix = _sanitizeAsciiPrefix(
-        _dlgItemCode(item).isNotEmpty ? _dlgItemCode(item) : _dlgItemName(item),
-        fallback: 'SN',
-      );
-      final list = await _generateUniqueSerialsBatchDb(
-        db,
-        count: 1,
-        prefix: prefix,
-      );
-      if (!mounted || list.isEmpty) return;
-      setState(() => _serialCtrl.text = list.first);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _errorMsg = 'تعذر توليد السيريال: $e');
-    }
-  }
-
-  Future<void> _save() async {
-    final sn = _serialCtrl.text.trim();
-    if (sn.isEmpty) {
-      setState(() => _errorMsg = 'أدخل الرقم التسلسلي أو امسحه بالكاميرا.');
-      return;
-    }
-    if (!_code128TextRegex.hasMatch(sn)) {
-      setState(
-        () => _errorMsg = 'استخدم أحرفاً وأرقاماً إنجليزية فقط لطباعة الباركود.',
-      );
-      return;
-    }
-
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
-
-    try {
-      final db = await DbHelper.instance.database;
-      final dup = await db.query(
-        'item_serials',
-        columns: ['id'],
-        where: 'LOWER(serial_no) = LOWER(?)',
-        whereArgs: [sn],
-        limit: 1,
-      );
-      if (dup.isNotEmpty) {
-        if (!mounted) return;
-        setState(() {
-          _errorMsg = 'الرقم التسلسلي "$sn" مسجل مسبقاً في النظام.';
-          _saving = false;
-        });
-        return;
-      }
-
-      final item = widget.items[_selectedItemIndex];
-      await _insertSerialBatchDb(
-        db,
-        serials: [sn],
-        itemId: item['id'],
-        itemBarcode: _dlgItemCode(item),
-        itemName: _dlgItemName(item),
-        warehouseName: _selectedWarehouse,
-        status: _selectedStatus,
-        note: _noteCtrl.text.trim(),
-      );
-
-      if (!mounted) return;
-      Navigator.of(context).pop(true);
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _errorMsg = 'تعذر حفظ الرقم التسلسلي: $e';
-        _saving = false;
-      });
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        title: const Text('إضافة رقم تسلسلي / IMEI'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                if (_errorMsg != null) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(8),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: _tint(AppTheme.dangerRed, 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      _errorMsg!,
-                      style: const TextStyle(
-                        color: AppTheme.dangerRed,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
-                DropdownButtonFormField<int>(
-                  key: ValueKey('ss_item_$_selectedItemIndex'),
-                  initialValue: _selectedItemIndex,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'الصنف',
-                    isDense: true,
-                  ),
-                  items: List.generate(widget.items.length, (i) {
-                    return DropdownMenuItem(
-                      value: i,
-                      child: Text(
-                        _dlgItemName(widget.items[i]),
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    );
-                  }),
-                  onChanged: (v) {
-                    if (v != null) setState(() => _selectedItemIndex = v);
-                  },
-                ),
-                const SizedBox(height: 10),
-                Directionality(
-                  textDirection: TextDirection.ltr,
-                  child: TextField(
-                    controller: _serialCtrl,
-                    decoration: InputDecoration(
-                      labelText: 'S/N or IMEI *',
-                      prefixIcon: const Icon(Icons.confirmation_number_outlined),
-                      isDense: true,
-                      suffixIcon: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          IconButton(
-                            tooltip: 'توليد تلقائي',
-                            onPressed: _generateOne,
-                            icon: const Icon(Icons.auto_fix_high_rounded),
-                          ),
-                          IconButton(
-                            tooltip: 'مسح بالكاميرا',
-                            onPressed: _scanSerial,
-                            icon: const Icon(Icons.qr_code_scanner_rounded),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        key: ValueKey('ss_wh_$_selectedWarehouse'),
-                        initialValue: _selectedWarehouse,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'المستودع',
-                          isDense: true,
-                        ),
-                        items: widget.warehouses
-                            .map((w) =>
-                                DropdownMenuItem(value: w, child: Text(w)))
-                            .toList(),
-                        onChanged: (v) {
-                          if (v != null) setState(() => _selectedWarehouse = v);
-                        },
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: DropdownButtonFormField<String>(
-                        key: ValueKey('ss_st_$_selectedStatus'),
-                        initialValue: _selectedStatus,
-                        isExpanded: true,
-                        decoration: const InputDecoration(
-                          labelText: 'الحالة',
-                          isDense: true,
-                        ),
-                        items: _statuses
-                            .map((s) =>
-                                DropdownMenuItem(value: s, child: Text(s)))
-                            .toList(),
-                        onChanged: (v) {
-                          if (v != null) setState(() => _selectedStatus = v);
-                        },
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _noteCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'ملاحظة (اختياري)',
-                    isDense: true,
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _saving ? null : () => Navigator.of(context).pop(false),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryTeal,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: _saving ? null : _save,
-            icon: _saving
-                ? const SizedBox(
-                    width: 15,
-                    height: 15,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      color: Colors.white,
-                    ),
-                  )
-                : const Icon(Icons.save_rounded, size: 18),
-            label: const Text('حفظ'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 4) نافذة إضافة / تعديل مستودع
-// ---------------------------------------------------------------------------
 class _WarehouseFormDialog extends StatefulWidget {
   final _JsonMap? existing;
 
@@ -5249,92 +6979,99 @@ class _WarehouseFormDialog extends StatefulWidget {
 
 class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
   final _formKey = GlobalKey<FormState>();
-  late final TextEditingController _nameCtrl;
-  late final TextEditingController _locCtrl;
-  late final TextEditingController _mgrCtrl;
-  late final TextEditingController _phoneCtrl;
-  late final TextEditingController _notesCtrl;
+  final _nameCtrl = TextEditingController();
+  final _locationCtrl = TextEditingController();
+  final _managerCtrl = TextEditingController();
+  final _phoneCtrl = TextEditingController();
+  final _notesCtrl = TextEditingController();
   bool _saving = false;
-  String? _errorMsg;
+
+  bool get _isEdit => widget.existing != null;
 
   @override
   void initState() {
     super.initState();
     final ex = widget.existing;
-    _nameCtrl = TextEditingController(text: '${ex?['name'] ?? ''}');
-    _locCtrl = TextEditingController(text: '${ex?['location'] ?? ''}');
-    _mgrCtrl = TextEditingController(text: '${ex?['manager'] ?? ''}');
-    _phoneCtrl = TextEditingController(text: '${ex?['phone'] ?? ''}');
-    _notesCtrl = TextEditingController(text: '${ex?['notes'] ?? ''}');
+    if (ex != null) {
+      _nameCtrl.text = '${ex['name'] ?? ''}'.trim();
+      _locationCtrl.text = '${ex['location'] ?? ''}'.trim();
+      _managerCtrl.text = '${ex['manager'] ?? ''}'.trim();
+      _phoneCtrl.text = '${ex['phone'] ?? ''}'.trim();
+      _notesCtrl.text = '${ex['notes'] ?? ''}'.trim();
+    }
   }
 
   @override
   void dispose() {
     _nameCtrl.dispose();
-    _locCtrl.dispose();
-    _mgrCtrl.dispose();
+    _locationCtrl.dispose();
+    _managerCtrl.dispose();
     _phoneCtrl.dispose();
     _notesCtrl.dispose();
     super.dispose();
   }
 
   Future<void> _save() async {
-    if (!_formKey.currentState!.validate()) return;
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
-
+    if (!(_formKey.currentState?.validate() ?? false)) return;
     final name = _nameCtrl.text.trim();
-    final loc = _locCtrl.text.trim();
-    final mgr = _mgrCtrl.text.trim();
+    final location = _locationCtrl.text.trim();
+    final manager = _managerCtrl.text.trim();
     final phone = _phoneCtrl.text.trim();
     final notes = _notesCtrl.text.trim();
 
+    setState(() => _saving = true);
     try {
       final db = await DbHelper.instance.database;
-      final ex = widget.existing;
-
       await db.transaction((txn) async {
-        final dup = await txn.query(
+        await _ensureInventoryTablesDb(txn);
+
+        final currentId = _isEdit ? widget.existing!['id'] : null;
+        final dupRows = await txn.query(
           'warehouses',
           columns: ['id'],
-          where: ex == null
-              ? 'LOWER(name) = LOWER(?)'
-              : 'LOWER(name) = LOWER(?) AND id != ?',
-          whereArgs: ex == null ? [name] : [name, ex['id']],
+          where: currentId != null
+              ? 'LOWER(name) = LOWER(?) AND id != ?'
+              : 'LOWER(name) = LOWER(?)',
+          whereArgs: currentId != null ? [name, currentId] : [name],
           limit: 1,
         );
-        if (dup.isNotEmpty) {
+        if (dupRows.isNotEmpty) {
           throw StateError('يوجد مستودع آخر بنفس الاسم.');
         }
 
-        if (ex == null) {
-          final _SqlRow row = {
-            'name': name,
-            'location': loc,
-            'manager': mgr,
-            'phone': phone,
-            'notes': notes,
-            'created_at': _formatDateTimeNow(),
-          };
-          await txn.insert('warehouses', row);
-        } else {
-          final oldName = '${ex['name'] ?? ''}'.trim();
+        if (_isEdit) {
+          final oldName = '${widget.existing!['name'] ?? ''}'.trim();
           await txn.update(
             'warehouses',
             {
               'name': name,
-              'location': loc,
-              'manager': mgr,
+              'location': location,
+              'manager': manager,
               'phone': phone,
               'notes': notes,
             },
             where: 'id = ?',
-            whereArgs: [ex['id']],
+            whereArgs: [currentId],
           );
 
           if (oldName.isNotEmpty && oldName != name) {
+            final itemCols = await _readTableColumns(txn, 'items');
+            if (itemCols.contains('warehouse')) {
+              await txn.update(
+                'items',
+                {'warehouse': name},
+                where: 'warehouse = ?',
+                whereArgs: [oldName],
+              );
+            }
+            if (itemCols.contains('warehouse_name')) {
+              await txn.update(
+                'items',
+                {'warehouse_name': name},
+                where: 'warehouse_name = ?',
+                whereArgs: [oldName],
+              );
+            }
             await txn.update(
               'warehouse_stock',
               {'warehouse_name': name},
@@ -5365,18 +7102,17 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
               where: 'to_warehouse = ?',
               whereArgs: [oldName],
             );
-
-            final itemCols = await _readTableColumns(txn, 'items');
-            final whCol = _pickColumn(itemCols, ['warehouse', 'warehouse_name']);
-            if (whCol.isNotEmpty) {
-              await txn.update(
-                'items',
-                {whCol: name},
-                where: '$whCol = ?',
-                whereArgs: [oldName],
-              );
-            }
           }
+        } else {
+          final _SqlRow row = {
+            'name': name,
+            'location': location,
+            'manager': manager,
+            'phone': phone,
+            'notes': notes,
+            'created_at': _formatDateTimeNow(),
+          };
+          await txn.insert('warehouses', row);
         }
       });
 
@@ -5384,46 +7120,30 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
       Navigator.of(context).pop(true);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _errorMsg = '$e'.replaceFirst('Bad state: ', '');
-        _saving = false;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر حفظ المستودع: $e'),
+        ),
+      );
+      setState(() => _saving = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final isEdit = widget.existing != null;
     return Directionality(
       textDirection: TextDirection.rtl,
       child: AlertDialog(
-        title: Text(isEdit ? 'تعديل المستودع' : 'إضافة مستودع جديد'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 420),
+        title: Text(_isEdit ? 'تعديل بيانات المستودع' : 'إضافة مستودع جديد'),
+        content: SizedBox(
+          width: 400,
           child: SingleChildScrollView(
             child: Form(
               key: _formKey,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (_errorMsg != null) ...[
-                    Container(
-                      width: double.infinity,
-                      padding: const EdgeInsets.all(8),
-                      margin: const EdgeInsets.only(bottom: 10),
-                      decoration: BoxDecoration(
-                        color: _tint(AppTheme.dangerRed, 0.12),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Text(
-                        _errorMsg!,
-                        style: const TextStyle(
-                          color: AppTheme.dangerRed,
-                          fontSize: 12,
-                        ),
-                      ),
-                    ),
-                  ],
                   TextFormField(
                     controller: _nameCtrl,
                     decoration: const InputDecoration(
@@ -5431,12 +7151,13 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
                       prefixIcon: Icon(Icons.warehouse_outlined),
                       isDense: true,
                     ),
-                    validator: (v) =>
-                        (v == null || v.trim().isEmpty) ? 'أدخل الاسم' : null,
+                    validator: (v) => (v == null || v.trim().isEmpty)
+                        ? 'أدخل اسم المستودع'
+                        : null,
                   ),
                   const SizedBox(height: 10),
                   TextFormField(
-                    controller: _locCtrl,
+                    controller: _locationCtrl,
                     decoration: const InputDecoration(
                       labelText: 'الموقع / العنوان',
                       prefixIcon: Icon(Icons.location_on_outlined),
@@ -5444,29 +7165,23 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
                     ),
                   ),
                   const SizedBox(height: 10),
-                  Row(
-                    children: [
-                      Expanded(
-                        child: TextFormField(
-                          controller: _mgrCtrl,
-                          decoration: const InputDecoration(
-                            labelText: 'أمين المستودع',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: TextFormField(
-                          controller: _phoneCtrl,
-                          keyboardType: TextInputType.phone,
-                          decoration: const InputDecoration(
-                            labelText: 'رقم التواصل',
-                            isDense: true,
-                          ),
-                        ),
-                      ),
-                    ],
+                  TextFormField(
+                    controller: _managerCtrl,
+                    decoration: const InputDecoration(
+                      labelText: 'أمين المستودع',
+                      prefixIcon: Icon(Icons.person_outline_rounded),
+                      isDense: true,
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextFormField(
+                    controller: _phoneCtrl,
+                    keyboardType: TextInputType.phone,
+                    decoration: const InputDecoration(
+                      labelText: 'رقم الهاتف',
+                      prefixIcon: Icon(Icons.phone_outlined),
+                      isDense: true,
+                    ),
                   ),
                   const SizedBox(height: 10),
                   TextFormField(
@@ -5474,6 +7189,7 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
                     maxLines: 2,
                     decoration: const InputDecoration(
                       labelText: 'ملاحظات',
+                      prefixIcon: Icon(Icons.notes_rounded),
                       isDense: true,
                     ),
                   ),
@@ -5493,8 +7209,17 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
               foregroundColor: Colors.white,
             ),
             onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.save_rounded, size: 18),
-            label: Text(isEdit ? 'حفظ' : 'إضافة'),
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.save_rounded, size: 18),
+            label: Text(_isEdit ? 'حفظ التعديلات' : 'إضافة المستودع'),
           ),
         ],
       ),
@@ -5502,18 +7227,17 @@ class _WarehouseFormDialogState extends State<_WarehouseFormDialog> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 5) نافذة التسوية الجردية
-// ---------------------------------------------------------------------------
 class _AdjustmentFormDialog extends StatefulWidget {
   final List<_JsonMap> items;
   final List<String> warehouses;
   final List<_JsonMap> warehouseStocks;
+  final _JsonMap? initialItem;
 
   const _AdjustmentFormDialog({
     required this.items,
     required this.warehouses,
     required this.warehouseStocks,
+    this.initialItem,
   });
 
   @override
@@ -5521,30 +7245,41 @@ class _AdjustmentFormDialog extends StatefulWidget {
 }
 
 class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
-  static const List<String> _adjTypes = [
-    'جرد فعلي (تحديد رصيد)',
-    'زيادة / توريد',
-    'عجز / إتلاف',
-  ];
-
-  int _selectedItemIndex = 0;
-  late String _selectedWarehouse;
-  String _adjType = _adjTypes.first;
   final _qtyCtrl = TextEditingController(text: '0');
   final _reasonCtrl = TextEditingController();
+
+  static const List<String> _adjTypes = [
+    'جرد فعلي',
+    'زيادة رصيد',
+    'عجز / خصم',
+    'تالف',
+  ];
+
+  late int _selectedItemIndex;
+  late String _selectedWarehouse;
+  String _adjType = 'جرد فعلي';
   bool _saving = false;
-  String? _errorMsg;
+
+  _JsonMap get _selectedItem => widget.items[_selectedItemIndex];
+
+  double get _currentQty => _availableInWarehouse(
+        widget.warehouseStocks,
+        _selectedItem,
+        _selectedWarehouse,
+      );
 
   @override
   void initState() {
     super.initState();
-    final wh = _dlgItemWarehouse(widget.items.first);
-    _selectedWarehouse = widget.warehouses.contains(wh)
-        ? wh
-        : (widget.warehouses.isNotEmpty
-            ? widget.warehouses.first
-            : 'المستودع الرئيسي');
-    _syncDefaultQty();
+    final idx = widget.initialItem != null
+        ? _findItemIndex(widget.items, widget.initialItem!)
+        : -1;
+    _selectedItemIndex = idx >= 0 ? idx : 0;
+    final defaultWh = _dlgItemWarehouse(_selectedItem);
+    _selectedWarehouse = widget.warehouses.contains(defaultWh)
+        ? defaultWh
+        : widget.warehouses.first;
+    _qtyCtrl.text = _formatQtyValue(_currentQty);
   }
 
   @override
@@ -5554,87 +7289,100 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
     super.dispose();
   }
 
-  double get _currentPreviewQty => _availableInWarehouse(
-        widget.warehouseStocks,
-        widget.items[_selectedItemIndex],
-        _selectedWarehouse,
-      );
-
-  double _computeNewQty(double oldQty, double inputQty) {
-    if (_adjType == _adjTypes[1]) return oldQty + inputQty;
-    if (_adjType == _adjTypes[2]) {
-      final res = oldQty - inputQty;
-      return res < 0 ? 0.0 : res;
-    }
-    return inputQty < 0 ? 0.0 : inputQty;
-  }
-
-  void _syncDefaultQty() {
-    if (_adjType == _adjTypes[0]) {
-      _qtyCtrl.text = _numOrInt(_currentPreviewQty).toString();
-    } else {
-      _qtyCtrl.text = '1';
+  double _previewNewQty() {
+    final oldQty = _currentQty;
+    final val = _parseDoubleSafe(_qtyCtrl.text, fallback: 0.0);
+    switch (_adjType) {
+      case 'زيادة رصيد':
+        return oldQty + val;
+      case 'عجز / خصم':
+      case 'تالف':
+        return oldQty - val;
+      default:
+        return val;
     }
   }
 
   Future<void> _save() async {
-    final inputVal = _parseDoubleSafe(_qtyCtrl.text, fallback: -1);
+    final inputVal = _parseDoubleSafe(_qtyCtrl.text, fallback: -1.0);
     if (inputVal < 0) {
-      setState(() => _errorMsg = 'أدخل كمية صحيحة (0 أو أكثر).');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أدخل كمية صحيحة (0 أو أكبر).'),
+        ),
+      );
+      return;
+    }
+    if (_adjType != 'جرد فعلي' && inputVal == 0) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أدخل كمية أكبر من الصفر لعملية الإضافة أو الخصم.'),
+        ),
+      );
       return;
     }
 
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
-
+    setState(() => _saving = true);
     try {
       final db = await DbHelper.instance.database;
-      final item = widget.items[_selectedItemIndex];
-      final itemId = item['id'];
-      final itemName = _dlgItemName(item);
-      final itemCode = _dlgItemCode(item);
-      final nowStr = _formatDateTimeNow();
-
       await db.transaction((txn) async {
+        await _ensureInventoryTablesDb(txn);
+        final item = _selectedItem;
         final itemCols = await _readTableColumns(txn, 'items');
         final qtyCol = _pickColumn(itemCols, ['qty', 'quantity', 'stock']);
         final nameCol = _pickColumn(itemCols, ['name', 'item_name']);
         final codeCol = _pickColumn(itemCols, ['barcode', 'code', 'sku']);
 
-        final hasWs = await _hasAnyWarehouseStockForItemDb(
+        final itemId = itemCols.contains('id') ? item['id'] : null;
+        final itemName = _dlgItemName(item);
+        final itemBarcode = _dlgItemCode(item);
+
+        double? dbWhQty = await _readWarehouseStockQtyDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
+          warehouseName: _selectedWarehouse,
         );
-        if (!hasWs) {
-          await _upsertWarehouseStockQtyDb(
+        if (dbWhQty == null) {
+          final hasAny = await _hasAnyWarehouseStockForItemDb(
             txn,
             itemId: itemId,
-            itemBarcode: itemCode,
+            itemBarcode: itemBarcode,
             itemName: itemName,
-            warehouseName: _dlgItemWarehouse(item),
-            qty: _dlgItemQty(item),
           );
+          if (!hasAny && _dlgItemWarehouse(item) == _selectedWarehouse) {
+            dbWhQty = _dlgItemQty(item);
+          } else {
+            dbWhQty = 0.0;
+          }
         }
 
-        final oldQty = await _readWarehouseStockQtyDb(
-              txn,
-              itemId: itemId,
-              itemBarcode: itemCode,
-              itemName: itemName,
-              warehouseName: _selectedWarehouse,
-            ) ??
-            0.0;
-        final newQty = _computeNewQty(oldQty, inputVal);
-        final changeQty = newQty - oldQty;
+        final oldQty = dbWhQty;
+        double newQty;
+        double changeQty;
+        if (_adjType == 'زيادة رصيد') {
+          changeQty = inputVal;
+          newQty = oldQty + inputVal;
+        } else if (_adjType == 'عجز / خصم' || _adjType == 'تالف') {
+          if (inputVal > oldQty) {
+            throw StateError(
+              'الكمية المطلوب خصمها أكبر من المتاح في المستودع (${_formatQtyValue(oldQty)}).',
+            );
+          }
+          changeQty = -inputVal;
+          newQty = oldQty - inputVal;
+        } else {
+          newQty = inputVal;
+          changeQty = newQty - oldQty;
+        }
 
         await _upsertWarehouseStockQtyDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
           warehouseName: _selectedWarehouse,
           qty: newQty,
@@ -5643,7 +7391,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
         final totalQty = await _sumWarehouseStockForItemDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
         );
 
@@ -5657,21 +7405,23 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
           if (whereEntry != null) {
             await txn.update(
               'items',
-              {qtyCol: _numOrInt(totalQty)},
+              {qtyCol: totalQty},
               where: '${whereEntry.key} = ?',
               whereArgs: [whereEntry.value],
             );
           }
         }
 
-        final cntRes =
-            await txn.rawQuery('SELECT COUNT(*) as c FROM stock_adjustments');
-        final nextSeq =
-            ((cntRes.isEmpty ? 0 : ((cntRes.first['c'] as num?)?.toInt() ?? 0)) +
-                    1)
-                .toString()
-                .padLeft(3, '0');
-        final refNo = 'ADJ-${_formatDateCompact(DateTime.now())}-$nextSeq';
+        final countRes = await txn.rawQuery(
+          'SELECT COUNT(*) as c FROM stock_adjustments',
+        );
+        final seq = (countRes.isEmpty
+                ? 0
+                : ((_JsonMap.from(countRes.first)['c'] as num?)?.toInt() ??
+                    0)) +
+            1;
+        final refNo =
+            'ADJ-${_formatDateCompact(DateTime.now())}-${seq.toString().padLeft(3, '0')}';
 
         final _SqlRow adjRow = {
           'ref_no': refNo,
@@ -5683,7 +7433,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
           'change_qty': changeQty,
           'new_qty': newQty,
           'reason': _reasonCtrl.text.trim(),
-          'date': nowStr,
+          'date': _formatDateTimeNow(),
         };
         await txn.insert('stock_adjustments', adjRow);
       });
@@ -5692,56 +7442,42 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
       Navigator.of(context).pop(true);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _errorMsg = 'تعذر حفظ التسوية: $e';
-        _saving = false;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر تنفيذ التسوية: $e'),
+        ),
+      );
+      setState(() => _saving = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final oldQty = _currentPreviewQty;
-    final inputVal = _parseDoubleSafe(_qtyCtrl.text).clamp(0.0, 1e12).toDouble();
-    final newQty = _computeNewQty(oldQty, inputVal);
-    final diff = newQty - oldQty;
-    final diffColor = diff >= 0 ? AppTheme.successGreen : AppTheme.dangerRed;
+    final oldQty = _currentQty;
+    final newQty = _previewNewQty();
+    final changeQty = newQty - oldQty;
+    final negativeWarn = newQty < 0;
 
     return Directionality(
       textDirection: TextDirection.rtl,
       child: AlertDialog(
-        title: const Text('تسوية جردية'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
+        title: const Text('تسوية جردية جديدة'),
+        content: SizedBox(
+          width: 420,
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (_errorMsg != null) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(8),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: _tint(AppTheme.dangerRed, 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      _errorMsg!,
-                      style: const TextStyle(
-                        color: AppTheme.dangerRed,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
                 DropdownButtonFormField<int>(
                   key: ValueKey('adj_item_$_selectedItemIndex'),
                   initialValue: _selectedItemIndex,
                   isExpanded: true,
+                  isDense: true,
                   decoration: const InputDecoration(
                     labelText: 'الصنف',
+                    prefixIcon: Icon(Icons.inventory_2_outlined),
                     isDense: true,
                   ),
                   items: List.generate(widget.items.length, (i) {
@@ -5757,11 +7493,9 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                     if (v == null) return;
                     setState(() {
                       _selectedItemIndex = v;
-                      final wh = _dlgItemWarehouse(widget.items[v]);
-                      if (widget.warehouses.contains(wh)) {
-                        _selectedWarehouse = wh;
+                      if (_adjType == 'جرد فعلي') {
+                        _qtyCtrl.text = _formatQtyValue(_currentQty);
                       }
-                      _syncDefaultQty();
                     });
                   },
                 ),
@@ -5769,9 +7503,10 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                 DropdownButtonFormField<String>(
                   key: ValueKey('adj_wh_$_selectedWarehouse'),
                   initialValue: _selectedWarehouse,
-                  isExpanded: true,
+                  isDense: true,
                   decoration: const InputDecoration(
                     labelText: 'المستودع',
+                    prefixIcon: Icon(Icons.warehouse_outlined),
                     isDense: true,
                   ),
                   items: widget.warehouses
@@ -5781,29 +7516,28 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                     if (v == null) return;
                     setState(() {
                       _selectedWarehouse = v;
-                      _syncDefaultQty();
+                      if (_adjType == 'جرد فعلي') {
+                        _qtyCtrl.text = _formatQtyValue(_currentQty);
+                      }
                     });
                   },
                 ),
                 const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  key: ValueKey('adj_type_$_adjType'),
-                  initialValue: _adjType,
-                  isExpanded: true,
-                  decoration: const InputDecoration(
-                    labelText: 'نوع التسوية',
-                    isDense: true,
-                  ),
-                  items: _adjTypes
-                      .map((t) => DropdownMenuItem(value: t, child: Text(t)))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v == null) return;
-                    setState(() {
-                      _adjType = v;
-                      _syncDefaultQty();
-                    });
-                  },
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: _adjTypes.map((t) {
+                    return ChoiceChip(
+                      label: Text(t, style: const TextStyle(fontSize: 11.5)),
+                      selected: _adjType == t,
+                      selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+                      onSelected: (_) => setState(() {
+                        _adjType = t;
+                        _qtyCtrl.text =
+                            t == 'جرد فعلي' ? _formatQtyValue(_currentQty) : '1';
+                      }),
+                    );
+                  }).toList(),
                 ),
                 const SizedBox(height: 10),
                 TextField(
@@ -5812,27 +7546,34 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                       const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(() {}),
                   decoration: InputDecoration(
-                    labelText: _adjType == _adjTypes[0]
-                        ? 'الكمية الفعلية الجديدة'
-                        : 'الكمية المراد تعديلها',
+                    labelText: _adjType == 'جرد فعلي'
+                        ? 'الكمية الفعلية بعد الجرد'
+                        : 'كمية التغيير',
+                    prefixIcon: const Icon(Icons.numbers_rounded),
                     isDense: true,
                   ),
                 ),
-                const SizedBox(height: 8),
+                const SizedBox(height: 10),
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(10),
                   decoration: BoxDecoration(
-                    color: _tint(diffColor, 0.1),
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: _tint(diffColor, 0.35)),
+                    color: _tint(
+                      negativeWarn
+                          ? AppTheme.dangerRed
+                          : (changeQty >= 0
+                              ? AppTheme.successGreen
+                              : AppTheme.accentGold),
+                      0.12,
+                    ),
+                    borderRadius: BorderRadius.circular(10),
                   ),
                   child: Text(
-                    'الحالي: ${_formatQtyValue(oldQty)}  ->  الجديد: ${_formatQtyValue(newQty)}  (الفرق: ${diff >= 0 ? "+" : ""}${_formatQtyValue(diff)})',
+                    'الرصيد الحالي: ${_formatQtyValue(oldQty)}   |   الفرق: ${changeQty >= 0 ? "+" : ""}${_formatQtyValue(changeQty)}   |   الجديد: ${_formatQtyValue(newQty)}',
                     style: TextStyle(
                       fontSize: 12,
                       fontWeight: FontWeight.bold,
-                      color: diffColor,
+                      color: negativeWarn ? AppTheme.dangerRed : null,
                     ),
                   ),
                 ),
@@ -5841,6 +7582,7 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
                   controller: _reasonCtrl,
                   decoration: const InputDecoration(
                     labelText: 'السبب / الملاحظة (اختياري)',
+                    prefixIcon: Icon(Icons.notes_rounded),
                     isDense: true,
                   ),
                 ),
@@ -5859,7 +7601,16 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
               foregroundColor: Colors.white,
             ),
             onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.check_rounded, size: 18),
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.check_rounded, size: 18),
             label: const Text('اعتماد التسوية'),
           ),
         ],
@@ -5868,18 +7619,17 @@ class _AdjustmentFormDialogState extends State<_AdjustmentFormDialog> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 6) نافذة التحويل بين المستودعات
-// ---------------------------------------------------------------------------
 class _TransferFormDialog extends StatefulWidget {
   final List<_JsonMap> items;
   final List<String> warehouses;
   final List<_JsonMap> warehouseStocks;
+  final _JsonMap? initialItem;
 
   const _TransferFormDialog({
     required this.items,
     required this.warehouses,
     required this.warehouseStocks,
+    this.initialItem,
   });
 
   @override
@@ -5887,21 +7637,47 @@ class _TransferFormDialog extends StatefulWidget {
 }
 
 class _TransferFormDialogState extends State<_TransferFormDialog> {
-  int _selectedItemIndex = 0;
-  late String _fromWh;
-  late String _toWh;
   final _qtyCtrl = TextEditingController(text: '1');
   final _noteCtrl = TextEditingController();
+
+  late int _selectedItemIndex;
+  late String _fromWarehouse;
+  late String _toWarehouse;
   bool _saving = false;
-  String? _errorMsg;
+
+  _JsonMap get _selectedItem => widget.items[_selectedItemIndex];
+
+  double get _availableFrom => _availableInWarehouse(
+        widget.warehouseStocks,
+        _selectedItem,
+        _fromWarehouse,
+      );
 
   @override
   void initState() {
     super.initState();
-    _fromWh = widget.warehouses.first;
-    _toWh = widget.warehouses.length > 1
-        ? widget.warehouses[1]
-        : widget.warehouses.first;
+    final idx = widget.initialItem != null
+        ? _findItemIndex(widget.items, widget.initialItem!)
+        : -1;
+    _selectedItemIndex = idx >= 0 ? idx : 0;
+    _pickSmartWarehouses();
+  }
+
+  void _pickSmartWarehouses() {
+    String bestFrom = widget.warehouses.first;
+    double bestQty = -1;
+    for (final wh in widget.warehouses) {
+      final q = _availableInWarehouse(widget.warehouseStocks, _selectedItem, wh);
+      if (q > bestQty) {
+        bestQty = q;
+        bestFrom = wh;
+      }
+    }
+    _fromWarehouse = bestFrom;
+    _toWarehouse = widget.warehouses.firstWhere(
+      (w) => w != _fromWarehouse,
+      orElse: () => widget.warehouses.first,
+    );
   }
 
   @override
@@ -5911,109 +7687,99 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
     super.dispose();
   }
 
-  double get _availableFrom => _availableInWarehouse(
-        widget.warehouseStocks,
-        widget.items[_selectedItemIndex],
-        _fromWh,
-      );
-
-  double get _availableTo => _availableInWarehouse(
-        widget.warehouseStocks,
-        widget.items[_selectedItemIndex],
-        _toWh,
-      );
-
   Future<void> _save() async {
-    if (_fromWh == _toWh) {
-      setState(() => _errorMsg = 'اختر مستودعاً مستقبِلاً مختلفاً عن المصدر.');
+    final qty = _parseDoubleSafe(_qtyCtrl.text, fallback: 0.0);
+    if (_fromWarehouse == _toWarehouse) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('يجب اختيار مستودع مستلم مختلف عن المستودع المصدر.'),
+        ),
+      );
       return;
     }
-    final qty = _parseDoubleSafe(_qtyCtrl.text);
     if (qty <= 0) {
-      setState(() => _errorMsg = 'أدخل كمية تحويل أكبر من صفر.');
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أدخل كمية تحويل أكبر من الصفر.'),
+        ),
+      );
       return;
     }
 
-    setState(() {
-      _saving = true;
-      _errorMsg = null;
-    });
-
+    setState(() => _saving = true);
     try {
       final db = await DbHelper.instance.database;
-      final item = widget.items[_selectedItemIndex];
-      final itemId = item['id'];
-      final itemName = _dlgItemName(item);
-      final itemCode = _dlgItemCode(item);
-      final nowStr = _formatDateTimeNow();
-
       await db.transaction((txn) async {
+        await _ensureInventoryTablesDb(txn);
+        final item = _selectedItem;
         final itemCols = await _readTableColumns(txn, 'items');
         final qtyCol = _pickColumn(itemCols, ['qty', 'quantity', 'stock']);
         final nameCol = _pickColumn(itemCols, ['name', 'item_name']);
         final codeCol = _pickColumn(itemCols, ['barcode', 'code', 'sku']);
 
-        final hasWs = await _hasAnyWarehouseStockForItemDb(
+        final itemId = itemCols.contains('id') ? item['id'] : null;
+        final itemName = _dlgItemName(item);
+        final itemBarcode = _dlgItemCode(item);
+
+        final hasAnyWs = await _hasAnyWarehouseStockForItemDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
         );
-        if (!hasWs) {
-          await _upsertWarehouseStockQtyDb(
-            txn,
-            itemId: itemId,
-            itemBarcode: itemCode,
-            itemName: itemName,
-            warehouseName: _dlgItemWarehouse(item),
-            qty: _dlgItemQty(item),
-          );
-        }
+        final defaultWh = _dlgItemWarehouse(item);
 
-        final liveFrom = await _readWarehouseStockQtyDb(
+        double fromQty = await _readWarehouseStockQtyDb(
               txn,
               itemId: itemId,
-              itemBarcode: itemCode,
+              itemBarcode: itemBarcode,
               itemName: itemName,
-              warehouseName: _fromWh,
+              warehouseName: _fromWarehouse,
             ) ??
-            0.0;
-        if (qty > liveFrom + 0.0001) {
+            ((!hasAnyWs && defaultWh == _fromWarehouse)
+                ? _dlgItemQty(item)
+                : 0.0);
+
+        if (qty > fromQty) {
           throw StateError(
-            'الكمية المتاحة في "$_fromWh" هي (${_formatQtyValue(liveFrom)}) فقط.',
+            'الكمية غير متوفرة في "$_fromWarehouse" (المتاح: ${_formatQtyValue(fromQty)}).',
           );
         }
 
-        final liveTo = await _readWarehouseStockQtyDb(
+        double toQty = await _readWarehouseStockQtyDb(
               txn,
               itemId: itemId,
-              itemBarcode: itemCode,
+              itemBarcode: itemBarcode,
               itemName: itemName,
-              warehouseName: _toWh,
+              warehouseName: _toWarehouse,
             ) ??
-            0.0;
+            ((!hasAnyWs && defaultWh == _toWarehouse)
+                ? _dlgItemQty(item)
+                : 0.0);
 
         await _upsertWarehouseStockQtyDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
-          warehouseName: _fromWh,
-          qty: (liveFrom - qty) < 0 ? 0.0 : (liveFrom - qty),
+          warehouseName: _fromWarehouse,
+          qty: fromQty - qty,
         );
         await _upsertWarehouseStockQtyDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
-          warehouseName: _toWh,
-          qty: liveTo + qty,
+          warehouseName: _toWarehouse,
+          qty: toQty + qty,
         );
 
         final totalQty = await _sumWarehouseStockForItemDb(
           txn,
           itemId: itemId,
-          itemBarcode: itemCode,
+          itemBarcode: itemBarcode,
           itemName: itemName,
         );
         if (qtyCol.isNotEmpty) {
@@ -6026,86 +7792,73 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
           if (whereEntry != null) {
             await txn.update(
               'items',
-              {qtyCol: _numOrInt(totalQty)},
+              {qtyCol: totalQty},
               where: '${whereEntry.key} = ?',
               whereArgs: [whereEntry.value],
             );
           }
         }
 
-        final cntRes =
-            await txn.rawQuery('SELECT COUNT(*) as c FROM stock_transfers');
-        final nextSeq =
-            ((cntRes.isEmpty ? 0 : ((cntRes.first['c'] as num?)?.toInt() ?? 0)) +
-                    1)
-                .toString()
-                .padLeft(3, '0');
-        final refNo = 'TRF-${_formatDateCompact(DateTime.now())}-$nextSeq';
+        final countRes = await txn.rawQuery(
+          'SELECT COUNT(*) as c FROM stock_transfers',
+        );
+        final seq = (countRes.isEmpty
+                ? 0
+                : ((_JsonMap.from(countRes.first)['c'] as num?)?.toInt() ??
+                    0)) +
+            1;
+        final refNo =
+            'TRF-${_formatDateCompact(DateTime.now())}-${seq.toString().padLeft(3, '0')}';
 
-        final _SqlRow trRow = {
+        final _SqlRow row = {
           'ref_no': refNo,
           'item_id': itemId,
           'item_name': itemName,
-          'from_warehouse': _fromWh,
-          'to_warehouse': _toWh,
+          'from_warehouse': _fromWarehouse,
+          'to_warehouse': _toWarehouse,
           'qty': qty,
           'note': _noteCtrl.text.trim(),
-          'date': nowStr,
+          'date': _formatDateTimeNow(),
         };
-        await txn.insert('stock_transfers', trRow);
+        await txn.insert('stock_transfers', row);
       });
 
       if (!mounted) return;
       Navigator.of(context).pop(true);
     } catch (e) {
       if (!mounted) return;
-      setState(() {
-        _errorMsg = '$e'.replaceFirst('Bad state: ', '');
-        _saving = false;
-      });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر تنفيذ التحويل: $e'),
+        ),
+      );
+      setState(() => _saving = false);
     }
   }
 
   @override
   Widget build(BuildContext context) {
-    final availFrom = _availableFrom;
-    final availTo = _availableTo;
-
+    final avail = _availableFrom;
     return Directionality(
       textDirection: TextDirection.rtl,
       child: AlertDialog(
-        title: const Text('تحويل مخزني بين المستودعات'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 440),
+        title: const Text('سند تحويل مخزني'),
+        content: SizedBox(
+          width: 420,
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (_errorMsg != null) ...[
-                  Container(
-                    width: double.infinity,
-                    padding: const EdgeInsets.all(8),
-                    margin: const EdgeInsets.only(bottom: 10),
-                    decoration: BoxDecoration(
-                      color: _tint(AppTheme.dangerRed, 0.12),
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    child: Text(
-                      _errorMsg!,
-                      style: const TextStyle(
-                        color: AppTheme.dangerRed,
-                        fontSize: 12,
-                      ),
-                    ),
-                  ),
-                ],
                 DropdownButtonFormField<int>(
                   key: ValueKey('tr_item_$_selectedItemIndex'),
                   initialValue: _selectedItemIndex,
                   isExpanded: true,
+                  isDense: true,
                   decoration: const InputDecoration(
                     labelText: 'الصنف',
+                    prefixIcon: Icon(Icons.inventory_2_outlined),
                     isDense: true,
                   ),
                   items: List.generate(widget.items.length, (i) {
@@ -6118,94 +7871,85 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
                     );
                   }),
                   onChanged: (v) {
-                    if (v != null) setState(() => _selectedItemIndex = v);
+                    if (v == null) return;
+                    setState(() {
+                      _selectedItemIndex = v;
+                      _pickSmartWarehouses();
+                    });
                   },
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  key: ValueKey('tr_from_$_fromWh'),
-                  initialValue: _fromWh,
-                  isExpanded: true,
+                  key: ValueKey('tr_from_$_fromWarehouse'),
+                  initialValue: _fromWarehouse,
+                  isDense: true,
                   decoration: const InputDecoration(
                     labelText: 'من مستودع (المصدر)',
+                    prefixIcon: Icon(Icons.outbox_rounded),
                     isDense: true,
                   ),
                   items: widget.warehouses
                       .map((w) => DropdownMenuItem(value: w, child: Text(w)))
                       .toList(),
                   onChanged: (v) {
-                    if (v != null) setState(() => _fromWh = v);
+                    if (v == null) return;
+                    setState(() {
+                      _fromWarehouse = v;
+                      if (_toWarehouse == _fromWarehouse) {
+                        _toWarehouse = widget.warehouses.firstWhere(
+                          (w) => w != _fromWarehouse,
+                          orElse: () => _fromWarehouse,
+                        );
+                      }
+                    });
                   },
                 ),
-                const SizedBox(height: 4),
+                const SizedBox(height: 6),
                 Text(
-                  'الرصيد المتاح بالمصدر: ${_formatQtyValue(availFrom)}',
+                  'المتاح في المصدر: ${_formatQtyValue(avail)} ${_dlgItemUnit(_selectedItem)}',
                   style: TextStyle(
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.bold,
-                    color: availFrom > 0
+                    color: avail > 0
                         ? AppTheme.successGreen
                         : AppTheme.dangerRed,
                   ),
                 ),
                 const SizedBox(height: 10),
                 DropdownButtonFormField<String>(
-                  key: ValueKey('tr_to_$_toWh'),
-                  initialValue: _toWh,
-                  isExpanded: true,
+                  key: ValueKey('tr_to_$_toWarehouse'),
+                  initialValue: _toWarehouse,
+                  isDense: true,
                   decoration: const InputDecoration(
-                    labelText: 'إلى مستودع (المستقبل)',
+                    labelText: 'إلى مستودع (الوجهة)',
+                    prefixIcon: Icon(Icons.move_to_inbox_rounded),
                     isDense: true,
                   ),
                   items: widget.warehouses
                       .map((w) => DropdownMenuItem(value: w, child: Text(w)))
                       .toList(),
                   onChanged: (v) {
-                    if (v != null) setState(() => _toWh = v);
+                    if (v == null) return;
+                    setState(() => _toWarehouse = v);
                   },
                 ),
-                const SizedBox(height: 4),
-                Text(
-                  'الرصيد الحالي بالمستقبل: ${_formatQtyValue(availTo)}',
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: AppTheme.isDark
-                        ? AppTheme.darkTextMuted
-                        : AppTheme.textMuted,
-                  ),
-                ),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _qtyCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(
-                          labelText: 'الكمية المحوّلة',
-                          isDense: true,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    OutlinedButton(
-                      onPressed: availFrom > 0
-                          ? () => setState(
-                                () => _qtyCtrl.text =
-                                    _numOrInt(availFrom).toString(),
-                              )
-                          : null,
-                      child: const Text('الكل'),
-                    ),
-                  ],
+                TextField(
+                  controller: _qtyCtrl,
+                  keyboardType:
+                      const TextInputType.numberWithOptions(decimal: true),
+                  decoration: const InputDecoration(
+                    labelText: 'الكمية المحوّلة',
+                    prefixIcon: Icon(Icons.numbers_rounded),
+                    isDense: true,
+                  ),
                 ),
                 const SizedBox(height: 10),
                 TextField(
                   controller: _noteCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'ملاحظة السند (اختياري)',
+                    labelText: 'ملاحظة / سبب التحويل (اختياري)',
+                    prefixIcon: Icon(Icons.notes_rounded),
                     isDense: true,
                   ),
                 ),
@@ -6224,7 +7968,16 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
               foregroundColor: Colors.white,
             ),
             onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.swap_horiz_rounded, size: 18),
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.swap_horiz_rounded, size: 18),
             label: const Text('تنفيذ التحويل'),
           ),
         ],
@@ -6233,649 +7986,503 @@ class _TransferFormDialogState extends State<_TransferFormDialog> {
   }
 }
 
-// ---------------------------------------------------------------------------
-// 7) محرر مقاس الملصق القابل لإعادة الاستخدام (50×20 / 60×20 / A4 3×8 / مخصص)
-// ---------------------------------------------------------------------------
-class _LabelConfigEditor extends StatefulWidget {
-  final _LabelPrintConfig config;
-  final ValueChanged<_LabelPrintConfig> onChanged;
-  final bool saveAsDefault;
-  final ValueChanged<bool> onSaveAsDefaultChanged;
-  final bool lockSaveAsDefault;
-  final ValueChanged<String?>? onErrorChanged;
+class _BatchSerialGeneratorDialog extends StatefulWidget {
+  final List<_JsonMap> items;
+  final List<String> warehouses;
+  final _JsonMap? initialItem;
+  final int Function(_JsonMap item) existingSerialsCountOf;
 
-  const _LabelConfigEditor({
-    required this.config,
-    required this.onChanged,
-    required this.saveAsDefault,
-    required this.onSaveAsDefaultChanged,
-    this.lockSaveAsDefault = false,
-    this.onErrorChanged,
+  const _BatchSerialGeneratorDialog({
+    required this.items,
+    required this.warehouses,
+    this.initialItem,
+    required this.existingSerialsCountOf,
   });
 
   @override
-  State<_LabelConfigEditor> createState() => _LabelConfigEditorState();
+  State<_BatchSerialGeneratorDialog> createState() =>
+      _BatchSerialGeneratorDialogState();
 }
 
-class _LabelConfigEditorState extends State<_LabelConfigEditor> {
-  late final TextEditingController _widthCtrl;
-  late final TextEditingController _heightCtrl;
-  String? _dimError;
+class _BatchSerialGeneratorDialogState
+    extends State<_BatchSerialGeneratorDialog> {
+  final _prefixCtrl = TextEditingController(text: 'SN');
+  final _countCtrl = TextEditingController(text: '5');
+  final _noteCtrl = TextEditingController();
+
+  late int _selectedItemIndex;
+  late String _selectedWarehouse;
+  bool _saving = false;
+
+  _JsonMap get _selectedItem => widget.items[_selectedItemIndex];
 
   @override
   void initState() {
     super.initState();
-    _widthCtrl = TextEditingController(text: _formatMm(widget.config.widthMm));
-    _heightCtrl =
-        TextEditingController(text: _formatMm(widget.config.heightMm));
+    final idx = widget.initialItem != null
+        ? _findItemIndex(widget.items, widget.initialItem!)
+        : -1;
+    _selectedItemIndex = idx >= 0 ? idx : 0;
+    final defaultWh = _dlgItemWarehouse(_selectedItem);
+    _selectedWarehouse = widget.warehouses.contains(defaultWh)
+        ? defaultWh
+        : widget.warehouses.first;
+    _suggestPrefix();
+  }
+
+  void _suggestPrefix() {
+    final code = _dlgItemCode(_selectedItem);
+    if (code.isNotEmpty) {
+      _prefixCtrl.text = _sanitizeAsciiPrefix(code, fallback: 'SN');
+    } else {
+      _prefixCtrl.text = 'SN';
+    }
   }
 
   @override
   void dispose() {
-    _widthCtrl.dispose();
-    _heightCtrl.dispose();
+    _prefixCtrl.dispose();
+    _countCtrl.dispose();
+    _noteCtrl.dispose();
     super.dispose();
   }
 
-  void _selectPreset(_LabelPreset preset) {
-    setState(() => _dimError = null);
-    widget.onErrorChanged?.call(null);
-
-    if (preset.id == 'custom') {
-      final w = widget.config.isA4Grid ? 50.0 : widget.config.widthMm;
-      final h = widget.config.isA4Grid ? 20.0 : widget.config.heightMm;
-      _widthCtrl.text = _formatMm(w);
-      _heightCtrl.text = _formatMm(h);
-      widget.onChanged(
-        widget.config.copyWith(
-          presetId: 'custom',
-          widthMm: w,
-          heightMm: h,
-          isA4Grid: false,
+  Future<void> _generate() async {
+    final count = _parseIntSafe(_countCtrl.text, fallback: 0);
+    if (count < 1 || count > 500) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أدخل عدداً صحيحاً بين 1 و 500.'),
         ),
       );
       return;
     }
 
-    _widthCtrl.text = _formatMm(preset.widthMm);
-    _heightCtrl.text = _formatMm(preset.heightMm);
-    widget.onChanged(
-      widget.config.copyWith(
-        presetId: preset.id,
-        widthMm: preset.widthMm,
-        heightMm: preset.heightMm,
-        isA4Grid: preset.isA4Grid,
-        a4Columns: preset.a4Columns,
-        a4Rows: preset.a4Rows,
-      ),
-    );
-  }
+    final prefix = _sanitizeAsciiPrefix(_prefixCtrl.text, fallback: 'SN');
+    setState(() => _saving = true);
+    try {
+      final db = await DbHelper.instance.database;
+      int inserted = 0;
+      await db.transaction((txn) async {
+        await _ensureInventoryTablesDb(txn);
+        final item = _selectedItem;
+        final cols = await _readTableColumns(txn, 'items');
+        final itemId = cols.contains('id') ? item['id'] : null;
+        final serials = await _generateUniqueSerialsBatchDb(
+          txn,
+          count: count,
+          prefix: prefix,
+        );
+        inserted = await _insertSerialBatchDb(
+          txn,
+          serials: serials,
+          itemId: itemId,
+          itemBarcode: _dlgItemCode(item),
+          itemName: _dlgItemName(item),
+          warehouseName: _selectedWarehouse,
+          status: 'متاح',
+          note: _noteCtrl.text.trim(),
+        );
+      });
 
-  void _onCustomDimChanged() {
-    final w = _parseDoubleSafe(_widthCtrl.text, fallback: -1);
-    final h = _parseDoubleSafe(_heightCtrl.text, fallback: -1);
-    if (w < 25 || w > 210 || h < 12 || h > 297) {
-      const msg = 'العرض يجب أن يكون بين 25 و 210 مم، والارتفاع بين 12 و 297 مم.';
-      setState(() => _dimError = msg);
-      widget.onErrorChanged?.call(msg);
-      return;
+      if (!mounted) return;
+      Navigator.of(context).pop(inserted);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر توليد الأرقام التسلسلية: $e'),
+        ),
+      );
+      setState(() => _saving = false);
     }
-    setState(() => _dimError = null);
-    widget.onErrorChanged?.call(null);
-    widget.onChanged(
-      widget.config.copyWith(
-        presetId: 'custom',
-        widthMm: w,
-        heightMm: h,
-        isA4Grid: false,
-      ),
-    );
   }
 
-  Widget _buildPreview() {
-    final cfg = widget.config;
-    final borderColor =
-        AppTheme.isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-    final textColor =
-        AppTheme.isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+  @override
+  Widget build(BuildContext context) {
+    final existingCount = widget.existingSerialsCountOf(_selectedItem);
+    final sanitizedPrefix =
+        _sanitizeAsciiPrefix(_prefixCtrl.text, fallback: 'SN');
 
-    if (cfg.isA4Grid) {
-      return Center(
-        child: Container(
-          width: 78,
-          height: 108,
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            color: Colors.white,
-            borderRadius: BorderRadius.circular(4),
-            border: Border.all(color: borderColor),
-          ),
-          child: Column(
-            children: List.generate(cfg.a4Rows.clamp(4, 12), (_) {
-              return Expanded(
-                child: Row(
-                  children: List.generate(cfg.a4Columns.clamp(2, 5), (_) {
-                    return Expanded(
-                      child: Container(
-                        margin: const EdgeInsets.all(1),
-                        decoration: BoxDecoration(
-                          border: Border.all(
-                            color: _tint(AppTheme.primaryTeal, 0.5),
-                            width: 0.6,
-                          ),
-                        ),
+    return Directionality(
+      textDirection: TextDirection.rtl,
+      child: AlertDialog(
+        title: const Text('توليد دفعة أرقام تسلسلية'),
+        content: SizedBox(
+          width: 420,
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                DropdownButtonFormField<int>(
+                  key: ValueKey('bsn_item_$_selectedItemIndex'),
+                  initialValue: _selectedItemIndex,
+                  isExpanded: true,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'الصنف',
+                    prefixIcon: Icon(Icons.inventory_2_outlined),
+                    isDense: true,
+                  ),
+                  items: List.generate(widget.items.length, (i) {
+                    return DropdownMenuItem(
+                      value: i,
+                      child: Text(
+                        _dlgItemName(widget.items[i]),
+                        overflow: TextOverflow.ellipsis,
                       ),
                     );
                   }),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() {
+                      _selectedItemIndex = v;
+                      final wh = _dlgItemWarehouse(_selectedItem);
+                      if (widget.warehouses.contains(wh)) {
+                        _selectedWarehouse = wh;
+                      }
+                      _suggestPrefix();
+                    });
+                  },
                 ),
-              );
-            }),
-          ),
-        ),
-      );
-    }
-
-    final ratio = (cfg.widthMm / cfg.heightMm).clamp(0.7, 4.5);
-    return Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 210, maxHeight: 92),
-        child: AspectRatio(
-          aspectRatio: ratio,
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(4),
-              border: Border.all(color: AppTheme.primaryTeal, width: 1.1),
-            ),
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                if (cfg.includeHeader)
-                  const Text(
-                    'ONYX NEBRAS ERP',
-                    maxLines: 1,
-                    style: TextStyle(
-                      fontSize: 6.5,
-                      color: Colors.black54,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                const Text(
-                  'اسم الصنف التجريبي',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 7.5,
-                    color: Colors.black87,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                Expanded(
-                  child: Container(
-                    margin: const EdgeInsets.symmetric(vertical: 2),
-                    decoration: BoxDecoration(
-                      border: Border.symmetric(
-                        vertical: BorderSide(color: Colors.black87, width: 1.5),
-                      ),
-                      color: Colors.black12,
-                    ),
-                    alignment: Alignment.center,
-                    child: const Text(
-                      '||| || |||| || |||',
-                      style: TextStyle(
-                        fontSize: 10,
-                        letterSpacing: 1.0,
-                        color: Colors.black87,
-                        fontWeight: FontWeight.w900,
-                      ),
-                    ),
-                  ),
-                ),
+                const SizedBox(height: 6),
                 Text(
-                  cfg.includePrice
-                      ? 'ONX-00001  |  \$10.00'
-                      : (cfg.includeSku ? 'SKU: ONX-00001' : 'ONX-00001'),
-                  maxLines: 1,
-                  style: TextStyle(
-                    fontSize: 6.8,
-                    color: textColor == AppTheme.darkTextMuted
-                        ? Colors.black87
-                        : Colors.black87,
+                  'الأرقام التسلسلية المسجلة حالياً لهذا الصنف: $existingCount',
+                  style: const TextStyle(
+                    fontSize: 11.5,
+                    color: AppTheme.textMuted,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  key: ValueKey('bsn_wh_$_selectedWarehouse'),
+                  initialValue: _selectedWarehouse,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'المستودع',
+                    prefixIcon: Icon(Icons.warehouse_outlined),
+                    isDense: true,
+                  ),
+                  items: widget.warehouses
+                      .map((w) => DropdownMenuItem(value: w, child: Text(w)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() => _selectedWarehouse = v);
+                  },
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _prefixCtrl,
+                        textDirection: TextDirection.ltr,
+                        onChanged: (_) => setState(() {}),
+                        decoration: const InputDecoration(
+                          labelText: 'البادئة (ASCII)',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _countCtrl,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: 'العدد (1 - 500)',
+                          isDense: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'معاينة البادئة المعتمدة: $sanitizedPrefix-...',
+                  style: const TextStyle(
+                    fontSize: 11,
                     fontWeight: FontWeight.bold,
+                    color: AppTheme.brightTeal,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _noteCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'ملاحظة الدفعة (اختياري)',
+                    prefixIcon: Icon(Icons.notes_rounded),
+                    isDense: true,
                   ),
                 ),
               ],
             ),
           ),
         ),
+        actions: [
+          TextButton(
+            onPressed: _saving ? null : () => Navigator.of(context).pop(),
+            child: const Text('إلغاء'),
+          ),
+          ElevatedButton.icon(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: AppTheme.primaryTeal,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: _saving ? null : _generate,
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
+                    ),
+                  )
+                : const Icon(Icons.auto_fix_high_rounded, size: 18),
+            label: const Text('توليد وحفظ'),
+          ),
+        ],
       ),
     );
   }
-
-  @override
-  Widget build(BuildContext context) {
-    final cfg = widget.config;
-    final mutedColor =
-        AppTheme.isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text(
-          'مقاس الملصق:',
-          style: TextStyle(
-            fontSize: 12.5,
-            fontWeight: FontWeight.bold,
-            color: AppTheme.isDark
-                ? AppTheme.darkTextPrimary
-                : AppTheme.textDark,
-          ),
-        ),
-        const SizedBox(height: 6),
-        Wrap(
-          spacing: 6,
-          runSpacing: 6,
-          children: _kLabelPresets.map((p) {
-            final selected = cfg.presetId == p.id;
-            return ChoiceChip(
-              label: Text(p.label, style: const TextStyle(fontSize: 11)),
-              selected: selected,
-              selectedColor: _tint(AppTheme.primaryTeal, 0.25),
-              onSelected: (_) => _selectPreset(p),
-            );
-          }).toList(),
-        ),
-        if (cfg.presetId == 'custom') ...[
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  controller: _widthCtrl,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  onChanged: (_) => _onCustomDimChanged(),
-                  decoration: const InputDecoration(
-                    labelText: 'العرض (مم)',
-                    isDense: true,
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: TextField(
-                  controller: _heightCtrl,
-                  keyboardType:
-                      const TextInputType.numberWithOptions(decimal: true),
-                  onChanged: (_) => _onCustomDimChanged(),
-                  decoration: const InputDecoration(
-                    labelText: 'الارتفاع (مم)',
-                    isDense: true,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (_dimError != null) ...[
-            const SizedBox(height: 4),
-            Text(
-              _dimError!,
-              style: const TextStyle(fontSize: 11, color: AppTheme.dangerRed),
-            ),
-          ],
-        ],
-        if (cfg.isA4Grid) ...[
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                child: DropdownButtonFormField<int>(
-                  key: ValueKey('a4_cols_${cfg.a4Columns}'),
-                  initialValue: cfg.a4Columns,
-                  decoration: const InputDecoration(
-                    labelText: 'الأعمدة',
-                    isDense: true,
-                  ),
-                  items: [2, 3, 4, 5]
-                      .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      widget.onChanged(cfg.copyWith(a4Columns: v));
-                    }
-                  },
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: DropdownButtonFormField<int>(
-                  key: ValueKey('a4_rows_${cfg.a4Rows}'),
-                  initialValue: cfg.a4Rows,
-                  decoration: const InputDecoration(
-                    labelText: 'الصفوف',
-                    isDense: true,
-                  ),
-                  items: [4, 5, 6, 7, 8, 9, 10, 11, 12]
-                      .map((n) => DropdownMenuItem(value: n, child: Text('$n')))
-                      .toList(),
-                  onChanged: (v) {
-                    if (v != null) {
-                      widget.onChanged(cfg.copyWith(a4Rows: v));
-                    }
-                  },
-                ),
-              ),
-            ],
-          ),
-        ],
-        const SizedBox(height: 8),
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.all(8),
-          decoration: BoxDecoration(
-            color: AppTheme.isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg,
-            borderRadius: BorderRadius.circular(8),
-            border: Border.all(
-              color:
-                  AppTheme.isDark ? AppTheme.darkBorder : AppTheme.borderLight,
-            ),
-          ),
-          child: Column(
-            children: [
-              _buildPreview(),
-              const SizedBox(height: 4),
-              Text(
-                cfg.isCompact
-                    ? 'معاينة تقريبية (${cfg.displaySummary}) — تفعيل الوضع المضغوط تلقائياً'
-                    : 'معاينة تقريبية (${cfg.displaySummary})',
-                style: TextStyle(fontSize: 10, color: mutedColor),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 4),
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          controlAffinity: ListTileControlAffinity.leading,
-          value: cfg.includeHeader,
-          title: const Text(
-            'إظهار ترويسة النظام (ONYX NEBRAS ERP)',
-            style: TextStyle(fontSize: 12),
-          ),
-          onChanged: (v) =>
-              widget.onChanged(cfg.copyWith(includeHeader: v ?? false)),
-        ),
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          controlAffinity: ListTileControlAffinity.leading,
-          value: cfg.includeSku,
-          title: const Text(
-            'إظهار رمز SKU',
-            style: TextStyle(fontSize: 12),
-          ),
-          onChanged: (v) =>
-              widget.onChanged(cfg.copyWith(includeSku: v ?? false)),
-        ),
-        CheckboxListTile(
-          contentPadding: EdgeInsets.zero,
-          dense: true,
-          controlAffinity: ListTileControlAffinity.leading,
-          value: cfg.includePrice,
-          title: const Text(
-            'إظهار سعر البيع',
-            style: TextStyle(fontSize: 12),
-          ),
-          onChanged: (v) =>
-              widget.onChanged(cfg.copyWith(includePrice: v ?? false)),
-        ),
-        if (!widget.lockSaveAsDefault)
-          CheckboxListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            controlAffinity: ListTileControlAffinity.leading,
-            value: widget.saveAsDefault,
-            title: const Text(
-              'حفظ هذا المقاس كافتراضي للطباعة القادمة',
-              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold),
-            ),
-            onChanged: (v) => widget.onSaveAsDefaultChanged(v ?? false),
-          ),
-      ],
-    );
-  }
 }
 
-// ---------------------------------------------------------------------------
-// 8) نافذة طباعة باركود / سيريال الصنف
-// ---------------------------------------------------------------------------
-class _BarcodePrintDialog extends StatefulWidget {
-  final String itemName;
-  final String barcodeValue;
-  final String itemSerial;
-  final List<String> availableSerials;
-  final _LabelPrintConfig initialConfig;
+class _AddSingleSerialDialog extends StatefulWidget {
+  final List<_JsonMap> items;
+  final List<String> warehouses;
+  final _JsonMap? initialItem;
 
-  const _BarcodePrintDialog({
-    required this.itemName,
-    required this.barcodeValue,
-    required this.itemSerial,
-    required this.availableSerials,
-    required this.initialConfig,
+  const _AddSingleSerialDialog({
+    required this.items,
+    required this.warehouses,
+    this.initialItem,
   });
 
   @override
-  State<_BarcodePrintDialog> createState() => _BarcodePrintDialogState();
+  State<_AddSingleSerialDialog> createState() => _AddSingleSerialDialogState();
 }
 
-class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
-  final _countCtrl = TextEditingController(text: '1');
-  late _LabelPrintConfig _config;
-  late Set<String> _selectedSerials;
-  bool _printSerialsMode = false;
-  bool _includeItemSerial = false;
-  bool _saveAsDefault = false;
-  String? _dimError;
+class _AddSingleSerialDialogState extends State<_AddSingleSerialDialog> {
+  final _serialCtrl = TextEditingController();
+  final _noteCtrl = TextEditingController();
+
+  static const List<String> _statuses = ['متاح', 'مرتجع', 'تالف', 'مباع'];
+
+  late int _selectedItemIndex;
+  late String _selectedWarehouse;
+  String _status = 'متاح';
+  bool _saving = false;
+
+  _JsonMap get _selectedItem => widget.items[_selectedItemIndex];
 
   @override
   void initState() {
     super.initState();
-    _config = widget.initialConfig;
-    _selectedSerials = Set<String>.from(widget.availableSerials);
-    _includeItemSerial = widget.itemSerial.isNotEmpty;
+    final idx = widget.initialItem != null
+        ? _findItemIndex(widget.items, widget.initialItem!)
+        : -1;
+    _selectedItemIndex = idx >= 0 ? idx : 0;
+    final defaultWh = _dlgItemWarehouse(_selectedItem);
+    _selectedWarehouse = widget.warehouses.contains(defaultWh)
+        ? defaultWh
+        : widget.warehouses.first;
   }
 
   @override
   void dispose() {
-    _countCtrl.dispose();
+    _serialCtrl.dispose();
+    _noteCtrl.dispose();
     super.dispose();
   }
 
-  void _submit() {
-    if (_dimError != null) return;
-    if (_printSerialsMode && _selectedSerials.isEmpty) return;
-    final count = _parseIntSafe(_countCtrl.text, fallback: 1).clamp(1, 100);
-    Navigator.of(context).pop(
-      _BarcodePrintRequest(
-        printSerials: _printSerialsMode,
-        count: count,
-        includeItemSerial: _includeItemSerial,
-        serials: _selectedSerials.toList(),
-        config: _config,
-        saveAsDefault: _saveAsDefault,
-      ),
-    );
+  Future<void> _save() async {
+    final sn = _serialCtrl.text.trim();
+    if (sn.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('أدخل أو امسح الرقم التسلسلي / IMEI أولاً.'),
+        ),
+      );
+      return;
+    }
+    if (!_asciiBarcodeRegex.hasMatch(sn)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('الرقم التسلسلي يجب أن يكون بأحرف إنجليزية وأرقام بدون مسافات.'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _saving = true);
+    try {
+      final db = await DbHelper.instance.database;
+      await _ensureInventoryTablesDb(db);
+      final dup = await db.query(
+        'item_serials',
+        columns: ['id'],
+        where: 'LOWER(serial_no) = LOWER(?)',
+        whereArgs: [sn],
+        limit: 1,
+      );
+      if (dup.isNotEmpty) {
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: AppTheme.dangerRed,
+            content: Text('هذا الرقم التسلسلي / IMEI مسجل مسبقاً.'),
+          ),
+        );
+        setState(() => _saving = false);
+        return;
+      }
+
+      final item = _selectedItem;
+      final cols = await _readTableColumns(db, 'items');
+      final inserted = await _insertSerialBatchDb(
+        db,
+        serials: [sn],
+        itemId: cols.contains('id') ? item['id'] : null,
+        itemBarcode: _dlgItemCode(item),
+        itemName: _dlgItemName(item),
+        warehouseName: _selectedWarehouse,
+        status: _status,
+        note: _noteCtrl.text.trim(),
+      );
+      if (inserted == 0) {
+        throw StateError('تعذر إدراج الرقم التسلسلي (ربما مكرر).');
+      }
+
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          backgroundColor: AppTheme.dangerRed,
+          content: Text('تعذر حفظ الرقم التسلسلي: $e'),
+        ),
+      );
+      setState(() => _saving = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    final canSubmit = _dimError == null &&
-        (!_printSerialsMode || _selectedSerials.isNotEmpty);
-
     return Directionality(
       textDirection: TextDirection.rtl,
       child: AlertDialog(
-        title: const Text('طباعة ملصقات الباركود'),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 460),
+        title: const Text('إضافة رقم تسلسلي / IMEI مفرد'),
+        content: SizedBox(
+          width: 420,
           child: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(
-                  widget.itemName,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13.5,
+                DropdownButtonFormField<int>(
+                  key: ValueKey('ssn_item_$_selectedItemIndex'),
+                  initialValue: _selectedItemIndex,
+                  isExpanded: true,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'الصنف',
+                    prefixIcon: Icon(Icons.inventory_2_outlined),
+                    isDense: true,
                   ),
+                  items: List.generate(widget.items.length, (i) {
+                    return DropdownMenuItem(
+                      value: i,
+                      child: Text(
+                        _dlgItemName(widget.items[i]),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    );
+                  }),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() {
+                      _selectedItemIndex = v;
+                      final wh = _dlgItemWarehouse(_selectedItem);
+                      if (widget.warehouses.contains(wh)) {
+                        _selectedWarehouse = wh;
+                      }
+                    });
+                  },
                 ),
-                Directionality(
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  key: ValueKey('ssn_wh_$_selectedWarehouse'),
+                  initialValue: _selectedWarehouse,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'المستودع',
+                    prefixIcon: Icon(Icons.warehouse_outlined),
+                    isDense: true,
+                  ),
+                  items: widget.warehouses
+                      .map((w) => DropdownMenuItem(value: w, child: Text(w)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() => _selectedWarehouse = v);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _serialCtrl,
                   textDirection: TextDirection.ltr,
-                  child: Text(
-                    'Barcode: ${widget.barcodeValue}',
-                    style: TextStyle(
-                      fontSize: 11.5,
-                      color: AppTheme.isDark
-                          ? AppTheme.darkTextMuted
-                          : AppTheme.textMuted,
+                  decoration: InputDecoration(
+                    labelText: 'الرقم التسلسلي / IMEI *',
+                    prefixIcon: const Icon(Icons.confirmation_number_outlined),
+                    isDense: true,
+                    suffixIcon: IconButton(
+                      tooltip: 'مسح بالكاميرا',
+                      onPressed: () async {
+                        final code = await BarcodeScannerSheet.scan(context);
+                        if (!mounted ||
+                            code == null ||
+                            code.trim().isEmpty) {
+                          return;
+                        }
+                        setState(() => _serialCtrl.text = code.trim());
+                      },
+                      icon: const Icon(Icons.qr_code_scanner_rounded),
                     ),
                   ),
                 ),
                 const SizedBox(height: 10),
-                if (widget.availableSerials.isNotEmpty) ...[
-                  Wrap(
-                    spacing: 6,
-                    runSpacing: 6,
-                    children: [
-                      ChoiceChip(
-                        label: const Text(
-                          'باركود الصنف',
-                          style: TextStyle(fontSize: 11.5),
-                        ),
-                        selected: !_printSerialsMode,
-                        selectedColor: _tint(AppTheme.primaryTeal, 0.25),
-                        onSelected: (_) =>
-                            setState(() => _printSerialsMode = false),
-                      ),
-                      ChoiceChip(
-                        label: Text(
-                          'الأرقام التسلسلية (${widget.availableSerials.length})',
-                          style: const TextStyle(fontSize: 11.5),
-                        ),
-                        selected: _printSerialsMode,
-                        selectedColor: _tint(AppTheme.primaryTeal, 0.25),
-                        onSelected: (_) =>
-                            setState(() => _printSerialsMode = true),
-                      ),
-                    ],
+                DropdownButtonFormField<String>(
+                  key: ValueKey('ssn_status_$_status'),
+                  initialValue: _status,
+                  isDense: true,
+                  decoration: const InputDecoration(
+                    labelText: 'الحالة',
+                    prefixIcon: Icon(Icons.flag_outlined),
+                    isDense: true,
                   ),
-                  const SizedBox(height: 10),
-                ],
-                if (!_printSerialsMode) ...[
-                  TextField(
-                    controller: _countCtrl,
-                    keyboardType: TextInputType.number,
-                    decoration: const InputDecoration(
-                      labelText: 'عدد الملصقات (1 - 100)',
-                      isDense: true,
-                    ),
+                  items: _statuses
+                      .map((s) => DropdownMenuItem(value: s, child: Text(s)))
+                      .toList(),
+                  onChanged: (v) {
+                    if (v == null) return;
+                    setState(() => _status = v);
+                  },
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _noteCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'ملاحظة (اختياري)',
+                    prefixIcon: Icon(Icons.notes_rounded),
+                    isDense: true,
                   ),
-                  const SizedBox(height: 6),
-                  Wrap(
-                    spacing: 6,
-                    children: [1, 2, 5, 10, 20].map((n) {
-                      return ActionChip(
-                        label: Text('$n', style: const TextStyle(fontSize: 11)),
-                        onPressed: () => setState(() => _countCtrl.text = '$n'),
-                      );
-                    }).toList(),
-                  ),
-                  if (widget.itemSerial.isNotEmpty)
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      dense: true,
-                      controlAffinity: ListTileControlAffinity.leading,
-                      value: _includeItemSerial,
-                      title: Text(
-                        'تضمين S/N الصنف (${widget.itemSerial})',
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      onChanged: (v) =>
-                          setState(() => _includeItemSerial = v ?? false),
-                    ),
-                ] else ...[
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      Text(
-                        'المحدد: ${_selectedSerials.length} / ${widget.availableSerials.length}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                      Row(
-                        children: [
-                          TextButton(
-                            onPressed: () => setState(() {
-                              _selectedSerials =
-                                  Set<String>.from(widget.availableSerials);
-                            }),
-                            child: const Text('الكل'),
-                          ),
-                          TextButton(
-                            onPressed: () =>
-                                setState(() => _selectedSerials.clear()),
-                            child: const Text('مسح'),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                  ConstrainedBox(
-                    constraints: const BoxConstraints(maxHeight: 130),
-                    child: SingleChildScrollView(
-                      child: Wrap(
-                        spacing: 6,
-                        runSpacing: 6,
-                        children: widget.availableSerials.map((sn) {
-                          final sel = _selectedSerials.contains(sn);
-                          return FilterChip(
-                            label: Directionality(
-                              textDirection: TextDirection.ltr,
-                              child: Text(
-                                sn,
-                                style: const TextStyle(fontSize: 10.5),
-                              ),
-                            ),
-                            selected: sel,
-                            onSelected: (v) {
-                              setState(() {
-                                if (v) {
-                                  _selectedSerials.add(sn);
-                                } else {
-                                  _selectedSerials.remove(sn);
-                                }
-                              });
-                            },
-                          );
-                        }).toList(),
-                      ),
-                    ),
-                  ),
-                ],
-                const Divider(height: 18),
-                _LabelConfigEditor(
-                  config: _config,
-                  onChanged: (c) => setState(() => _config = c),
-                  saveAsDefault: _saveAsDefault,
-                  onSaveAsDefaultChanged: (v) =>
-                      setState(() => _saveAsDefault = v),
-                  onErrorChanged: (err) => setState(() => _dimError = err),
                 ),
               ],
             ),
@@ -6883,7 +8490,7 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
         ),
         actions: [
           TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: _saving ? null : () => Navigator.of(context).pop(false),
             child: const Text('إلغاء'),
           ),
           ElevatedButton.icon(
@@ -6891,117 +8498,18 @@ class _BarcodePrintDialogState extends State<_BarcodePrintDialog> {
               backgroundColor: AppTheme.primaryTeal,
               foregroundColor: Colors.white,
             ),
-            onPressed: canSubmit ? _submit : null,
-            icon: const Icon(Icons.print_rounded, size: 18),
-            label: Text(
-              _printSerialsMode
-                  ? 'طباعة (${_selectedSerials.length})'
-                  : 'طباعة',
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-// ---------------------------------------------------------------------------
-// 9) نافذة إعداد المقاس الافتراضي أو طباعة ملصقات الأرقام التسلسلية
-// ---------------------------------------------------------------------------
-class _SerialLabelPrintDialog extends StatefulWidget {
-  final String title;
-  final String confirmLabel;
-  final int labelCount;
-  final _LabelPrintConfig initialConfig;
-  final bool defaultSaveAsDefault;
-
-  const _SerialLabelPrintDialog({
-    required this.title,
-    required this.confirmLabel,
-    required this.labelCount,
-    required this.initialConfig,
-    this.defaultSaveAsDefault = false,
-  });
-
-  @override
-  State<_SerialLabelPrintDialog> createState() =>
-      _SerialLabelPrintDialogState();
-}
-
-class _SerialLabelPrintDialogState extends State<_SerialLabelPrintDialog> {
-  late _LabelPrintConfig _config;
-  late bool _saveAsDefault;
-  String? _dimError;
-
-  @override
-  void initState() {
-    super.initState();
-    _config = widget.initialConfig;
-    _saveAsDefault = widget.defaultSaveAsDefault;
-  }
-
-  void _submit() {
-    if (_dimError != null) return;
-    Navigator.of(context).pop(
-      _SerialPrintRequest(
-        config: _config,
-        saveAsDefault: widget.defaultSaveAsDefault ? true : _saveAsDefault,
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        title: Text(widget.title),
-        content: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 460),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                if (widget.labelCount > 0) ...[
-                  Text(
-                    'عدد الملصقات الجاهزة للطباعة: ${widget.labelCount}',
-                    style: const TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.bold,
+            onPressed: _saving ? null : _save,
+            icon: _saving
+                ? const SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2,
+                      color: Colors.white,
                     ),
-                  ),
-                  const SizedBox(height: 10),
-                ],
-                _LabelConfigEditor(
-                  config: _config,
-                  onChanged: (c) => setState(() => _config = c),
-                  saveAsDefault: _saveAsDefault,
-                  lockSaveAsDefault: widget.defaultSaveAsDefault,
-                  onSaveAsDefaultChanged: (v) =>
-                      setState(() => _saveAsDefault = v),
-                  onErrorChanged: (err) => setState(() => _dimError = err),
-                ),
-              ],
-            ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryTeal,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: _dimError == null ? _submit : null,
-            icon: Icon(
-              widget.labelCount > 0 ? Icons.print_rounded : Icons.save_rounded,
-              size: 18,
-            ),
-            label: Text(widget.confirmLabel),
+                  )
+                : const Icon(Icons.save_rounded, size: 18),
+            label: const Text('حفظ'),
           ),
         ],
       ),
