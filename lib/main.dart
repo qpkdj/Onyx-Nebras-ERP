@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -8,6 +9,7 @@ import 'database/db_helper.dart';
 import 'screens/activation_login_screen.dart';
 import 'screens/login_screen.dart';
 import 'services/auto_backup_service.dart';
+import 'services/cloud_sync_service.dart';
 import 'services/license_service.dart';
 import 'theme/app_theme.dart';
 
@@ -51,15 +53,26 @@ class _OnyxNebrasAppState extends State<OnyxNebrasApp>
 
   @override
   void dispose() {
+    CloudSyncService.instance.stopAutoSync();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (CloudSyncService.instance.isAutoSyncRunning) {
+        unawaited(CloudSyncService.instance.syncNow(silent: true));
+      }
+      return;
+    }
+
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
       _safeAutoBackup(onClose: true);
+      if (CloudSyncService.instance.isAutoSyncRunning) {
+        unawaited(CloudSyncService.instance.syncNow(silent: true));
+      }
     }
   }
 
@@ -117,6 +130,7 @@ class LicenseGate extends StatefulWidget {
 
 class _LicenseGateState extends State<LicenseGate> {
   bool _checking = true;
+  bool _syncingInitial = false;
   LocalLicenseInfo? _license;
   String? _notice;
   String? _fatalError;
@@ -127,10 +141,59 @@ class _LicenseGateState extends State<LicenseGate> {
     _verifyLicense();
   }
 
+  Future<void> _bootstrapCloudSync(
+    LocalLicenseInfo license, {
+    required bool waitBeforeEnter,
+  }) async {
+    if (!CloudSyncService.instance.isConfigured) {
+      if (mounted) {
+        setState(() {
+          _license = license;
+          _notice = null;
+          _fatalError = null;
+          _syncingInitial = false;
+        });
+      }
+      return;
+    }
+
+    if (waitBeforeEnter) {
+      if (mounted) {
+        setState(() {
+          _syncingInitial = true;
+          _notice = null;
+          _fatalError = null;
+        });
+      }
+      try {
+        await CloudSyncService.instance
+            .syncNow(silent: true)
+            .timeout(const Duration(seconds: 20));
+      } catch (e) {
+        debugPrint('Initial cloud sync error: $e');
+      } finally {
+        if (mounted) {
+          setState(() {
+            _license = license;
+            _syncingInitial = false;
+          });
+        }
+      }
+      if (mounted) {
+        CloudSyncService.instance.startAutoSync();
+      }
+      return;
+    }
+
+    CloudSyncService.instance.startAutoSync();
+    unawaited(CloudSyncService.instance.syncNow(silent: true));
+  }
+
   Future<void> _verifyLicense() async {
     if (mounted) {
       setState(() {
         _checking = true;
+        _syncingInitial = false;
         _fatalError = null;
       });
     }
@@ -138,10 +201,12 @@ class _LicenseGateState extends State<LicenseGate> {
     try {
       final res = await LicenseService.checkStoredLicenseGate();
       if (!mounted) return;
+      final activeLicense = (res.ok && res.license != null) ? res.license : null;
+
       setState(() {
         _checking = false;
-        if (res.ok && res.license != null) {
-          _license = res.license;
+        if (activeLicense != null) {
+          _license = activeLicense;
           _notice = null;
         } else {
           _license = null;
@@ -151,11 +216,19 @@ class _LicenseGateState extends State<LicenseGate> {
               : res.message;
         }
       });
+
+      if (activeLicense != null) {
+        unawaited(_bootstrapCloudSync(activeLicense, waitBeforeEnter: false));
+      } else {
+        CloudSyncService.instance.stopAutoSync();
+      }
     } catch (e) {
       debugPrint('License verification error: $e');
+      CloudSyncService.instance.stopAutoSync();
       if (!mounted) return;
       setState(() {
         _checking = false;
+        _syncingInitial = false;
         _license = null;
         _fatalError = 'تعذر فحص الترخيص بسبب خطأ داخلي في قاعدة البيانات: $e';
       });
@@ -168,7 +241,7 @@ class _LicenseGateState extends State<LicenseGate> {
     final bgColor = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
     final textColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
 
-    if (_checking) {
+    if (_checking || _syncingInitial) {
       return Directionality(
         textDirection: TextDirection.rtl,
         child: Scaffold(
@@ -180,7 +253,9 @@ class _LicenseGateState extends State<LicenseGate> {
                 const CircularProgressIndicator(color: AppTheme.primaryTeal),
                 const SizedBox(height: 16),
                 Text(
-                  'جارٍ التحقق من حالة الترخيص...',
+                  _syncingInitial
+                      ? 'جارٍ مزامنة بيانات المنشأة من السيرفر...'
+                      : 'جارٍ التحقق من حالة الترخيص...',
                   style: TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.bold,
@@ -243,11 +318,7 @@ class _LicenseGateState extends State<LicenseGate> {
       key: ValueKey(_notice ?? 'activation_first_run'),
       initialNotice: _notice,
       onActivated: (license) {
-        setState(() {
-          _license = license;
-          _notice = null;
-          _fatalError = null;
-        });
+        unawaited(_bootstrapCloudSync(license, waitBeforeEnter: true));
       },
     );
   }
