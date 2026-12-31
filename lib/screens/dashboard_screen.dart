@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import '../services/in_app_updater.dart';
+import '../widgets/financial_analytics_dashboard.dart';
 import 'accounts_screen.dart';
 import 'sales_screen.dart';
 import 'purchases_screen.dart';
@@ -13,31 +14,6 @@ import 'settings_screen.dart';
 import 'login_screen.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
-typedef _JsonList = List<_JsonMap>;
-
-double _toDouble(dynamic value) {
-  if (value == null) return 0.0;
-  if (value is num) return value.toDouble();
-  return double.tryParse('$value'.trim()) ?? 0.0;
-}
-
-int _toInt(dynamic value) {
-  if (value == null) return 0;
-  if (value is num) return value.toInt();
-  return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
-}
-
-_JsonList _toJsonList(dynamic raw) {
-  final _JsonList result = [];
-  if (raw is Iterable) {
-    for (final item in raw) {
-      if (item is Map) {
-        result.add(_JsonMap.from(item));
-      }
-    }
-  }
-  return result;
-}
 
 Color _tint(Color color, double opacity) {
   final alpha = (opacity * 255).round().clamp(0, 255);
@@ -77,12 +53,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   );
 
   int _selectedIndex = 0;
-  int _itemsCount = 0;
-  int _invoicesCount = 0;
-  double _totalSales = 0.0;
-  int _lowStockCount = 0;
+  int _analyticsRefreshTick = 0;
   bool _checkingUpdate = false;
-  _JsonList _recentInvoices = [];
 
   static const List<String> _sectionTitles = [
     'الرئيسية › النظام المحاسبي',
@@ -112,11 +84,15 @@ class _DashboardScreenState extends State<DashboardScreen> {
   @override
   void initState() {
     super.initState();
-    _loadDashboardStats();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _checkForUpdates(manual: false);
     });
+  }
+
+  void _refreshAnalytics() {
+    if (!mounted) return;
+    setState(() => _analyticsRefreshTick++);
   }
 
   Future<void> _checkForUpdates({required bool manual}) async {
@@ -179,45 +155,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     return val == true ||
         '$val' == '1' ||
         '$val'.toLowerCase() == 'true';
-  }
-
-  Future<void> _loadDashboardStats() async {
-    _JsonList items = [];
-    _JsonList invoices = [];
-
-    try {
-      final rawItems = await DbHelper.instance.getItems();
-      items = _toJsonList(rawItems);
-    } catch (_) {
-      items = [];
-    }
-
-    try {
-      final rawInvoices = await DbHelper.instance.getInvoices('sale');
-      invoices = _toJsonList(rawInvoices);
-    } catch (_) {
-      invoices = [];
-    }
-
-    double salesSum = 0.0;
-    for (final inv in invoices) {
-      salesSum += _toDouble(inv['total']);
-    }
-
-    int lowCount = 0;
-    for (final it in items) {
-      final qty = _toInt(it['qty']);
-      if (qty <= 15) lowCount++;
-    }
-
-    if (!mounted) return;
-    setState(() {
-      _itemsCount = items.length;
-      _invoicesCount = invoices.length;
-      _totalSales = salesSum;
-      _lowStockCount = lowCount;
-      _recentInvoices = invoices.take(5).toList();
-    });
   }
 
   Future<void> _toggleThemeMode() async {
@@ -447,8 +384,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: () {
-          setState(() => _selectedIndex = index);
-          if (index == 0) _loadDashboardStats();
+          setState(() {
+            _selectedIndex = index;
+            if (index == 0) _analyticsRefreshTick++;
+          });
           if (!isWide && Navigator.of(context).canPop()) {
             Navigator.of(context).pop();
           }
@@ -539,7 +478,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           if (_selectedIndex == 0)
             IconButton(
               tooltip: 'تحديث الإحصائيات',
-              onPressed: _loadDashboardStats,
+              onPressed: _refreshAnalytics,
               icon: Icon(
                 Icons.refresh_rounded,
                 color: iconColor,
@@ -642,7 +581,27 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
     switch (_selectedIndex) {
       case 0:
-        return _buildOverview(isDark, isWide);
+        return FinancialAnalyticsDashboard(
+          key: ValueKey<int>(_analyticsRefreshTick),
+          onNewInvoice: _hasPermission(2)
+              ? () => setState(() => _selectedIndex = 2)
+              : null,
+          onNewReceiptVoucher: _hasPermission(5)
+              ? () => setState(() => _selectedIndex = 5)
+              : null,
+          onNewPaymentVoucher: _hasPermission(5)
+              ? () => setState(() => _selectedIndex = 5)
+              : null,
+          onOpenBalanceSheet: _hasPermission(6)
+              ? () => setState(() => _selectedIndex = 6)
+              : null,
+          onOpenProfitLoss: _hasPermission(6)
+              ? () => setState(() => _selectedIndex = 6)
+              : null,
+          onOpenCashFlow: _hasPermission(5)
+              ? () => setState(() => _selectedIndex = 5)
+              : null,
+        );
       case 1:
         return const AccountsScreen();
       case 2:
@@ -696,254 +655,5 @@ class _DashboardScreenState extends State<DashboardScreen> {
         );
     }
   }
-
-  Widget _buildOverview(bool isDark, bool isWide) {
-    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
-    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-    final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
-    final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        GridView.count(
-          crossAxisCount: isWide ? 4 : 2,
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          mainAxisSpacing: 12,
-          crossAxisSpacing: 12,
-          childAspectRatio: isWide ? 2.0 : 1.5,
-          children: [
-            _kpiCard(
-              'إجمالي المبيعات',
-              '\$${_totalSales.toStringAsFixed(2)}',
-              Icons.payments_rounded,
-              AppTheme.primaryTeal,
-              isDark,
-              isWide,
-            ),
-            _kpiCard(
-              'عدد الفواتير',
-              '$_invoicesCount',
-              Icons.receipt_long_rounded,
-              AppTheme.brightTeal,
-              isDark,
-              isWide,
-            ),
-            _kpiCard(
-              'أصناف المخزن',
-              '$_itemsCount',
-              Icons.inventory_2_rounded,
-              AppTheme.accentGold,
-              isDark,
-              isWide,
-            ),
-            _kpiCard(
-              'قريب النفاد',
-              '$_lowStockCount',
-              Icons.warning_amber_rounded,
-              _lowStockCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen,
-              isDark,
-              isWide,
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Container(
-          width: double.infinity,
-          padding: EdgeInsets.all(isWide ? 18 : 14),
-          decoration: AppTheme.cardDecoration(dark: isDark),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Expanded(
-                    child: Text(
-                      'أحدث فواتير المبيعات',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: isWide ? 16 : 14.5,
-                        fontWeight: FontWeight.bold,
-                        color: titleColor,
-                      ),
-                    ),
-                  ),
-                  if (_hasPermission(2))
-                    TextButton.icon(
-                      onPressed: () => setState(() => _selectedIndex = 2),
-                      icon: const Icon(Icons.open_in_new_rounded, size: 15),
-                      label: const Text(
-                        'نقطة البيع',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
-                ],
-              ),
-              const SizedBox(height: 10),
-              if (_recentInvoices.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 26),
-                  child: Center(
-                    child: Text(
-                      'لا توجد فواتير مبيعات مسجلة حتى الآن',
-                      style: TextStyle(color: mutedColor, fontSize: 12.5),
-                    ),
-                  ),
-                )
-              else
-                ..._recentInvoices.map((inv) {
-                  final total = _toDouble(inv['total']);
-                  final status = '${inv['status'] ?? 'غير محدد'}';
-                  final isPaid = status == 'مدفوعة';
-                  final statusColor =
-                      isPaid ? AppTheme.successGreen : AppTheme.accentGold;
-                  final partyName = '${inv['party_name'] ?? 'عميل نقدي'}';
-                  final invoiceNo = '${inv['invoice_no'] ?? '-'}';
-                  final date = '${inv['date'] ?? '-'}';
-
-                  return Container(
-                    margin: const EdgeInsets.only(bottom: 10),
-                    padding: EdgeInsets.symmetric(
-                      horizontal: isWide ? 14 : 10,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: rowBg,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: borderColor),
-                    ),
-                    child: Row(
-                      children: [
-                        CircleAvatar(
-                          radius: isWide ? 19 : 16,
-                          backgroundColor: _tint(statusColor, 0.15),
-                          child: Icon(
-                            Icons.receipt_long_rounded,
-                            color: statusColor,
-                            size: 18,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                partyName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: titleColor,
-                                ),
-                              ),
-                              Text(
-                                '$invoiceNo  •  $date',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: mutedColor,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.end,
-                          children: [
-                            Text(
-                              '\$${total.toStringAsFixed(2)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 13.5,
-                                color: titleColor,
-                              ),
-                            ),
-                            Text(
-                              status,
-                              style: TextStyle(
-                                color: statusColor,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                  );
-                }),
-            ],
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _kpiCard(
-    String title,
-    String value,
-    IconData icon,
-    Color color,
-    bool isDark,
-    bool isWide,
-  ) {
-    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
-    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-
-    return Container(
-      padding: EdgeInsets.all(isWide ? 14 : 10),
-      decoration: AppTheme.cardDecoration(dark: isDark),
-      child: Row(
-        children: [
-          Container(
-            padding: EdgeInsets.all(isWide ? 10 : 8),
-            decoration: BoxDecoration(
-              color: _tint(color, isDark ? 0.2 : 0.12),
-              borderRadius: BorderRadius.circular(12),
-            ),
-            child: Icon(icon, color: color, size: isWide ? 22 : 19),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: isWide ? 11 : 10,
-                    color: mutedColor,
-                    fontWeight: FontWeight.bold,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    value,
-                    style: TextStyle(
-                      fontSize: isWide ? 18 : 16,
-                      fontWeight: FontWeight.w800,
-                      color: titleColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
 }
+// END_OF_DASHBOARD_SCREEN
