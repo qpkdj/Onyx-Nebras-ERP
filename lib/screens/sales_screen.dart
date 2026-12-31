@@ -6,6 +6,7 @@ import 'package:printing/printing.dart';
 import 'package:sqflite/sqflite.dart' show ConflictAlgorithm, DatabaseExecutor;
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../services/currency_service.dart';
 import '../widgets/barcode_scanner_dialog.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
@@ -149,6 +150,25 @@ class _SalesScreenState extends State<SalesScreen> {
       return value.toInt();
     }
     return value;
+  }
+
+  String _pdfMoney(
+    double value, {
+    required String currencyCode,
+    required bool hasArabicFont,
+  }) {
+    if (!hasArabicFont && CurrencyService.isArabicSymbol(currencyCode)) {
+      final neg = value < 0 && value.abs() >= 0.005;
+      final absVal = value.abs() < 0.005 ? 0.0 : value.abs();
+      final parts = absVal.toStringAsFixed(2).split('.');
+      final whole = parts[0].replaceAllMapped(
+        RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
+        (m) => '${m[1]},',
+      );
+      final numStr = '$whole.${parts[1]}';
+      return neg ? '-$numStr $currencyCode' : '$numStr $currencyCode';
+    }
+    return CurrencyService.instance.format(value, currencyCode: currencyCode);
   }
 
   bool _serialBelongsToTarget(
@@ -326,7 +346,7 @@ class _SalesScreenState extends State<SalesScreen> {
         subtotal REAL NOT NULL DEFAULT 0,
         discount REAL NOT NULL DEFAULT 0,
         total REAL NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'USD',
+        currency TEXT NOT NULL DEFAULT 'YER',
         payment_method TEXT NOT NULL DEFAULT 'نقداً',
         status TEXT NOT NULL DEFAULT 'مدفوعة',
         paid REAL NOT NULL DEFAULT 0,
@@ -443,6 +463,7 @@ class _SalesScreenState extends State<SalesScreen> {
     try {
       final db = await DbHelper.instance.database;
       await _ensureSalesTables(db);
+      await CurrencyService.instance.loadFromDb();
 
       final rawItems = await DbHelper.instance.getItems();
       final rawInvoices = await DbHelper.instance.getInvoices('sale');
@@ -877,6 +898,7 @@ class _SalesScreenState extends State<SalesScreen> {
       builder: (ctx) => _EditPriceDialog(
         itemName: '${line['item_name']}',
         currentPrice: _toDouble(line['price']),
+        currencySymbol: CurrencyService.instance.symbol,
       ),
     );
     if (newPrice == null || !mounted) return;
@@ -917,6 +939,7 @@ class _SalesScreenState extends State<SalesScreen> {
       }
     }
 
+    final activeCurrency = CurrencyService.instance.code;
     final customerName = _customerCtrl.text.trim().isEmpty
         ? 'عميل نقدي'
         : _customerCtrl.text.trim();
@@ -960,7 +983,7 @@ class _SalesScreenState extends State<SalesScreen> {
           'total': total,
           'paid': paid,
           'remaining': remaining,
-          'currency': 'USD',
+          'currency': activeCurrency,
           'payment_method': _paymentMethod,
           'status': status,
         };
@@ -1152,6 +1175,7 @@ class _SalesScreenState extends State<SalesScreen> {
         'total': total,
         'paid': paid,
         'remaining': remaining,
+        'currency': activeCurrency,
         'payment_method': _paymentMethod,
         'status': status,
       };
@@ -1185,6 +1209,7 @@ class _SalesScreenState extends State<SalesScreen> {
 
   Future<void> _showInvoiceDetails(_JsonMap invoice) async {
     final invoiceNo = '${invoice['invoice_no'] ?? ''}';
+    final activeCurrency = CurrencyService.instance.code;
     List<_JsonMap> lines = [];
 
     try {
@@ -1271,7 +1296,7 @@ class _SalesScreenState extends State<SalesScreen> {
                     }),
                   const Divider(height: 18),
                   Text(
-                    'الإجمالي: \$${_toDouble(invoice['total']).toStringAsFixed(2)}',
+                    'الإجمالي: ${CurrencyService.instance.format(_toDouble(invoice['total']), currencyCode: activeCurrency)}',
                     style: const TextStyle(
                       fontWeight: FontWeight.w800,
                       fontSize: 15,
@@ -1348,6 +1373,7 @@ class _SalesScreenState extends State<SalesScreen> {
             )
           : null;
 
+      final activeCurrency = CurrencyService.instance.code;
       final doc = pw.Document();
       final invNo = '${inv['invoice_no'] ?? '-'}';
       final date = '${inv['date'] ?? '-'}';
@@ -1371,6 +1397,32 @@ class _SalesScreenState extends State<SalesScreen> {
       final safeInvNo = invNo.trim().replaceAll(_unsafeFileChars, '_');
       final fileName =
           'invoice_${safeInvNo.isEmpty ? 'receipt' : safeInvNo}.pdf';
+
+      final subtotalStr = _pdfMoney(
+        subtotal,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final discountStr = _pdfMoney(
+        -discount,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final totalStr = _pdfMoney(
+        total,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final paidStr = _pdfMoney(
+        paid,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final remainingStr = _pdfMoney(
+        remaining,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
 
       final List<pw.Widget> lineWidgets = [];
       for (final l in lines) {
@@ -1461,6 +1513,11 @@ class _SalesScreenState extends State<SalesScreen> {
                   status,
                   hasArabicFont: hasArabicFont,
                 ),
+                _pdfInfoRow(
+                  'Currency:',
+                  activeCurrency,
+                  hasArabicFont: hasArabicFont,
+                ),
                 if (lineWidgets.isNotEmpty) ...[
                   pw.Divider(),
                   pw.Row(
@@ -1498,7 +1555,11 @@ class _SalesScreenState extends State<SalesScreen> {
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                       pw.Text(
-                        '\$${subtotal.toStringAsFixed(2)}',
+                        subtotalStr,
+                        textDirection: _textDir(
+                          subtotalStr,
+                          hasArabicFont: hasArabicFont,
+                        ),
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                     ],
@@ -1511,7 +1572,11 @@ class _SalesScreenState extends State<SalesScreen> {
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                       pw.Text(
-                        '-\$${discount.toStringAsFixed(2)}',
+                        discountStr,
+                        textDirection: _textDir(
+                          discountStr,
+                          hasArabicFont: hasArabicFont,
+                        ),
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                     ],
@@ -1528,7 +1593,11 @@ class _SalesScreenState extends State<SalesScreen> {
                       ),
                     ),
                     pw.Text(
-                      '\$${total.toStringAsFixed(2)}',
+                      totalStr,
+                      textDirection: _textDir(
+                        totalStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
                       style: pw.TextStyle(
                         fontSize: 12,
                         fontWeight: pw.FontWeight.bold,
@@ -1541,7 +1610,11 @@ class _SalesScreenState extends State<SalesScreen> {
                   children: [
                     pw.Text('Paid:', style: const pw.TextStyle(fontSize: 8)),
                     pw.Text(
-                      '\$${paid.toStringAsFixed(2)}',
+                      paidStr,
+                      textDirection: _textDir(
+                        paidStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
                       style: const pw.TextStyle(fontSize: 8),
                     ),
                   ],
@@ -1555,7 +1628,11 @@ class _SalesScreenState extends State<SalesScreen> {
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                       pw.Text(
-                        '\$${remaining.toStringAsFixed(2)}',
+                        remainingStr,
+                        textDirection: _textDir(
+                          remainingStr,
+                          hasArabicFont: hasArabicFont,
+                        ),
                         style: const pw.TextStyle(fontSize: 8),
                       ),
                     ],
@@ -1759,83 +1836,93 @@ class _SalesScreenState extends State<SalesScreen> {
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 900;
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final isWide = constraints.maxWidth >= 900;
 
-        if (_loading) {
-          return const Padding(
-            padding: EdgeInsets.symmetric(vertical: 60),
-            child: Center(child: CircularProgressIndicator()),
-          );
-        }
+            if (_loading) {
+              return const Padding(
+                padding: EdgeInsets.symmetric(vertical: 60),
+                child: Center(child: CircularProgressIndicator()),
+              );
+            }
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            _buildHeader(isDark, isWide, titleColor, mutedColor),
-            const SizedBox(height: 12),
-            GridView.count(
-              crossAxisCount: isWide ? 4 : 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 10,
-              crossAxisSpacing: 10,
-              childAspectRatio: isWide ? 2.3 : 1.8,
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
               children: [
-                _statCard(
-                  'إجمالي المبيعات',
-                  '\$${_totalSalesSum.toStringAsFixed(2)}',
-                  Icons.payments_rounded,
-                  AppTheme.primaryTeal,
-                  isDark,
+                _buildHeader(isDark, isWide, titleColor, mutedColor),
+                const SizedBox(height: 12),
+                GridView.count(
+                  crossAxisCount: isWide ? 4 : 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 10,
+                  crossAxisSpacing: 10,
+                  childAspectRatio: isWide ? 2.3 : 1.8,
+                  children: [
+                    _statCard(
+                      'إجمالي المبيعات',
+                      CurrencyService.instance.format(
+                        _totalSalesSum,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.payments_rounded,
+                      AppTheme.primaryTeal,
+                      isDark,
+                    ),
+                    _statCard(
+                      'عدد الفواتير',
+                      '${_invoices.length}',
+                      Icons.receipt_long_rounded,
+                      AppTheme.brightTeal,
+                      isDark,
+                    ),
+                    _statCard(
+                      'فواتير مدفوعة',
+                      '$_paidInvoicesCount',
+                      Icons.check_circle_outline_rounded,
+                      AppTheme.successGreen,
+                      isDark,
+                    ),
+                    _statCard(
+                      'آجلة / جزئية',
+                      '$_creditInvoicesCount',
+                      Icons.pending_actions_rounded,
+                      _creditInvoicesCount > 0
+                          ? AppTheme.accentGold
+                          : AppTheme.primaryTeal,
+                      isDark,
+                    ),
+                  ],
                 ),
-                _statCard(
-                  'عدد الفواتير',
-                  '${_invoices.length}',
-                  Icons.receipt_long_rounded,
-                  AppTheme.brightTeal,
-                  isDark,
-                ),
-                _statCard(
-                  'فواتير مدفوعة',
-                  '$_paidInvoicesCount',
-                  Icons.check_circle_outline_rounded,
-                  AppTheme.successGreen,
-                  isDark,
-                ),
-                _statCard(
-                  'آجلة / جزئية',
-                  '$_creditInvoicesCount',
-                  Icons.pending_actions_rounded,
-                  _creditInvoicesCount > 0
-                      ? AppTheme.accentGold
-                      : AppTheme.primaryTeal,
-                  isDark,
-                ),
+                const SizedBox(height: 12),
+                _buildTabSwitch(isDark, borderColor, mutedColor),
+                const SizedBox(height: 12),
+                if (_activeTab == 0)
+                  _buildPosSection(
+                    isDark,
+                    isWide,
+                    titleColor,
+                    mutedColor,
+                    borderColor,
+                    activeCurrency,
+                  )
+                else
+                  _buildHistorySection(
+                    isDark,
+                    isWide,
+                    titleColor,
+                    mutedColor,
+                    borderColor,
+                    activeCurrency,
+                  ),
               ],
-            ),
-            const SizedBox(height: 12),
-            _buildTabSwitch(isDark, borderColor, mutedColor),
-            const SizedBox(height: 12),
-            if (_activeTab == 0)
-              _buildPosSection(
-                isDark,
-                isWide,
-                titleColor,
-                mutedColor,
-                borderColor,
-              )
-            else
-              _buildHistorySection(
-                isDark,
-                isWide,
-                titleColor,
-                mutedColor,
-                borderColor,
-              ),
-          ],
+            );
+          },
         );
       },
     );
@@ -1965,6 +2052,7 @@ class _SalesScreenState extends State<SalesScreen> {
     Color titleColor,
     Color mutedColor,
     Color borderColor,
+    String activeCurrency,
   ) {
     final catalog = _buildCatalogCard(
       isDark,
@@ -1972,6 +2060,7 @@ class _SalesScreenState extends State<SalesScreen> {
       titleColor,
       mutedColor,
       borderColor,
+      activeCurrency,
     );
     final cartPanel = _buildCartCard(
       isDark,
@@ -1979,6 +2068,7 @@ class _SalesScreenState extends State<SalesScreen> {
       titleColor,
       mutedColor,
       borderColor,
+      activeCurrency,
     );
 
     if (isWide) {
@@ -2008,6 +2098,7 @@ class _SalesScreenState extends State<SalesScreen> {
     Color titleColor,
     Color mutedColor,
     Color borderColor,
+    String activeCurrency,
   ) {
     final list = _filteredItems;
     final tileBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -2142,16 +2233,26 @@ class _SalesScreenState extends State<SalesScreen> {
                         Row(
                           mainAxisAlignment: MainAxisAlignment.spaceBetween,
                           children: [
-                            Text(
-                              '\$${price.toStringAsFixed(2)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w900,
-                                fontSize: 13.5,
-                                color: isDark
-                                    ? AppTheme.lightGold
-                                    : AppTheme.primaryTeal,
+                            Flexible(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerRight,
+                                child: Text(
+                                  CurrencyService.instance.format(
+                                    price,
+                                    currencyCode: activeCurrency,
+                                  ),
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w900,
+                                    fontSize: 13.5,
+                                    color: isDark
+                                        ? AppTheme.lightGold
+                                        : AppTheme.primaryTeal,
+                                  ),
+                                ),
                               ),
                             ),
+                            const SizedBox(width: 6),
                             Container(
                               padding: const EdgeInsets.symmetric(
                                 horizontal: 6,
@@ -2189,8 +2290,10 @@ class _SalesScreenState extends State<SalesScreen> {
     Color titleColor,
     Color mutedColor,
     Color borderColor,
+    String activeCurrency,
   ) {
     final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final curSymbol = CurrencyService.symbolFor(activeCurrency);
 
     return Container(
       width: double.infinity,
@@ -2285,7 +2388,10 @@ class _SalesScreenState extends State<SalesScreen> {
                               padding:
                                   const EdgeInsets.symmetric(horizontal: 4),
                               child: Text(
-                                '\$${price.toStringAsFixed(2)}',
+                                CurrencyService.instance.format(
+                                  price,
+                                  currencyCode: activeCurrency,
+                                ),
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   color: isDark
@@ -2424,12 +2530,22 @@ class _SalesScreenState extends State<SalesScreen> {
                               ),
                             ],
                           ),
-                          Text(
-                            '\$${lineTotal.toStringAsFixed(2)}',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w900,
-                              fontSize: 13,
-                              color: titleColor,
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                CurrencyService.instance.format(
+                                  lineTotal,
+                                  currencyCode: activeCurrency,
+                                ),
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w900,
+                                  fontSize: 13,
+                                  color: titleColor,
+                                ),
+                              ),
                             ),
                           ),
                         ],
@@ -2486,8 +2602,8 @@ class _SalesScreenState extends State<SalesScreen> {
                   keyboardType:
                       const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(_syncPaidField),
-                  decoration: const InputDecoration(
-                    labelText: 'الخصم (\$)',
+                  decoration: InputDecoration(
+                    labelText: 'الخصم ($curSymbol)',
                     isDense: true,
                   ),
                 ),
@@ -2499,8 +2615,8 @@ class _SalesScreenState extends State<SalesScreen> {
                   keyboardType:
                       const TextInputType.numberWithOptions(decimal: true),
                   onChanged: (_) => setState(() => _paidTouchedManually = true),
-                  decoration: const InputDecoration(
-                    labelText: 'المدفوع (\$)',
+                  decoration: InputDecoration(
+                    labelText: 'المدفوع ($curSymbol)',
                     isDense: true,
                   ),
                 ),
@@ -2520,19 +2636,28 @@ class _SalesScreenState extends State<SalesScreen> {
               children: [
                 _summaryRow(
                   'الإجمالي قبل الخصم',
-                  '\$${_cartSubtotal.toStringAsFixed(2)}',
+                  CurrencyService.instance.format(
+                    _cartSubtotal,
+                    currencyCode: activeCurrency,
+                  ),
                   mutedColor,
                 ),
                 if (_discountValue > 0)
                   _summaryRow(
                     'الخصم',
-                    '-\$${_discountValue.toStringAsFixed(2)}',
+                    CurrencyService.instance.format(
+                      -_discountValue,
+                      currencyCode: activeCurrency,
+                    ),
                     AppTheme.accentGold,
                   ),
                 const Divider(height: 12),
                 _summaryRow(
                   'الصافي المطلوب',
-                  '\$${_netTotal.toStringAsFixed(2)}',
+                  CurrencyService.instance.format(
+                    _netTotal,
+                    currencyCode: activeCurrency,
+                  ),
                   isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
                   isBold: true,
                   fontSize: 16,
@@ -2540,14 +2665,20 @@ class _SalesScreenState extends State<SalesScreen> {
                 if (_remainingValue > 0)
                   _summaryRow(
                     'المتبقي (آجل)',
-                    '\$${_remainingValue.toStringAsFixed(2)}',
+                    CurrencyService.instance.format(
+                      _remainingValue,
+                      currencyCode: activeCurrency,
+                    ),
                     AppTheme.dangerRed,
                     isBold: true,
                   ),
                 if (_changeValue > 0)
                   _summaryRow(
                     'الباقي للعميل',
-                    '\$${_changeValue.toStringAsFixed(2)}',
+                    CurrencyService.instance.format(
+                      _changeValue,
+                      currencyCode: activeCurrency,
+                    ),
                     AppTheme.successGreen,
                     isBold: true,
                   ),
@@ -2633,14 +2764,19 @@ class _SalesScreenState extends State<SalesScreen> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(
-            label,
-            style: TextStyle(
-              fontSize: fontSize - 0.5,
-              fontWeight: isBold ? FontWeight.bold : FontWeight.w500,
-              color: color,
+          Flexible(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: fontSize - 0.5,
+                fontWeight: isBold ? FontWeight.bold : FontWeight.w500,
+                color: color,
+              ),
             ),
           ),
+          const SizedBox(width: 8),
           Text(
             value,
             style: TextStyle(
@@ -2660,6 +2796,7 @@ class _SalesScreenState extends State<SalesScreen> {
     Color titleColor,
     Color mutedColor,
     Color borderColor,
+    String activeCurrency,
   ) {
     final list = _filteredInvoices;
     final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -2817,7 +2954,10 @@ class _SalesScreenState extends State<SalesScreen> {
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
                           Text(
-                            '\$${total.toStringAsFixed(2)}',
+                            CurrencyService.instance.format(
+                              total,
+                              currencyCode: activeCurrency,
+                            ),
                             style: TextStyle(
                               fontWeight: FontWeight.w800,
                               fontSize: 13.5,
@@ -3200,10 +3340,12 @@ class _SerialPickerDialogState extends State<_SerialPickerDialog> {
 class _EditPriceDialog extends StatefulWidget {
   final String itemName;
   final double currentPrice;
+  final String currencySymbol;
 
   const _EditPriceDialog({
     required this.itemName,
     required this.currentPrice,
+    required this.currencySymbol,
   });
 
   @override
@@ -3237,7 +3379,9 @@ class _EditPriceDialogState extends State<_EditPriceDialog> {
           controller: _priceCtrl,
           autofocus: true,
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(labelText: 'سعر الوحدة الجديد (\$)'),
+          decoration: InputDecoration(
+            labelText: 'سعر الوحدة الجديد (${widget.currencySymbol})',
+          ),
         ),
         actions: [
           TextButton(
@@ -3261,3 +3405,4 @@ class _EditPriceDialogState extends State<_EditPriceDialog> {
     );
   }
 }
+// END_OF_SALES_SCREEN
