@@ -36,6 +36,5 @@ flutter:
   uses-material-design: true
   assets:
     - assets/images/
-    # فعّل السطرين التاليين بعد رفع ملفي الخط داخل مجلد assets/fonts/
-    # - assets/fonts/Cairo-Regular.ttf
-    # - assets/fonts/Cairo-Bold.ttf
+    - assets/fonts/Cairo-Regular.ttf
+    - assets/fonts/Cairo-Bold.ttf
