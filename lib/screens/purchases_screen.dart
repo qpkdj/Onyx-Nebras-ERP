@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../services/currency_service.dart';
 import '../widgets/barcode_scanner_dialog.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
@@ -33,7 +34,7 @@ _JsonList _toJsonList(dynamic raw) {
 }
 
 Color _tint(Color color, double opacity) {
-  final alpha = (opacity * 255).round().clamp(0, 255);
+  final alpha = (opacity * 255).round().clamp(0, 255).toInt();
   return color.withAlpha(alpha);
 }
 
@@ -122,6 +123,11 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
   Future<void> _initAndLoad() async {
     try {
       await _ensureTables();
+      try {
+        await CurrencyService.instance.loadFromDb();
+      } catch (_) {
+        // المتابعة بالعملة الحالية المحملة بالذاكرة
+      }
       final db = await DbHelper.instance.database;
 
       final rawItems = await DbHelper.instance.getItems();
@@ -261,7 +267,10 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
       return;
     }
     if (_cart.isEmpty) {
-      _showMsg('أضف صنفاً واحداً على الأقل إلى فاتورة الشراء', AppTheme.accentGold);
+      _showMsg(
+        'أضف صنفاً واحداً على الأقل إلى فاتورة الشراء',
+        AppTheme.accentGold,
+      );
       return;
     }
 
@@ -420,150 +429,167 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
     final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
-    if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 60),
-        child: Center(child: CircularProgressIndicator()),
-      );
-    }
-
-    double totalPurchases = 0.0;
-    double paidPurchases = 0.0;
-    double creditPurchases = 0.0;
-    double returnedPurchases = 0.0;
-
-    for (final inv in _invoices) {
-      final t = _toDouble(inv['total']);
-      final st = '${inv['status'] ?? ''}';
-      if (st == 'مرتجع') {
-        returnedPurchases += t;
-      } else {
-        totalPurchases += t;
-        if (st == 'مدفوعة') {
-          paidPurchases += t;
-        } else {
-          creditPurchases += t;
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        if (_loading) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 60),
+            child: Center(child: CircularProgressIndicator()),
+          );
         }
-      }
-    }
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 820;
+        double totalPurchases = 0.0;
+        double paidPurchases = 0.0;
+        double creditPurchases = 0.0;
+        double returnedPurchases = 0.0;
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 10,
-              runSpacing: 10,
+        for (final inv in _invoices) {
+          final t = _toDouble(inv['total']);
+          final st = '${inv['status'] ?? ''}';
+          if (st == 'مرتجع') {
+            returnedPurchases += t;
+          } else {
+            totalPurchases += t;
+            if (st == 'مدفوعة') {
+              paidPurchases += t;
+            } else {
+              creditPurchases += t;
+            }
+          }
+        }
+
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final isWide = constraints.maxWidth >= 820;
+
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 10,
+                  runSpacing: 10,
                   children: [
-                    Text(
-                      'المشتريات والموردين',
-                      style: TextStyle(
-                        fontSize: isWide ? 20 : 17.5,
-                        fontWeight: FontWeight.w800,
-                        color: titleColor,
-                      ),
-                    ),
-                    Text(
-                      'فواتير متعددة الأصناف • توريد تلقائي للمخزن • كشف حساب الموردين • مرتجعات',
-                      style: TextStyle(fontSize: 11.5, color: mutedColor),
-                    ),
-                  ],
-                ),
-                SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  child: Container(
-                    padding: const EdgeInsets.all(4),
-                    decoration: BoxDecoration(
-                      color: surfaceColor,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: borderColor),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        _tabPill(
-                          'فاتورة جديدة',
-                          Icons.add_shopping_cart_rounded,
-                          0,
-                          isDark,
+                        Text(
+                          'المشتريات والموردين',
+                          style: TextStyle(
+                            fontSize: isWide ? 20 : 17.5,
+                            fontWeight: FontWeight.w800,
+                            color: titleColor,
+                          ),
                         ),
-                        _tabPill(
-                          'سجل الفواتير (${_invoices.length})',
-                          Icons.receipt_long_rounded,
-                          1,
-                          isDark,
-                        ),
-                        _tabPill(
-                          'الموردين',
-                          Icons.local_shipping_rounded,
-                          2,
-                          isDark,
+                        Text(
+                          'فواتير متعددة الأصناف • توريد تلقائي للمخزن • كشف حساب الموردين • مرتجعات',
+                          style: TextStyle(fontSize: 11.5, color: mutedColor),
                         ),
                       ],
                     ),
-                  ),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: BoxDecoration(
+                          color: surfaceColor,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: borderColor),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            _tabPill(
+                              'فاتورة جديدة',
+                              Icons.add_shopping_cart_rounded,
+                              0,
+                              isDark,
+                            ),
+                            _tabPill(
+                              'سجل الفواتير (${_invoices.length})',
+                              Icons.receipt_long_rounded,
+                              1,
+                              isDark,
+                            ),
+                            _tabPill(
+                              'الموردين',
+                              Icons.local_shipping_rounded,
+                              2,
+                              isDark,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
+                const SizedBox(height: 14),
+                GridView.count(
+                  crossAxisCount: isWide ? 4 : 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  childAspectRatio: isWide ? 2.15 : 1.5,
+                  children: [
+                    _statCard(
+                      'صافي المشتريات',
+                      CurrencyService.instance.format(
+                        totalPurchases,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.shopping_bag_rounded,
+                      AppTheme.primaryTeal,
+                      isDark,
+                      isWide,
+                    ),
+                    _statCard(
+                      'المدفوع للموردين',
+                      CurrencyService.instance.format(
+                        paidPurchases,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.check_circle_rounded,
+                      AppTheme.successGreen,
+                      isDark,
+                      isWide,
+                    ),
+                    _statCard(
+                      'الآجل (ذمم علينا)',
+                      CurrencyService.instance.format(
+                        creditPurchases,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.schedule_rounded,
+                      AppTheme.accentGold,
+                      isDark,
+                      isWide,
+                    ),
+                    _statCard(
+                      'المرتجعات',
+                      CurrencyService.instance.format(
+                        returnedPurchases,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.assignment_return_rounded,
+                      AppTheme.dangerRed,
+                      isDark,
+                      isWide,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                if (_activeTab == 0)
+                  _buildNewPurchaseTab(isDark, isWide, activeCurrency)
+                else if (_activeTab == 1)
+                  _buildInvoicesTab(isDark, isWide, activeCurrency)
+                else
+                  _buildSuppliersTab(isDark, isWide, activeCurrency),
               ],
-            ),
-            const SizedBox(height: 14),
-            GridView.count(
-              crossAxisCount: isWide ? 4 : 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              childAspectRatio: isWide ? 2.15 : 1.5,
-              children: [
-                _statCard(
-                  'صافي المشتريات',
-                  '\$${totalPurchases.toStringAsFixed(2)}',
-                  Icons.shopping_bag_rounded,
-                  AppTheme.primaryTeal,
-                  isDark,
-                  isWide,
-                ),
-                _statCard(
-                  'المدفوع للموردين',
-                  '\$${paidPurchases.toStringAsFixed(2)}',
-                  Icons.check_circle_rounded,
-                  AppTheme.successGreen,
-                  isDark,
-                  isWide,
-                ),
-                _statCard(
-                  'الآجل (ذمم علينا)',
-                  '\$${creditPurchases.toStringAsFixed(2)}',
-                  Icons.schedule_rounded,
-                  AppTheme.accentGold,
-                  isDark,
-                  isWide,
-                ),
-                _statCard(
-                  'المرتجعات',
-                  '\$${returnedPurchases.toStringAsFixed(2)}',
-                  Icons.assignment_return_rounded,
-                  AppTheme.dangerRed,
-                  isDark,
-                  isWide,
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            if (_activeTab == 0)
-              _buildNewPurchaseTab(isDark, isWide)
-            else if (_activeTab == 1)
-              _buildInvoicesTab(isDark, isWide)
-            else
-              _buildSuppliersTab(isDark, isWide),
-          ],
+            );
+          },
         );
       },
     );
@@ -572,27 +598,41 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
   // ─────────────────────────────────────────────
   // 1. فاتورة مشتريات جديدة (متعددة الأصناف)
   // ─────────────────────────────────────────────
-  Widget _buildNewPurchaseTab(bool isDark, bool isWide) {
+  Widget _buildNewPurchaseTab(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     if (isWide) {
       return Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(flex: 3, child: _buildItemsPicker(isDark, isWide)),
+          Expanded(
+            flex: 3,
+            child: _buildItemsPicker(isDark, isWide, activeCurrency),
+          ),
           const SizedBox(width: 14),
-          Expanded(flex: 2, child: _buildPurchaseCartPanel(isDark)),
+          Expanded(
+            flex: 2,
+            child: _buildPurchaseCartPanel(isDark, activeCurrency),
+          ),
         ],
       );
     }
     return Column(
       children: [
-        _buildPurchaseCartPanel(isDark),
+        _buildPurchaseCartPanel(isDark, activeCurrency),
         const SizedBox(height: 14),
-        _buildItemsPicker(isDark, isWide),
+        _buildItemsPicker(isDark, isWide, activeCurrency),
       ],
     );
   }
 
-  Widget _buildItemsPicker(bool isDark, bool isWide) {
+  Widget _buildItemsPicker(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -621,7 +661,8 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                 horizontal: 12,
                 vertical: 10,
               ),
-              prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
+              prefixIcon:
+                  Icon(Icons.search_rounded, color: accentIcon, size: 20),
               suffixIcon: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
@@ -722,12 +763,19 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                                 color: mutedColor,
                               ),
                             ),
-                            Text(
-                              'بيع: \$${price.toStringAsFixed(0)}',
-                              style: TextStyle(
-                                fontSize: 11,
-                                color: accentIcon,
-                                fontWeight: FontWeight.bold,
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  'بيع: ${CurrencyService.instance.format(price, currencyCode: activeCurrency)}',
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: accentIcon,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
                               ),
                             ),
                           ],
@@ -743,13 +791,14 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
     );
   }
 
-  Widget _buildPurchaseCartPanel(bool isDark) {
+  Widget _buildPurchaseCartPanel(bool isDark, String activeCurrency) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
     final surfaceColor = isDark ? AppTheme.darkSurface : Colors.white;
     final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
+    final curSymbol = CurrencyService.symbolFor(activeCurrency);
 
     return Container(
       padding: const EdgeInsets.all(14),
@@ -812,7 +861,8 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
               final lineTotal = cost * qty;
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                 decoration: BoxDecoration(
                   color: innerBg,
                   borderRadius: BorderRadius.circular(10),
@@ -837,19 +887,33 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                               ),
                             ),
                             Text(
-                              'الكمية: $qty × \$${cost.toStringAsFixed(2)}  (اضغط للتعديل)',
-                              style: TextStyle(fontSize: 10.5, color: accentIcon),
+                              'الكمية: $qty × ${CurrencyService.instance.format(cost, currencyCode: activeCurrency)}  (اضغط للتعديل)',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style:
+                                  TextStyle(fontSize: 10.5, color: accentIcon),
                             ),
                           ],
                         ),
                       ),
                     ),
-                    Text(
-                      '\$${lineTotal.toStringAsFixed(2)}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 12.5,
-                        color: titleColor,
+                    const SizedBox(width: 6),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 110),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          CurrencyService.instance.format(
+                            lineTotal,
+                            currencyCode: activeCurrency,
+                          ),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 12.5,
+                            color: titleColor,
+                          ),
+                        ),
                       ),
                     ),
                     IconButton(
@@ -909,8 +973,8 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                   keyboardType: const TextInputType.numberWithOptions(
                     decimal: true,
                   ),
-                  decoration: const InputDecoration(
-                    labelText: 'الخصم (\$)',
+                  decoration: InputDecoration(
+                    labelText: 'الخصم ($curSymbol)',
                     isDense: true,
                   ),
                   onChanged: (_) => setState(() {}),
@@ -946,12 +1010,22 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                     color: titleColor,
                   ),
                 ),
-                Text(
-                  '\$${_netTotal.toStringAsFixed(2)}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w900,
-                    fontSize: 16,
-                    color: AppTheme.successGreen,
+                const SizedBox(width: 8),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      CurrencyService.instance.format(
+                        _netTotal,
+                        currencyCode: activeCurrency,
+                      ),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w900,
+                        fontSize: 16,
+                        color: AppTheme.successGreen,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -982,7 +1056,11 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
   // ─────────────────────────────────────────────
   // 2. سجل فواتير المشتريات والمرتجعات
   // ─────────────────────────────────────────────
-  Widget _buildInvoicesTab(bool isDark, bool isWide) {
+  Widget _buildInvoicesTab(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -1117,27 +1195,38 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                       '$no  •  ${inv['date'] ?? '-'}  •  ${inv['payment_method'] ?? ''}',
                       style: TextStyle(fontSize: 10.5, color: mutedColor),
                     ),
-                    trailing: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.end,
-                      children: [
-                        Text(
-                          '\$${total.toStringAsFixed(2)}',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w800,
-                            fontSize: 13.5,
-                            color: titleColor,
+                    trailing: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 125),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          FittedBox(
+                            fit: BoxFit.scaleDown,
+                            alignment: Alignment.centerLeft,
+                            child: Text(
+                              CurrencyService.instance.format(
+                                total,
+                                currencyCode: activeCurrency,
+                              ),
+                              style: TextStyle(
+                                fontWeight: FontWeight.w800,
+                                fontSize: 13.5,
+                                color: titleColor,
+                              ),
+                            ),
                           ),
-                        ),
-                        Text(
-                          st,
-                          style: TextStyle(
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.bold,
-                            color: color,
+                          Text(
+                            st,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                              color: color,
+                            ),
                           ),
-                        ),
-                      ],
+                        ],
+                      ),
                     ),
                     children: [
                       const Divider(height: 1),
@@ -1148,7 +1237,8 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                           children: [
                             ...lines.map(
                               (l) => Padding(
-                                padding: const EdgeInsets.symmetric(vertical: 3),
+                                padding:
+                                    const EdgeInsets.symmetric(vertical: 3),
                                 child: Row(
                                   mainAxisAlignment:
                                       MainAxisAlignment.spaceBetween,
@@ -1162,12 +1252,24 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                                         ),
                                       ),
                                     ),
-                                    Text(
-                                      '\$${_toDouble(l['line_total']).toStringAsFixed(2)}',
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.bold,
-                                        color: mutedColor,
+                                    const SizedBox(width: 8),
+                                    ConstrainedBox(
+                                      constraints:
+                                          const BoxConstraints(maxWidth: 120),
+                                      child: FittedBox(
+                                        fit: BoxFit.scaleDown,
+                                        alignment: Alignment.centerLeft,
+                                        child: Text(
+                                          CurrencyService.instance.format(
+                                            _toDouble(l['line_total']),
+                                            currencyCode: activeCurrency,
+                                          ),
+                                          style: TextStyle(
+                                            fontSize: 12,
+                                            fontWeight: FontWeight.bold,
+                                            color: mutedColor,
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ],
@@ -1222,7 +1324,11 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
   // ─────────────────────────────────────────────
   // 3. كشف حساب الموردين
   // ─────────────────────────────────────────────
-  Widget _buildSuppliersTab(bool isDark, bool isWide) {
+  Widget _buildSuppliersTab(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -1294,7 +1400,8 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                   child: Row(
                     children: [
                       CircleAvatar(
-                        backgroundColor: _tint(badgeColor, isDark ? 0.22 : 0.14),
+                        backgroundColor:
+                            _tint(badgeColor, isDark ? 0.22 : 0.14),
                         child: Icon(
                           Icons.store_rounded,
                           color: badgeColor,
@@ -1317,36 +1424,53 @@ class _PurchasesScreenState extends State<PurchasesScreen> {
                               ),
                             ),
                             Text(
-                              '$count فواتير • مدفوع: \$${paid.toStringAsFixed(2)}',
+                              '$count فواتير • مدفوع: ${CurrencyService.instance.format(paid, currencyCode: activeCurrency)}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(fontSize: 11, color: mutedColor),
                             ),
                           ],
                         ),
                       ),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.end,
-                        children: [
-                          Text(
-                            '\$${total.toStringAsFixed(2)}',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 13.5,
-                              color: titleColor,
+                      const SizedBox(width: 8),
+                      ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 140),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                CurrencyService.instance.format(
+                                  total,
+                                  currencyCode: activeCurrency,
+                                ),
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w800,
+                                  fontSize: 13.5,
+                                  color: titleColor,
+                                ),
+                              ),
                             ),
-                          ),
-                          Text(
-                            credit > 0
-                                ? 'متبقي: \$${credit.toStringAsFixed(2)}'
-                                : 'مسدد بالكامل',
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.bold,
-                              color: credit > 0
-                                  ? AppTheme.dangerRed
-                                  : AppTheme.successGreen,
+                            FittedBox(
+                              fit: BoxFit.scaleDown,
+                              alignment: Alignment.centerLeft,
+                              child: Text(
+                                credit > 0
+                                    ? 'متبقي: ${CurrencyService.instance.format(credit, currencyCode: activeCurrency)}'
+                                    : 'مسدد بالكامل',
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.bold,
+                                  color: credit > 0
+                                      ? AppTheme.dangerRed
+                                      : AppTheme.successGreen,
+                                ),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
                     ],
                   ),
@@ -1534,61 +1658,76 @@ class _EditCartItemDialogState extends State<_EditCartItemDialog> {
   @override
   Widget build(BuildContext context) {
     final isDark = AppTheme.isDark;
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Text(
-          'تعديل: ${widget.itemName}',
-          style: TextStyle(
-            fontSize: 15,
-            fontWeight: FontWeight.bold,
-            color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
-          ),
-        ),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (_errorText != null) ...[
-              Text(
-                _errorText!,
-                style: const TextStyle(
-                  color: AppTheme.dangerRed,
-                  fontSize: 12,
-                  fontWeight: FontWeight.bold,
-                ),
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        final curSymbol = CurrencyService.symbolFor(activeCurrency);
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: isDark ? AppTheme.darkSurface : Colors.white,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(18),
+            ),
+            title: Text(
+              'تعديل: ${widget.itemName}',
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.bold,
+                color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
               ),
-              const SizedBox(height: 8),
+            ),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (_errorText != null) ...[
+                  Text(
+                    _errorText!,
+                    style: const TextStyle(
+                      color: AppTheme.dangerRed,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                ],
+                TextField(
+                  controller: _qtyCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(
+                    labelText: 'الكمية المشتراة',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _costCtrl,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'تكلفة الوحدة ($curSymbol)',
+                  ),
+                ),
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('إلغاء'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _apply,
+                child: const Text('تطبيق'),
+              ),
             ],
-            TextField(
-              controller: _qtyCtrl,
-              keyboardType: TextInputType.number,
-              decoration: const InputDecoration(labelText: 'الكمية المشتراة'),
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _costCtrl,
-              keyboardType: const TextInputType.numberWithOptions(decimal: true),
-              decoration: const InputDecoration(labelText: 'تكلفة الوحدة (\$)'),
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('إلغاء'),
           ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryTeal,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: _apply,
-            child: const Text('تطبيق'),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
+// END_OF_PURCHASES_SCREEN
