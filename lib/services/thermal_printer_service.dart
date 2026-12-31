@@ -3,6 +3,7 @@ import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
+import 'currency_service.dart';
 
 class ThermalPrinterService {
   static pw.Font? _regularFont;
@@ -11,6 +12,7 @@ class ThermalPrinterService {
 
   static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
   static final RegExp _code128Regex = RegExp(r'^[\x20-\x7E]+$');
+  static final RegExp _nonAsciiRegex = RegExp(r'[^\x20-\x7E]');
   static final RegExp _unsafeFileChars = RegExp(r'[\\/:*?"<>|]');
 
   static double _toDouble(dynamic value) {
@@ -40,6 +42,35 @@ class ThermalPrinterService {
     return pw.TextDirection.ltr;
   }
 
+  static String _pdfDisplayText(
+    String raw,
+    String fallback, {
+    required bool hasArabicFont,
+  }) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return fallback;
+    if (hasArabicFont) return trimmed;
+    final cleaned = trimmed.replaceAll(_nonAsciiRegex, '').trim();
+    return cleaned.isEmpty ? fallback : cleaned;
+  }
+
+  static String _pdfMoney(
+    double amount, {
+    required String currencyCode,
+    required bool hasArabicFont,
+  }) {
+    final cleanCode = currencyCode.trim().isEmpty ? 'USD' : currencyCode.trim();
+    if (hasArabicFont) {
+      return CurrencyService.instance.format(
+        amount,
+        currencyCode: cleanCode,
+      );
+    }
+    final asciiCode = cleanCode.replaceAll(_nonAsciiRegex, '').trim();
+    final safeCode = asciiCode.isEmpty ? 'USD' : asciiCode;
+    return '${amount.toStringAsFixed(2)} $safeCode';
+  }
+
   static Future<void> _loadFontsIfAvailable() async {
     if (_fontsChecked) return;
     _fontsChecked = true;
@@ -66,9 +97,23 @@ class ThermalPrinterService {
     required double total,
     required String status,
     List<dynamic> lines = const [],
+    String? currencyCode,
   }) async {
     try {
       await _loadFontsIfAvailable();
+
+      String resolvedCurrency = (currencyCode ?? '').trim();
+      if (resolvedCurrency.isEmpty) {
+        try {
+          await CurrencyService.instance.loadFromDb();
+        } catch (_) {
+          // المتابعة بالعملة الحالية المحملة بالذاكرة
+        }
+        resolvedCurrency = CurrencyService.instance.codeNotifier.value.trim();
+      }
+      if (resolvedCurrency.isEmpty) {
+        resolvedCurrency = 'USD';
+      }
 
       final baseFont = _regularFont ?? _boldFont;
       final boldFont = _boldFont ?? _regularFont;
@@ -84,6 +129,17 @@ class ThermalPrinterService {
       final fileName =
           'invoice_${safeInvoiceNo.isEmpty ? 'receipt' : safeInvoiceNo}.pdf';
       final safeLines = lines.whereType().toList();
+
+      final totalText = _pdfMoney(
+        total,
+        currencyCode: resolvedCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final currencyLabel = _pdfDisplayText(
+        resolvedCurrency,
+        'USD',
+        hasArabicFont: hasArabicFont,
+      );
 
       final doc = pw.Document();
 
@@ -113,23 +169,44 @@ class ThermalPrinterService {
                 pw.Divider(),
                 _infoRow(
                   'Invoice:',
-                  invoiceNo.isEmpty ? '-' : invoiceNo,
+                  _pdfDisplayText(
+                    invoiceNo,
+                    '-',
+                    hasArabicFont: hasArabicFont,
+                  ),
                   bold: true,
                   hasArabicFont: hasArabicFont,
                 ),
                 _infoRow(
                   'Date:',
-                  date.isEmpty ? '-' : date,
+                  _pdfDisplayText(
+                    date,
+                    '-',
+                    hasArabicFont: hasArabicFont,
+                  ),
                   hasArabicFont: hasArabicFont,
                 ),
                 _infoRow(
                   'Customer:',
-                  customerName.isEmpty ? '-' : customerName,
+                  _pdfDisplayText(
+                    customerName,
+                    '-',
+                    hasArabicFont: hasArabicFont,
+                  ),
                   hasArabicFont: hasArabicFont,
                 ),
                 _infoRow(
                   'Status:',
-                  status.isEmpty ? '-' : status,
+                  _pdfDisplayText(
+                    status,
+                    '-',
+                    hasArabicFont: hasArabicFont,
+                  ),
+                  hasArabicFont: hasArabicFont,
+                ),
+                _infoRow(
+                  'Currency:',
+                  currencyLabel,
                   hasArabicFont: hasArabicFont,
                 ),
                 if (safeLines.isNotEmpty) ...[
@@ -158,7 +235,11 @@ class ThermalPrinterService {
                   ),
                   pw.SizedBox(height: 3),
                   ...safeLines.map((l) {
-                    final itemName = '${l['item_name'] ?? l['name'] ?? '-'}';
+                    final itemName = _pdfDisplayText(
+                      '${l['item_name'] ?? l['name'] ?? '-'}',
+                      '-',
+                      hasArabicFont: hasArabicFont,
+                    );
                     final qty = _toInt(l['qty'] ?? 1);
                     final price = _toDouble(l['price']);
 
@@ -199,11 +280,21 @@ class ThermalPrinterService {
                         fontWeight: pw.FontWeight.bold,
                       ),
                     ),
-                    pw.Text(
-                      '\$${total.toStringAsFixed(2)}',
-                      style: pw.TextStyle(
-                        fontSize: 12,
-                        fontWeight: pw.FontWeight.bold,
+                    pw.SizedBox(width: 8),
+                    pw.Flexible(
+                      child: pw.FittedBox(
+                        fit: pw.BoxFit.scaleDown,
+                        child: pw.Text(
+                          totalText,
+                          textDirection: _textDir(
+                            totalText,
+                            hasArabicFont: hasArabicFont,
+                          ),
+                          style: pw.TextStyle(
+                            fontSize: 12,
+                            fontWeight: pw.FontWeight.bold,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -268,3 +359,4 @@ class ThermalPrinterService {
     );
   }
 }
+// END_OF_THERMAL_PRINTER_SERVICE
