@@ -28,9 +28,7 @@ _JsonList _toJsonList(dynamic raw) {
   final _JsonList result = [];
   if (raw is Iterable) {
     for (final item in raw) {
-      if (item is Map) {
-        result.add(_JsonMap.from(item));
-      }
+      if (item is Map) result.add(_JsonMap.from(item));
     }
   }
   return result;
@@ -69,20 +67,14 @@ class _ReportsPdfArabic {
       } catch (_) {
         throw Exception(
           'ملفات الخط العربي غير موجودة (assets/fonts/Cairo-Regular.ttf و Cairo-Bold.ttf). '
-          'ارفع الملفين الثابتين داخل assets/fonts/ وفعّلهما في pubspec.yaml ثم أعد البناء.',
+          'تأكد من تفعيلهما في pubspec.yaml ثم أعد البناء.',
         );
       }
     }
-
-    final theme = pw.ThemeData.withFont(
-      base: _regular!,
-      bold: _bold!,
-    );
-
     return pw.PageTheme(
       pageFormat: format,
       margin: const pw.EdgeInsets.all(24),
-      theme: theme,
+      theme: pw.ThemeData.withFont(base: _regular!, bold: _bold!),
       textDirection: pw.TextDirection.rtl,
     );
   }
@@ -97,19 +89,16 @@ class _ReportsPdfArabic {
     return code == 'YER' || code == 'SAR';
   }
 
-  /// غيّر القيمة الافتراضية هنا إذا كان نظامك يعتمد YER أو SAR بشكل أساسي
   static String formatMoney(double amount, {String? currency}) {
     final code = (currency ?? '').trim().toUpperCase();
     final isNeg = amount < 0 && amount.abs() >= 0.005;
     final absVal = (amount.abs() < 0.005 ? 0.0 : amount.abs()).toStringAsFixed(2);
-
     switch (code) {
       case 'YER':
         return isNeg ? '($absVal) ر.ي' : '$absVal ر.ي';
       case 'SAR':
         return isNeg ? '($absVal) ر.س' : '$absVal ر.س';
       case 'USD':
-        return isNeg ? '-\$$absVal' : '\$$absVal';
       default:
         return isNeg ? '-\$$absVal' : '\$$absVal';
     }
@@ -174,41 +163,23 @@ class _ReportsPdfArabic {
                 children: [
                   pw.Text(
                     'أونكس نبراس الترا المحاسبي',
-                    style: pw.TextStyle(
-                      fontSize: 16,
-                      fontWeight: pw.FontWeight.bold,
-                      color: PdfColors.white,
-                    ),
+                    style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
                   ),
                   pw.SizedBox(height: 2),
                   pw.Text(
                     reportTitle,
-                    style: pw.TextStyle(
-                      fontSize: 11,
-                      color: goldAccent,
-                      fontWeight: pw.FontWeight.bold,
-                    ),
+                    style: pw.TextStyle(fontSize: 11, color: goldAccent, fontWeight: pw.FontWeight.bold),
                   ),
                 ],
               ),
               pw.Column(
                 crossAxisAlignment: pw.CrossAxisAlignment.end,
                 children: [
-                  pw.Text(
-                    'تاريخ الطباعة',
-                    style: const pw.TextStyle(
-                      fontSize: 8.5,
-                      color: PdfColors.grey200,
-                    ),
-                  ),
+                  pw.Text('تاريخ الطباعة', style: const pw.TextStyle(fontSize: 8.5, color: PdfColors.grey200)),
                   pw.Text(
                     printDate,
                     textDirection: pw.TextDirection.ltr,
-                    style: pw.TextStyle(
-                      fontSize: 9.5,
-                      fontWeight: pw.FontWeight.bold,
-                      color: PdfColors.white,
-                    ),
+                    style: pw.TextStyle(fontSize: 9.5, fontWeight: pw.FontWeight.bold, color: PdfColors.white),
                   ),
                 ],
               ),
@@ -217,13 +188,7 @@ class _ReportsPdfArabic {
         ),
         if (subtitle != null && subtitle.trim().isNotEmpty) ...[
           pw.SizedBox(height: 6),
-          pw.Text(
-            subtitle,
-            style: const pw.TextStyle(
-              fontSize: 9,
-              color: PdfColors.grey700,
-            ),
-          ),
+          pw.Text(subtitle, style: const pw.TextStyle(fontSize: 9, color: PdfColors.grey700)),
         ],
         pw.SizedBox(height: 10),
       ],
@@ -248,23 +213,12 @@ class _ReportsPdfArabic {
         child: pw.Column(
           crossAxisAlignment: pw.CrossAxisAlignment.center,
           children: [
-            pw.Text(
-              label,
-              style: const pw.TextStyle(
-                fontSize: 8.5,
-                color: PdfColors.grey700,
-              ),
-            ),
+            pw.Text(label, style: const pw.TextStyle(fontSize: 8.5, color: PdfColors.grey700)),
             pw.SizedBox(height: 3),
             pw.Text(
               value,
-              textDirection:
-                  ltrValue ? pw.TextDirection.ltr : pw.TextDirection.rtl,
-              style: pw.TextStyle(
-                fontSize: 10.5,
-                fontWeight: pw.FontWeight.bold,
-                color: valueColor,
-              ),
+              textDirection: ltrValue ? pw.TextDirection.ltr : pw.TextDirection.rtl,
+              style: pw.TextStyle(fontSize: 10.5, fontWeight: pw.FontWeight.bold, color: valueColor),
             ),
           ],
         ),
@@ -280,8 +234,7 @@ class _ReportsPdfArabic {
     pw.TextDirection direction = pw.TextDirection.rtl,
     PdfColor? textColor,
     double fontSize = 9,
-    pw.EdgeInsets padding =
-        const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 6),
+    pw.EdgeInsets padding = const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 6),
   }) {
     return pw.Padding(
       padding: padding,
@@ -291,8 +244,7 @@ class _ReportsPdfArabic {
         textDirection: direction,
         style: pw.TextStyle(
           fontSize: fontSize,
-          fontWeight:
-              (isHeader || isBold) ? pw.FontWeight.bold : pw.FontWeight.normal,
+          fontWeight: (isHeader || isBold) ? pw.FontWeight.bold : pw.FontWeight.normal,
           color: textColor ?? (isHeader ? PdfColors.white : PdfColors.grey900),
         ),
       ),
@@ -303,21 +255,13 @@ class _ReportsPdfArabic {
     return pw.Container(
       padding: const pw.EdgeInsets.only(top: 6),
       decoration: const pw.BoxDecoration(
-        border: pw.Border(
-          top: pw.BorderSide(color: PdfColors.grey300, width: 0.6),
-        ),
+        border: pw.Border(top: pw.BorderSide(color: PdfColors.grey300, width: 0.6)),
       ),
       child: pw.Row(
         mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
         children: [
-          pw.Text(
-            'صادر من نظام أونكس نبراس الترا ERP - نبراس SofT',
-            style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600),
-          ),
-          pw.Text(
-            'صفحة ${context.pageNumber} من ${context.pagesCount}',
-            style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600),
-          ),
+          pw.Text('صادر من نظام أونكس نبراس الترا ERP - نبراس SofT', style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+          pw.Text('صفحة ${context.pageNumber} من ${context.pagesCount}', style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
         ],
       ),
     );
@@ -337,7 +281,6 @@ class _ReportsScreenState extends State<ReportsScreen> {
   int _statusFilter = 0; // 0: الكل, 1: مدفوعة, 2: آجل
   String _searchQuery = '';
   String? _selectedBarcode;
-
   final _searchCtrl = TextEditingController();
 
   _JsonList _invoices = [];
@@ -356,8 +299,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   Future<_JsonList> _safeQuery(dynamic db, String table) async {
     try {
-      final raw = await db.query(table);
-      return _toJsonList(raw);
+      return _toJsonList(await db.query(table));
     } catch (_) {
       return [];
     }
@@ -365,12 +307,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
 
   Future<void> _loadAllData() async {
     try {
-      final rawInvs = await DbHelper.instance.getInvoices('sale');
-      final rawItems = await DbHelper.instance.getItems();
+      final invs = _toJsonList(await DbHelper.instance.getInvoices('sale'));
+      final items = _toJsonList(await DbHelper.instance.getItems());
       final db = await DbHelper.instance.database;
-
-      final invs = _toJsonList(rawInvs);
-      final items = _toJsonList(rawItems);
       final purchases = await _safeQuery(db, 'purchase_invoices');
       final purchaseLines = await _safeQuery(db, 'purchase_items');
       final vouchers = await _safeQuery(db, 'treasury_vouchers');
@@ -380,8 +319,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
         final no = '${inv['invoice_no'] ?? ''}';
         if (no.isEmpty) continue;
         try {
-          final rawLines = await DbHelper.instance.getInvoiceItems(no);
-          linesCache[no] = _toJsonList(rawLines);
+          linesCache[no] = _toJsonList(await DbHelper.instance.getInvoiceItems(no));
         } catch (_) {
           linesCache[no] = [];
         }
@@ -435,81 +373,50 @@ class _ReportsScreenState extends State<ReportsScreen> {
       final pageTheme = await _ReportsPdfArabic.loadPageTheme();
       final doc = pw.Document();
       final printDate = _ReportsPdfArabic.formatDateTime(DateTime.now());
-
       final filterParts = <String>[
         'عدد الفواتير المعروضة: ${filtered.length}',
         if (_statusFilter == 1) 'الحالة: مدفوعة فقط',
         if (_statusFilter == 2) 'الحالة: آجل (ذمم) فقط',
         if (_searchQuery.isNotEmpty) 'البحث: $_searchQuery',
       ];
-
-      final headersRtl = const [
-        'رقم الفاتورة',
-        'العميل',
-        'التاريخ',
-        'طريقة الدفع',
-        'الحالة',
-        'الإجمالي',
-      ];
+      const headersRtl = ['رقم الفاتورة', 'العميل', 'التاريخ', 'طريقة الدفع', 'الحالة', 'الإجمالي'];
 
       final rows = <pw.TableRow>[
         pw.TableRow(
           repeat: true,
           decoration: pw.BoxDecoration(color: _ReportsPdfArabic.brandTeal),
-          children: headersRtl.reversed
-              .map((h) => _ReportsPdfArabic.cell(h, isHeader: true))
-              .toList(),
+          children: headersRtl.reversed.map((h) => _ReportsPdfArabic.cell(h, isHeader: true)).toList(),
         ),
-        for (int i = 0; i < filtered.length; i++)
-          () {
-            final inv = filtered[i];
-            final total = _toDouble(inv['total']);
-            final currency = '${inv['currency'] ?? ''}'.trim();
-            final isArabicCur = _ReportsPdfArabic.isArabicCurrency(currency);
-            final status = _ReportsPdfArabic.translateStatus(inv['status']);
-            final isPaid = status == 'مدفوعة';
-            final method = _ReportsPdfArabic.translatePaymentMethod(
-              inv['payment_method'],
-            );
-            final partyName = '${inv['party_name'] ?? 'عميل نقدي'}'.trim();
-
-            final cellsRtl = <pw.Widget>[
-              _ReportsPdfArabic.cell(
-                '${inv['invoice_no'] ?? '-'}',
-                direction: pw.TextDirection.ltr,
-              ),
-              _ReportsPdfArabic.cell(
-                partyName.isEmpty ? 'عميل نقدي' : partyName,
-                align: pw.TextAlign.right,
-              ),
-              _ReportsPdfArabic.cell(
-                '${inv['date'] ?? '-'}',
-                direction: pw.TextDirection.ltr,
-              ),
-              _ReportsPdfArabic.cell(method),
-              _ReportsPdfArabic.cell(
-                status,
-                isBold: true,
-                textColor: isPaid
-                    ? _ReportsPdfArabic.greenText
-                    : _ReportsPdfArabic.goldAccent,
-              ),
-              _ReportsPdfArabic.cell(
-                _ReportsPdfArabic.formatMoney(total, currency: currency),
-                isBold: true,
-                direction: isArabicCur
-                    ? pw.TextDirection.rtl
-                    : pw.TextDirection.ltr,
-              ),
-            ];
-
-            return pw.TableRow(
-              decoration: i.isOdd
-                  ? pw.BoxDecoration(color: _ReportsPdfArabic.stripeBg)
-                  : null,
-              children: cellsRtl.reversed.toList(),
-            );
-          }(),
+        ...List.generate(filtered.length, (i) {
+          final inv = filtered[i];
+          final total = _toDouble(inv['total']);
+          final currency = '${inv['currency'] ?? ''}'.trim();
+          final isArabicCur = _ReportsPdfArabic.isArabicCurrency(currency);
+          final status = _ReportsPdfArabic.translateStatus(inv['status']);
+          final isPaid = status == 'مدفوعة';
+          final method = _ReportsPdfArabic.translatePaymentMethod(inv['payment_method']);
+          final partyName = '${inv['party_name'] ?? 'عميل نقدي'}'.trim();
+          final cellsRtl = <pw.Widget>[
+            _ReportsPdfArabic.cell('${inv['invoice_no'] ?? '-'}', direction: pw.TextDirection.ltr),
+            _ReportsPdfArabic.cell(partyName.isEmpty ? 'عميل نقدي' : partyName, align: pw.TextAlign.right),
+            _ReportsPdfArabic.cell('${inv['date'] ?? '-'}', direction: pw.TextDirection.ltr),
+            _ReportsPdfArabic.cell(method),
+            _ReportsPdfArabic.cell(
+              status,
+              isBold: true,
+              textColor: isPaid ? _ReportsPdfArabic.greenText : _ReportsPdfArabic.goldAccent,
+            ),
+            _ReportsPdfArabic.cell(
+              _ReportsPdfArabic.formatMoney(total, currency: currency),
+              isBold: true,
+              direction: isArabicCur ? pw.TextDirection.rtl : pw.TextDirection.ltr,
+            ),
+          ];
+          return pw.TableRow(
+            decoration: i.isOdd ? pw.BoxDecoration(color: _ReportsPdfArabic.stripeBg) : null,
+            children: cellsRtl.reversed.toList(),
+          );
+        }),
       ];
 
       doc.addPage(
@@ -524,29 +431,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
             ),
             pw.Row(
               children: [
-                _ReportsPdfArabic.summaryBox(
-                  label: 'إجمالي المبيعات',
-                  value: _ReportsPdfArabic.formatMoney(totalSales),
-                  valueColor: _ReportsPdfArabic.brandTeal,
-                  bgColor: _ReportsPdfArabic.softTeal,
-                  ltrValue: true,
-                ),
+                _ReportsPdfArabic.summaryBox(label: 'إجمالي المبيعات', value: _ReportsPdfArabic.formatMoney(totalSales), valueColor: _ReportsPdfArabic.brandTeal, bgColor: _ReportsPdfArabic.softTeal, ltrValue: true),
                 pw.SizedBox(width: 8),
-                _ReportsPdfArabic.summaryBox(
-                  label: 'المحصّل (مدفوع)',
-                  value: _ReportsPdfArabic.formatMoney(paidTotal),
-                  valueColor: _ReportsPdfArabic.greenText,
-                  bgColor: _ReportsPdfArabic.greenBg,
-                  ltrValue: true,
-                ),
+                _ReportsPdfArabic.summaryBox(label: 'المحصّل (مدفوع)', value: _ReportsPdfArabic.formatMoney(paidTotal), valueColor: _ReportsPdfArabic.greenText, bgColor: _ReportsPdfArabic.greenBg, ltrValue: true),
                 pw.SizedBox(width: 8),
-                _ReportsPdfArabic.summaryBox(
-                  label: 'الآجل (ذمم)',
-                  value: _ReportsPdfArabic.formatMoney(creditTotal),
-                  valueColor: _ReportsPdfArabic.goldAccent,
-                  bgColor: _ReportsPdfArabic.stripeBg,
-                  ltrValue: true,
-                ),
+                _ReportsPdfArabic.summaryBox(label: 'الآجل (ذمم)', value: _ReportsPdfArabic.formatMoney(creditTotal), valueColor: _ReportsPdfArabic.goldAccent, bgColor: _ReportsPdfArabic.stripeBg, ltrValue: true),
               ],
             ),
             pw.SizedBox(height: 12),
@@ -554,23 +443,13 @@ class _ReportsScreenState extends State<ReportsScreen> {
               pw.Container(
                 padding: const pw.EdgeInsets.all(20),
                 alignment: pw.Alignment.center,
-                decoration: pw.BoxDecoration(
-                  border: pw.Border.all(color: PdfColors.grey300),
-                  borderRadius: pw.BorderRadius.circular(6),
-                ),
-                child: pw.Text(
-                  'لا توجد فواتير مطابقة لخيارات التصفية الحالية',
-                  style: const pw.TextStyle(
-                    fontSize: 10,
-                    color: PdfColors.grey700,
-                  ),
-                ),
+                decoration: pw.BoxDecoration(border: pw.Border.all(color: PdfColors.grey300), borderRadius: pw.BorderRadius.circular(6)),
+                child: pw.Text('لا توجد فواتير مطابقة لخيارات التصفية الحالية', style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
               )
             else
               pw.Table(
                 border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.7),
                 defaultVerticalAlignment: pw.TableCellVerticalAlignment.middle,
-                // ترتيب المفاتيح بعد عكس الصفوف (0 = أقصى اليسار، 5 = أقصى اليمين)
                 columnWidths: const {
                   0: pw.FlexColumnWidth(1.2), // الإجمالي
                   1: pw.FlexColumnWidth(0.9), // الحالة
@@ -584,11 +463,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
           ],
         ),
       );
-
-      await Printing.layoutPdf(
-        onLayout: (PdfPageFormat format) async => doc.save(),
-        name: 'sales_report.pdf',
-      );
+      await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => doc.save(), name: 'sales_report.pdf');
     } catch (e) {
       _showMsg('تعذر تصدير تقرير المبيعات PDF: $e', AppTheme.dangerRed);
     }
@@ -609,44 +484,17 @@ class _ReportsScreenState extends State<ReportsScreen> {
       final doc = pw.Document();
       final printDate = _ReportsPdfArabic.formatDateTime(DateTime.now());
       final isProfit = netProfit >= 0;
-      final resultColor =
-          isProfit ? _ReportsPdfArabic.greenText : _ReportsPdfArabic.redText;
-      final resultBg =
-          isProfit ? _ReportsPdfArabic.greenBg : _ReportsPdfArabic.redBg;
-
+      final resultColor = isProfit ? _ReportsPdfArabic.greenText : _ReportsPdfArabic.redText;
+      final resultBg = isProfit ? _ReportsPdfArabic.greenBg : _ReportsPdfArabic.redBg;
       final purchaseDisplay = totalPurchases > 0 ? -totalPurchases : 0.0;
       final expenseDisplay = totalExpenses > 0 ? -totalExpenses : 0.0;
 
-      pw.TableRow pnlRow(
-        String label,
-        String amount, {
-        bool isTotal = false,
-        PdfColor? bg,
-        PdfColor? valueColor,
-      }) {
+      pw.TableRow pnlRow(String label, String amount, {bool isTotal = false, PdfColor? bg, PdfColor? valueColor}) {
         final cellsRtl = <pw.Widget>[
-          _ReportsPdfArabic.cell(
-            label,
-            isBold: isTotal,
-            align: pw.TextAlign.right,
-            fontSize: isTotal ? 10.5 : 9.5,
-            padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          ),
-          _ReportsPdfArabic.cell(
-            amount,
-            isBold: isTotal,
-            align: pw.TextAlign.center,
-            direction: pw.TextDirection.ltr,
-            textColor: valueColor,
-            fontSize: isTotal ? 10.5 : 9.5,
-            padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          ),
+          _ReportsPdfArabic.cell(label, isBold: isTotal, align: pw.TextAlign.right, fontSize: isTotal ? 10.5 : 9.5, padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
+          _ReportsPdfArabic.cell(amount, isBold: isTotal, align: pw.TextAlign.center, direction: pw.TextDirection.ltr, textColor: valueColor, fontSize: isTotal ? 10.5 : 9.5, padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8)),
         ];
-
-        return pw.TableRow(
-          decoration: bg != null ? pw.BoxDecoration(color: bg) : null,
-          children: cellsRtl.reversed.toList(),
-        );
+        return pw.TableRow(decoration: bg != null ? pw.BoxDecoration(color: bg) : null, children: cellsRtl.reversed.toList());
       }
 
       doc.addPage(
@@ -663,89 +511,28 @@ class _ReportsScreenState extends State<ReportsScreen> {
               pw.Table(
                 border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.7),
                 defaultVerticalAlignment: pw.TableCellVerticalAlignment.middle,
-                // 0 = المبلغ (يسار)، 1 = البند (يمين)
-                columnWidths: const {
-                  0: pw.FlexColumnWidth(1.4),
-                  1: pw.FlexColumnWidth(2.6),
-                },
+                columnWidths: const {0: pw.FlexColumnWidth(1.4), 1: pw.FlexColumnWidth(2.6)},
                 children: [
                   pw.TableRow(
-                    decoration:
-                        pw.BoxDecoration(color: _ReportsPdfArabic.brandTeal),
-                    children: ['البند', 'المبلغ']
-                        .reversed
-                        .map(
-                          (h) => _ReportsPdfArabic.cell(
-                            h,
-                            isHeader: true,
-                            fontSize: 10,
-                            padding: const pw.EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 8,
-                            ),
-                          ),
-                        )
-                        .toList(),
+                    decoration: pw.BoxDecoration(color: _ReportsPdfArabic.brandTeal),
+                    children: ['البند', 'المبلغ'].reversed.map((h) => _ReportsPdfArabic.cell(h, isHeader: true, fontSize: 10, padding: const pw.EdgeInsets.symmetric(horizontal: 10, vertical: 8))).toList(),
                   ),
-                  pnlRow(
-                    'إجمالي إيرادات المبيعات',
-                    _ReportsPdfArabic.formatMoney(totalSales),
-                    valueColor: _ReportsPdfArabic.greenText,
-                  ),
-                  pnlRow(
-                    'إجمالي المشتريات / التكلفة',
-                    _ReportsPdfArabic.formatMoney(purchaseDisplay),
-                    bg: _ReportsPdfArabic.stripeBg,
-                    valueColor: _ReportsPdfArabic.goldAccent,
-                  ),
-                  pnlRow(
-                    'المصروفات التشغيلية (سندات الصرف)',
-                    _ReportsPdfArabic.formatMoney(expenseDisplay),
-                    valueColor: _ReportsPdfArabic.redText,
-                  ),
-                  pnlRow(
-                    isProfit ? 'صافي الربح المحقق' : 'صافي الخسارة',
-                    _ReportsPdfArabic.formatMoney(netProfit),
-                    isTotal: true,
-                    bg: resultBg,
-                    valueColor: resultColor,
-                  ),
-                  pnlRow(
-                    'هامش الربح (%)',
-                    '${marginPct.toStringAsFixed(1)}%',
-                    bg: _ReportsPdfArabic.stripeBg,
-                    valueColor: resultColor,
-                  ),
+                  pnlRow('إجمالي إيرادات المبيعات', _ReportsPdfArabic.formatMoney(totalSales), valueColor: _ReportsPdfArabic.greenText),
+                  pnlRow('إجمالي المشتريات / التكلفة', _ReportsPdfArabic.formatMoney(purchaseDisplay), bg: _ReportsPdfArabic.stripeBg, valueColor: _ReportsPdfArabic.goldAccent),
+                  pnlRow('المصروفات التشغيلية (سندات الصرف)', _ReportsPdfArabic.formatMoney(expenseDisplay), valueColor: _ReportsPdfArabic.redText),
+                  pnlRow(isProfit ? 'صافي الربح المحقق' : 'صافي الخسارة', _ReportsPdfArabic.formatMoney(netProfit), isTotal: true, bg: resultBg, valueColor: resultColor),
+                  pnlRow('هامش الربح (%)', '${marginPct.toStringAsFixed(1)}%', bg: _ReportsPdfArabic.stripeBg, valueColor: resultColor),
                 ],
               ),
               pw.SizedBox(height: 16),
               pw.Container(
                 padding: const pw.EdgeInsets.all(12),
-                decoration: pw.BoxDecoration(
-                  color: resultBg,
-                  borderRadius: pw.BorderRadius.circular(8),
-                  border: pw.Border.all(color: resultColor, width: 0.9),
-                ),
+                decoration: pw.BoxDecoration(color: resultBg, borderRadius: pw.BorderRadius.circular(8), border: pw.Border.all(color: resultColor, width: 0.9)),
                 child: pw.Row(
                   mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
                   children: [
-                    pw.Text(
-                      isProfit ? 'النتيجة النهائية: ربح صافي' : 'النتيجة النهائية: خسارة صافية',
-                      style: pw.TextStyle(
-                        fontSize: 11.5,
-                        fontWeight: pw.FontWeight.bold,
-                        color: resultColor,
-                      ),
-                    ),
-                    pw.Text(
-                      '${_ReportsPdfArabic.formatMoney(netProfit)}  (${marginPct.toStringAsFixed(1)}%)',
-                      textDirection: pw.TextDirection.ltr,
-                      style: pw.TextStyle(
-                        fontSize: 12,
-                        fontWeight: pw.FontWeight.bold,
-                        color: resultColor,
-                      ),
-                    ),
+                    pw.Text(isProfit ? 'النتيجة النهائية: ربح صافي' : 'النتيجة النهائية: خسارة صافية', style: pw.TextStyle(fontSize: 11.5, fontWeight: pw.FontWeight.bold, color: resultColor)),
+                    pw.Text('${_ReportsPdfArabic.formatMoney(netProfit)}  (${marginPct.toStringAsFixed(1)}%)', textDirection: pw.TextDirection.ltr, style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold, color: resultColor)),
                   ],
                 ),
               ),
@@ -755,11 +542,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
           ),
         ),
       );
-
-      await Printing.layoutPdf(
-        onLayout: (PdfPageFormat format) async => doc.save(),
-        name: 'profit_loss_report.pdf',
-      );
+      await Printing.layoutPdf(onLayout: (PdfPageFormat format) async => doc.save(), name: 'profit_loss_report.pdf');
     } catch (e) {
       _showMsg('تعذر تصدير تقرير الأرباح والخسائر PDF: $e', AppTheme.dangerRed);
     }
@@ -774,16 +557,12 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
     if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 60),
-        child: Center(child: CircularProgressIndicator()),
-      );
+      return const Padding(padding: EdgeInsets.symmetric(vertical: 60), child: Center(child: CircularProgressIndicator()));
     }
 
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= 820;
-
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -796,18 +575,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'القوائم والتقارير المالية',
-                      style: TextStyle(
-                        fontSize: isWide ? 20 : 17.5,
-                        fontWeight: FontWeight.w800,
-                        color: titleColor,
-                      ),
-                    ),
-                    Text(
-                      'المبيعات • كشف العملاء • حركة صنف • الجرد والمخزون • الأرباح والخسائر',
-                      style: TextStyle(fontSize: 11.5, color: mutedColor),
-                    ),
+                    Text('القوائم والتقارير المالية', style: TextStyle(fontSize: isWide ? 20 : 17.5, fontWeight: FontWeight.w800, color: titleColor)),
+                    Text('المبيعات • كشف العملاء • حركة صنف • الجرد والمخزون • الأرباح والخسائر', style: TextStyle(fontSize: 11.5, color: mutedColor)),
                   ],
                 ),
                 IconButton.filledTonal(
@@ -825,29 +594,15 @@ class _ReportsScreenState extends State<ReportsScreen> {
               scrollDirection: Axis.horizontal,
               child: Container(
                 padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: surfaceColor,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: borderColor),
-                ),
+                decoration: BoxDecoration(color: surfaceColor, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
                   children: [
                     _tabPill('المبيعات', Icons.analytics_rounded, 0, isDark),
                     _tabPill('كشف العملاء', Icons.groups_rounded, 1, isDark),
                     _tabPill('حركة صنف', Icons.sync_alt_rounded, 2, isDark),
-                    _tabPill(
-                      'الجرد والمخزون',
-                      Icons.inventory_2_rounded,
-                      3,
-                      isDark,
-                    ),
-                    _tabPill(
-                      'الأرباح والخسائر',
-                      Icons.show_chart_rounded,
-                      4,
-                      isDark,
-                    ),
+                    _tabPill('الجرد والمخزون', Icons.inventory_2_rounded, 3, isDark),
+                    _tabPill('الأرباح والخسائر', Icons.show_chart_rounded, 4, isDark),
                   ],
                 ),
               ),
@@ -872,43 +627,26 @@ class _ReportsScreenState extends State<ReportsScreen> {
   Widget _tabPill(String label, IconData icon, int index, bool isDark) {
     final active = _tabIndex == index;
     final inactiveColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
-
     return InkWell(
       onTap: () => setState(() => _tabIndex = index),
       borderRadius: BorderRadius.circular(10),
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          gradient: active ? AppTheme.tealGradient : null,
-          borderRadius: BorderRadius.circular(10),
-        ),
+        decoration: BoxDecoration(gradient: active ? AppTheme.tealGradient : null, borderRadius: BorderRadius.circular(10)),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(
-              icon,
-              size: 15,
-              color: active ? AppTheme.lightGold : inactiveColor,
-            ),
+            Icon(icon, size: 15, color: active ? AppTheme.lightGold : inactiveColor),
             const SizedBox(width: 5),
-            Text(
-              label,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-                color: active ? Colors.white : inactiveColor,
-              ),
-            ),
+            Text(label, style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: active ? Colors.white : inactiveColor)),
           ],
         ),
       ),
     );
   }
 
-  // ─────────────────────────────────────────────
   // 1. تقارير المبيعات
-  // ─────────────────────────────────────────────
   Widget _buildSalesReportView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
@@ -916,16 +654,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
     final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
-    double totalSales = 0;
-    double paidTotal = 0;
-    double creditTotal = 0;
-    double totalDiscounts = 0;
-
+    double totalSales = 0, paidTotal = 0, creditTotal = 0, totalDiscounts = 0;
     for (final inv in _invoices) {
       final total = _toDouble(inv['total']);
-      final disc = _toDouble(inv['discount']);
       totalSales += total;
-      totalDiscounts += disc;
+      totalDiscounts += _toDouble(inv['discount']);
       if (inv['status'] == 'مدفوعة') {
         paidTotal += total;
       } else {
@@ -939,8 +672,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       if (_statusFilter == 2 && isPaid) return false;
       if (_searchQuery.isEmpty) return true;
       final q = _searchQuery.toLowerCase();
-      return '${inv['party_name'] ?? ''}'.toLowerCase().contains(q) ||
-          '${inv['invoice_no'] ?? ''}'.toLowerCase().contains(q);
+      return '${inv['party_name'] ?? ''}'.toLowerCase().contains(q) || '${inv['invoice_no'] ?? ''}'.toLowerCase().contains(q);
     }).toList();
 
     return Column(
@@ -954,38 +686,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: isWide ? 2.1 : 1.5,
           children: [
-            _statCard(
-              'إجمالي المبيعات',
-              '\$${totalSales.toStringAsFixed(2)}',
-              Icons.payments_rounded,
-              AppTheme.primaryTeal,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'المحصّل (مدفوع)',
-              '\$${paidTotal.toStringAsFixed(2)}',
-              Icons.check_circle_rounded,
-              AppTheme.successGreen,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'الآجل (ذمم)',
-              '\$${creditTotal.toStringAsFixed(2)}',
-              Icons.schedule_rounded,
-              AppTheme.accentGold,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'إجمالي الخصومات',
-              '\$${totalDiscounts.toStringAsFixed(2)}',
-              Icons.discount_rounded,
-              AppTheme.dangerRed,
-              isDark,
-              isWide,
-            ),
+            _statCard('إجمالي المبيعات', '\$${totalSales.toStringAsFixed(2)}', Icons.payments_rounded, AppTheme.primaryTeal, isDark, isWide),
+            _statCard('المحصّل (مدفوع)', '\$${paidTotal.toStringAsFixed(2)}', Icons.check_circle_rounded, AppTheme.successGreen, isDark, isWide),
+            _statCard('الآجل (ذمم)', '\$${creditTotal.toStringAsFixed(2)}', Icons.schedule_rounded, AppTheme.accentGold, isDark, isWide),
+            _statCard('إجمالي الخصومات', '\$${totalDiscounts.toStringAsFixed(2)}', Icons.discount_rounded, AppTheme.dangerRed, isDark, isWide),
           ],
         ),
         const SizedBox(height: 14),
@@ -1002,31 +706,16 @@ class _ReportsScreenState extends State<ReportsScreen> {
                       controller: _searchCtrl,
                       decoration: InputDecoration(
                         hintText: 'ابحث باسم العميل أو رقم الفاتورة...',
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                        prefixIcon: Icon(
-                          Icons.search_rounded,
-                          color: accentIcon,
-                          size: 20,
-                        ),
+                        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        prefixIcon: Icon(Icons.search_rounded, color: accentIcon, size: 20),
                       ),
                       onChanged: (v) => setState(() => _searchQuery = v.trim()),
                     ),
                   ),
                   const SizedBox(width: 8),
                   ElevatedButton.icon(
-                    style: ElevatedButton.styleFrom(
-                      backgroundColor: AppTheme.primaryTeal,
-                      foregroundColor: Colors.white,
-                    ),
-                    onPressed: () => _printSalesSummaryPdf(
-                      filtered,
-                      totalSales,
-                      paidTotal,
-                      creditTotal,
-                    ),
+                    style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                    onPressed: () => _printSalesSummaryPdf(filtered, totalSales, paidTotal, creditTotal),
                     icon: const Icon(Icons.picture_as_pdf_rounded, size: 17),
                     label: const Text('PDF'),
                   ),
@@ -1037,12 +726,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 spacing: 8,
                 runSpacing: 8,
                 children: [
-                  _filterChip(
-                    'الكل (${_invoices.length})',
-                    0,
-                    AppTheme.primaryTeal,
-                    isDark,
-                  ),
+                  _filterChip('الكل (${_invoices.length})', 0, AppTheme.primaryTeal, isDark),
                   _filterChip('مدفوعة', 1, AppTheme.successGreen, isDark),
                   _filterChip('آجل (ذمم)', 2, AppTheme.accentGold, isDark),
                 ],
@@ -1051,73 +735,35 @@ class _ReportsScreenState extends State<ReportsScreen> {
               if (filtered.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 26),
-                  child: Center(
-                    child: Text(
-                      'لا توجد فواتير مطابقة',
-                      style: TextStyle(color: mutedColor, fontSize: 12.5),
-                    ),
-                  ),
+                  child: Center(child: Text('لا توجد فواتير مطابقة', style: TextStyle(color: mutedColor, fontSize: 12.5))),
                 )
               else
                 ...filtered.map((inv) {
                   final total = _toDouble(inv['total']);
                   final status = '${inv['status'] ?? '-'}';
                   final isPaid = status == 'مدفوعة';
-                  final statusColor =
-                      isPaid ? AppTheme.successGreen : AppTheme.accentGold;
+                  final statusColor = isPaid ? AppTheme.successGreen : AppTheme.accentGold;
                   final invoiceNo = '${inv['invoice_no'] ?? ''}';
                   final partyName = '${inv['party_name'] ?? 'عميل نقدي'}';
                   final date = '${inv['date'] ?? '-'}';
-
                   return Container(
                     margin: const EdgeInsets.only(bottom: 10),
-                    padding: EdgeInsets.symmetric(
-                      horizontal: isWide ? 14 : 10,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: innerBg,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: borderColor),
-                    ),
+                    padding: EdgeInsets.symmetric(horizontal: isWide ? 14 : 10, vertical: 10),
+                    decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
                     child: Row(
                       children: [
                         CircleAvatar(
                           radius: isWide ? 19 : 16,
-                          backgroundColor: _tint(
-                            statusColor,
-                            isDark ? 0.22 : 0.14,
-                          ),
-                          child: Icon(
-                            Icons.receipt_long_rounded,
-                            color: statusColor,
-                            size: 17,
-                          ),
+                          backgroundColor: _tint(statusColor, isDark ? 0.22 : 0.14),
+                          child: Icon(Icons.receipt_long_rounded, color: statusColor, size: 17),
                         ),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                partyName,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: titleColor,
-                                ),
-                              ),
-                              Text(
-                                '$invoiceNo  •  $date  •  ${inv['payment_method'] ?? 'نقدي'}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: mutedColor,
-                                ),
-                              ),
+                              Text(partyName, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+                              Text('$invoiceNo  •  $date  •  ${inv['payment_method'] ?? 'نقدي'}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10.5, color: mutedColor)),
                             ],
                           ),
                         ),
@@ -1125,50 +771,27 @@ class _ReportsScreenState extends State<ReportsScreen> {
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text(
-                              '\$${total.toStringAsFixed(2)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 13.5,
-                                color: titleColor,
-                              ),
-                            ),
-                            Text(
-                              status,
-                              style: TextStyle(
-                                color: statusColor,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
+                            Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: titleColor)),
+                            Text(status, style: TextStyle(color: statusColor, fontSize: 10.5, fontWeight: FontWeight.bold)),
                           ],
                         ),
                         IconButton(
                           constraints: const BoxConstraints(),
                           padding: const EdgeInsets.only(right: 6),
-                          icon: Icon(
-                            Icons.print_rounded,
-                            color: accentIcon,
-                            size: 20,
-                          ),
+                          icon: Icon(Icons.print_rounded, color: accentIcon, size: 20),
                           tooltip: 'إعادة طباعة حرارية',
                           onPressed: () {
                             try {
-                              final lines =
-                                  _invoiceLinesMap[invoiceNo] ?? const [];
                               ThermalPrinterService.printInvoice(
                                 invoiceNo: invoiceNo,
                                 customerName: partyName,
                                 date: date,
                                 total: total,
                                 status: status,
-                                lines: lines,
+                                lines: _invoiceLinesMap[invoiceNo] ?? const [],
                               );
                             } catch (e) {
-                              _showMsg(
-                                'تعذرت الطباعة الحرارية: $e',
-                                AppTheme.dangerRed,
-                              );
+                              _showMsg('تعذرت الطباعة الحرارية: $e', AppTheme.dangerRed);
                             }
                           },
                         ),
@@ -1183,9 +806,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
     );
   }
 
-  // ─────────────────────────────────────────────
   // 2. كشف حساب العملاء
-  // ─────────────────────────────────────────────
   Widget _buildCustomerStatementsView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
@@ -1198,18 +819,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       final name = rawName.isEmpty ? 'عميل نقدي' : rawName;
       final total = _toDouble(inv['total']);
       final isPaid = inv['status'] == 'مدفوعة';
-
-      if (!summary.containsKey(name)) {
-        summary[name] = {
-          'name': name,
-          'count': 0,
-          'total': 0.0,
-          'paid': 0.0,
-          'credit': 0.0,
-          'invoices': <_JsonMap>[],
-        };
-      }
-
+      summary.putIfAbsent(name, () => {'name': name, 'count': 0, 'total': 0.0, 'paid': 0.0, 'credit': 0.0, 'invoices': <_JsonMap>[]});
       final current = summary[name]!;
       current['count'] = _toInt(current['count']) + 1;
       current['total'] = _toDouble(current['total']) + total;
@@ -1218,10 +828,8 @@ class _ReportsScreenState extends State<ReportsScreen> {
       } else {
         current['credit'] = _toDouble(current['credit']) + total;
       }
-      final invList = current['invoices'] as _JsonList;
-      invList.add(inv);
+      (current['invoices'] as _JsonList).add(inv);
     }
-
     final customers = summary.values.toList();
 
     return Container(
@@ -1231,12 +839,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
       child: customers.isEmpty
           ? Padding(
               padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Text(
-                  'لا توجد حسابات عملاء مسجلة حتى الآن',
-                  style: TextStyle(color: mutedColor, fontSize: 12.5),
-                ),
-              ),
+              child: Center(child: Text('لا توجد حسابات عملاء مسجلة حتى الآن', style: TextStyle(color: mutedColor, fontSize: 12.5))),
             )
           : Column(
               children: customers.map((c) {
@@ -1246,73 +849,28 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 final paid = _toDouble(c['paid']);
                 final credit = _toDouble(c['credit']);
                 final invList = _toJsonList(c['invoices']);
-                final badgeColor =
-                    credit > 0 ? AppTheme.accentGold : AppTheme.successGreen;
-
+                final badgeColor = credit > 0 ? AppTheme.accentGold : AppTheme.successGreen;
                 return Container(
                   margin: const EdgeInsets.only(bottom: 10),
-                  decoration: BoxDecoration(
-                    color: innerBg,
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: borderColor),
-                  ),
+                  decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(14), border: Border.all(color: borderColor)),
                   child: Theme(
-                    data: Theme.of(context).copyWith(
-                      dividerColor: Colors.transparent,
-                    ),
+                    data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
                     child: ExpansionTile(
-                      tilePadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 4,
-                      ),
+                      tilePadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                       leading: CircleAvatar(
-                        backgroundColor: _tint(
-                          badgeColor,
-                          isDark ? 0.22 : 0.14,
-                        ),
-                        child: Icon(
-                          Icons.person_rounded,
-                          color: badgeColor,
-                          size: 20,
-                        ),
+                        backgroundColor: _tint(badgeColor, isDark ? 0.22 : 0.14),
+                        child: Icon(Icons.person_rounded, color: badgeColor, size: 20),
                       ),
-                      title: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 13.5,
-                          color: titleColor,
-                        ),
-                      ),
-                      subtitle: Text(
-                        '$count فواتير • مدفوع: \$${paid.toStringAsFixed(2)}',
-                        style: TextStyle(fontSize: 11, color: mutedColor),
-                      ),
+                      title: Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13.5, color: titleColor)),
+                      subtitle: Text('$count فواتير • مدفوع: \$${paid.toStringAsFixed(2)}', style: TextStyle(fontSize: 11, color: mutedColor)),
                       trailing: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         crossAxisAlignment: CrossAxisAlignment.end,
                         children: [
+                          Text('\$${total.toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13.5, color: titleColor)),
                           Text(
-                            '\$${total.toStringAsFixed(2)}',
-                            style: TextStyle(
-                              fontWeight: FontWeight.w800,
-                              fontSize: 13.5,
-                              color: titleColor,
-                            ),
-                          ),
-                          Text(
-                            credit > 0
-                                ? 'آجل: \$${credit.toStringAsFixed(2)}'
-                                : 'مسدد بالكامل',
-                            style: TextStyle(
-                              fontSize: 10,
-                              fontWeight: FontWeight.bold,
-                              color: credit > 0
-                                  ? AppTheme.dangerRed
-                                  : AppTheme.successGreen,
-                            ),
+                            credit > 0 ? 'آجل: \$${credit.toStringAsFixed(2)}' : 'مسدد بالكامل',
+                            style: TextStyle(fontSize: 10, fontWeight: FontWeight.bold, color: credit > 0 ? AppTheme.dangerRed : AppTheme.successGreen),
                           ),
                         ],
                       ),
@@ -1325,39 +883,16 @@ class _ReportsScreenState extends State<ReportsScreen> {
                               final invTotal = _toDouble(inv['total']);
                               final isPaid = inv['status'] == 'مدفوعة';
                               return Padding(
-                                padding:
-                                    const EdgeInsets.symmetric(vertical: 4),
+                                padding: const EdgeInsets.symmetric(vertical: 4),
                                 child: Row(
-                                  mainAxisAlignment:
-                                      MainAxisAlignment.spaceBetween,
+                                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                   children: [
-                                    Text(
-                                      '${inv['invoice_no'] ?? '-'}  (${inv['date'] ?? '-'})',
-                                      style: TextStyle(
-                                        fontSize: 11.5,
-                                        color: mutedColor,
-                                      ),
-                                    ),
+                                    Text('${inv['invoice_no'] ?? '-'}  (${inv['date'] ?? '-'})', style: TextStyle(fontSize: 11.5, color: mutedColor)),
                                     Row(
                                       children: [
-                                        Text(
-                                          '\$${invTotal.toStringAsFixed(2)}',
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                            color: titleColor,
-                                          ),
-                                        ),
+                                        Text('\$${invTotal.toStringAsFixed(2)}', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: titleColor)),
                                         const SizedBox(width: 8),
-                                        Icon(
-                                          isPaid
-                                              ? Icons.check_circle_rounded
-                                              : Icons.schedule_rounded,
-                                          size: 16,
-                                          color: isPaid
-                                              ? AppTheme.successGreen
-                                              : AppTheme.accentGold,
-                                        ),
+                                        Icon(isPaid ? Icons.check_circle_rounded : Icons.schedule_rounded, size: 16, color: isPaid ? AppTheme.successGreen : AppTheme.accentGold),
                                       ],
                                     ),
                                   ],
@@ -1375,9 +910,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
     );
   }
 
-  // ─────────────────────────────────────────────
   // 3. حركة صنف (مبيعات + مشتريات)
-  // ─────────────────────────────────────────────
   Widget _buildItemLedgerView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
@@ -1389,19 +922,11 @@ class _ReportsScreenState extends State<ReportsScreen> {
         width: double.infinity,
         padding: const EdgeInsets.all(32),
         decoration: AppTheme.cardDecoration(dark: isDark),
-        child: Center(
-          child: Text(
-            'لا توجد أصناف مسجلة في المخزن بعد',
-            style: TextStyle(color: mutedColor),
-          ),
-        ),
+        child: Center(child: Text('لا توجد أصناف مسجلة في المخزن بعد', style: TextStyle(color: mutedColor))),
       );
     }
 
-    final selectedItem = _items.firstWhere(
-      (it) => '${it['barcode'] ?? ''}' == _selectedBarcode,
-      orElse: () => _items.first,
-    );
+    final selectedItem = _items.firstWhere((it) => '${it['barcode'] ?? ''}' == _selectedBarcode, orElse: () => _items.first);
     final selectedBarcode = '${selectedItem['barcode'] ?? ''}';
     final currentQty = _toInt(selectedItem['qty']);
     final currentPrice = _toDouble(selectedItem['price']);
@@ -1409,45 +934,24 @@ class _ReportsScreenState extends State<ReportsScreen> {
     final _JsonList movements = [];
     int totalSoldQty = 0;
     double totalSoldValue = 0.0;
-
     for (final inv in _invoices) {
       final no = '${inv['invoice_no'] ?? ''}';
-      final lines = _invoiceLinesMap[no] ?? const [];
-      for (final line in lines) {
+      for (final line in (_invoiceLinesMap[no] ?? const [])) {
         if ('${line['barcode'] ?? ''}' == selectedBarcode) {
           final q = _toInt(line['qty']);
           final lt = _toDouble(line['line_total']);
           totalSoldQty += q;
           totalSoldValue += lt;
-          movements.add({
-            'kind': 'sale',
-            'invoice_no': no,
-            'party_name': inv['party_name'] ?? 'عميل',
-            'date': inv['date'] ?? '-',
-            'qty': q,
-            'line_total': lt,
-          });
+          movements.add({'kind': 'sale', 'invoice_no': no, 'party_name': inv['party_name'] ?? 'عميل', 'date': inv['date'] ?? '-', 'qty': q, 'line_total': lt});
         }
       }
     }
-
-    final _StringMap purchaseMap = {
-      for (final p in _purchases) '${p['invoice_no'] ?? ''}': p,
-    };
+    final _StringMap purchaseMap = {for (final p in _purchases) '${p['invoice_no'] ?? ''}': p};
     for (final pl in _purchaseLines) {
       if ('${pl['barcode'] ?? ''}' == selectedBarcode) {
         final no = '${pl['invoice_no'] ?? ''}';
         final header = purchaseMap[no];
-        final q = _toInt(pl['qty']);
-        final lt = _toDouble(pl['line_total']);
-        movements.add({
-          'kind': 'purchase',
-          'invoice_no': no,
-          'party_name': header?['supplier_name'] ?? 'مورد',
-          'date': header?['date'] ?? '-',
-          'qty': q,
-          'line_total': lt,
-        });
+        movements.add({'kind': 'purchase', 'invoice_no': no, 'party_name': header?['supplier_name'] ?? 'مورد', 'date': header?['date'] ?? '-', 'qty': _toInt(pl['qty']), 'line_total': _toDouble(pl['line_total'])});
       }
     }
 
@@ -1458,10 +962,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
           padding: const EdgeInsets.all(14),
           decoration: AppTheme.cardDecoration(dark: isDark),
           child: InputDecorator(
-            decoration: const InputDecoration(
-              labelText: 'اختر الصنف لعرض حركته التفصيلية (بيع + شراء)',
-              prefixIcon: Icon(Icons.inventory_2_outlined),
-            ),
+            decoration: const InputDecoration(labelText: 'اختر الصنف لعرض حركته التفصيلية (بيع + شراء)', prefixIcon: Icon(Icons.inventory_2_outlined)),
             child: DropdownButtonHideUnderline(
               child: DropdownButton<String>(
                 value: selectedBarcode,
@@ -1470,13 +971,7 @@ class _ReportsScreenState extends State<ReportsScreen> {
                 dropdownColor: isDark ? AppTheme.darkSurface : Colors.white,
                 items: _items.map<DropdownMenuItem<String>>((it) {
                   final bc = '${it['barcode'] ?? ''}';
-                  return DropdownMenuItem<String>(
-                    value: bc,
-                    child: Text(
-                      '${it['name'] ?? ''}  ($bc)',
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  );
+                  return DropdownMenuItem<String>(value: bc, child: Text('${it['name'] ?? ''}  ($bc)', overflow: TextOverflow.ellipsis));
                 }).toList(),
                 onChanged: (v) => setState(() => _selectedBarcode = v),
               ),
@@ -1492,38 +987,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: isWide ? 2.1 : 1.5,
           children: [
-            _statCard(
-              'الرصيد الحالي',
-              '$currentQty',
-              Icons.warehouse_rounded,
-              AppTheme.primaryTeal,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'سعر البيع',
-              '\$${currentPrice.toStringAsFixed(2)}',
-              Icons.sell_rounded,
-              AppTheme.brightTeal,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'إجمالي المباع (كمية)',
-              '$totalSoldQty',
-              Icons.trending_up_rounded,
-              AppTheme.accentGold,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'قيمة المبيعات',
-              '\$${totalSoldValue.toStringAsFixed(2)}',
-              Icons.payments_rounded,
-              AppTheme.successGreen,
-              isDark,
-              isWide,
-            ),
+            _statCard('الرصيد الحالي', '$currentQty', Icons.warehouse_rounded, AppTheme.primaryTeal, isDark, isWide),
+            _statCard('سعر البيع', '\$${currentPrice.toStringAsFixed(2)}', Icons.sell_rounded, AppTheme.brightTeal, isDark, isWide),
+            _statCard('إجمالي المباع (كمية)', '$totalSoldQty', Icons.trending_up_rounded, AppTheme.accentGold, isDark, isWide),
+            _statCard('قيمة المبيعات', '\$${totalSoldValue.toStringAsFixed(2)}', Icons.payments_rounded, AppTheme.successGreen, isDark, isWide),
           ],
         ),
         const SizedBox(height: 14),
@@ -1534,101 +1001,39 @@ class _ReportsScreenState extends State<ReportsScreen> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                'سجل حركات الصنف (${movements.length})',
-                style: TextStyle(
-                  fontWeight: FontWeight.bold,
-                  fontSize: 14.5,
-                  color: titleColor,
-                ),
-              ),
+              Text('سجل حركات الصنف (${movements.length})', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: titleColor)),
               const SizedBox(height: 10),
               if (movements.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(vertical: 24),
-                  child: Center(
-                    child: Text(
-                      'لا توجد حركات بيع أو شراء لهذا الصنف حتى الآن',
-                      style: TextStyle(color: mutedColor, fontSize: 12.5),
-                    ),
-                  ),
+                  child: Center(child: Text('لا توجد حركات بيع أو شراء لهذا الصنف حتى الآن', style: TextStyle(color: mutedColor, fontSize: 12.5))),
                 )
               else
                 ...movements.map((m) {
                   final isSale = m['kind'] == 'sale';
-                  final color =
-                      isSale ? AppTheme.dangerRed : AppTheme.successGreen;
-                  final qty = _toInt(m['qty']);
-                  final lineTotal = _toDouble(m['line_total']);
-
+                  final color = isSale ? AppTheme.dangerRed : AppTheme.successGreen;
                   return Container(
                     margin: const EdgeInsets.only(bottom: 8),
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 10,
-                    ),
-                    decoration: BoxDecoration(
-                      color: innerBg,
-                      borderRadius: BorderRadius.circular(12),
-                      border: Border.all(color: borderColor),
-                    ),
+                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                    decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
                     child: Row(
                       children: [
-                        CircleAvatar(
-                          radius: 16,
-                          backgroundColor: _tint(color, 0.18),
-                          child: Icon(
-                            isSale
-                                ? Icons.arrow_upward_rounded
-                                : Icons.arrow_downward_rounded,
-                            color: color,
-                            size: 17,
-                          ),
-                        ),
+                        CircleAvatar(radius: 16, backgroundColor: _tint(color, 0.18), child: Icon(isSale ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded, color: color, size: 17)),
                         const SizedBox(width: 10),
                         Expanded(
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              Text(
-                                '${m['party_name']} (${isSale ? 'بيع' : 'شراء'})',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontWeight: FontWeight.bold,
-                                  fontSize: 13,
-                                  color: titleColor,
-                                ),
-                              ),
-                              Text(
-                                '${m['invoice_no']}  •  ${m['date']}',
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  color: mutedColor,
-                                ),
-                              ),
+                              Text('${m['party_name']} (${isSale ? 'بيع' : 'شراء'})', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+                              Text('${m['invoice_no']}  •  ${m['date']}', style: TextStyle(fontSize: 10.5, color: mutedColor)),
                             ],
                           ),
                         ),
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.end,
                           children: [
-                            Text(
-                              '${isSale ? 'منصرف' : 'وارد'}: $qty',
-                              style: TextStyle(
-                                color: color,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 11.5,
-                              ),
-                            ),
-                            Text(
-                              '\$${lineTotal.toStringAsFixed(2)}',
-                              style: TextStyle(
-                                fontWeight: FontWeight.w800,
-                                fontSize: 13,
-                                color: titleColor,
-                              ),
-                            ),
+                            Text('${isSale ? 'منصرف' : 'وارد'}: ${_toInt(m['qty'])}', style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 11.5)),
+                            Text('\$${_toDouble(m['line_total']).toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: titleColor)),
                           ],
                         ),
                       ],
@@ -1642,24 +1047,19 @@ class _ReportsScreenState extends State<ReportsScreen> {
     );
   }
 
-  // ─────────────────────────────────────────────
   // 4. الجرد وقيمة المخزون
-  // ─────────────────────────────────────────────
   Widget _buildInventoryReportView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
 
-    int totalUnits = 0;
+    int totalUnits = 0, lowCount = 0;
     double totalValue = 0;
-    int lowCount = 0;
-
     for (final it in _items) {
       final q = _toInt(it['qty']);
-      final p = _toDouble(it['price']);
       totalUnits += q;
-      totalValue += q * p;
+      totalValue += q * _toDouble(it['price']);
       if (q <= 15) lowCount++;
     }
 
@@ -1674,38 +1074,10 @@ class _ReportsScreenState extends State<ReportsScreen> {
           crossAxisSpacing: 12,
           childAspectRatio: isWide ? 2.1 : 1.5,
           children: [
-            _statCard(
-              'إجمالي الأصناف',
-              '${_items.length}',
-              Icons.category_rounded,
-              AppTheme.primaryTeal,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'إجمالي الوحدات',
-              '$totalUnits',
-              Icons.inventory_2_rounded,
-              AppTheme.brightTeal,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'قيمة المخزون',
-              '\$${totalValue.toStringAsFixed(2)}',
-              Icons.monetization_on_rounded,
-              AppTheme.accentGold,
-              isDark,
-              isWide,
-            ),
-            _statCard(
-              'قريب النفاد',
-              '$lowCount',
-              Icons.warning_amber_rounded,
-              lowCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen,
-              isDark,
-              isWide,
-            ),
+            _statCard('إجمالي الأصناف', '${_items.length}', Icons.category_rounded, AppTheme.primaryTeal, isDark, isWide),
+            _statCard('إجمالي الوحدات', '$totalUnits', Icons.inventory_2_rounded, AppTheme.brightTeal, isDark, isWide),
+            _statCard('قيمة المخزون', '\$${totalValue.toStringAsFixed(2)}', Icons.monetization_on_rounded, AppTheme.accentGold, isDark, isWide),
+            _statCard('قريب النفاد', '$lowCount', Icons.warning_amber_rounded, lowCount > 0 ? AppTheme.dangerRed : AppTheme.successGreen, isDark, isWide),
           ],
         ),
         const SizedBox(height: 14),
@@ -1716,87 +1088,37 @@ class _ReportsScreenState extends State<ReportsScreen> {
           child: _items.isEmpty
               ? Padding(
                   padding: const EdgeInsets.symmetric(vertical: 28),
-                  child: Center(
-                    child: Text(
-                      'المخزن فارغ حالياً',
-                      style: TextStyle(color: mutedColor),
-                    ),
-                  ),
+                  child: Center(child: Text('المخزن فارغ حالياً', style: TextStyle(color: mutedColor))),
                 )
               : Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(
-                      'تقرير الجرد التفصيلي',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 15,
-                        color: titleColor,
-                      ),
-                    ),
+                    Text('تقرير الجرد التفصيلي', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15, color: titleColor)),
                     const SizedBox(height: 10),
                     ..._items.map((it) {
                       final q = _toInt(it['qty']);
                       final p = _toDouble(it['price']);
-                      final val = q * p;
-                      final low = q <= 15;
-                      final c = low ? AppTheme.dangerRed : AppTheme.successGreen;
+                      final c = q <= 15 ? AppTheme.dangerRed : AppTheme.successGreen;
                       return Container(
                         margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 10,
-                        ),
-                        decoration: BoxDecoration(
-                          color: innerBg,
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: borderColor),
-                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        decoration: BoxDecoration(color: innerBg, borderRadius: BorderRadius.circular(12), border: Border.all(color: borderColor)),
                         child: Row(
                           children: [
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text(
-                                    '${it['name'] ?? ''}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13,
-                                      color: titleColor,
-                                    ),
-                                  ),
-                                  Text(
-                                    'باركود: ${it['barcode'] ?? '-'}  •  السعر: \$${p.toStringAsFixed(2)}',
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      color: mutedColor,
-                                    ),
-                                  ),
+                                  Text('${it['name'] ?? ''}', maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: titleColor)),
+                                  Text('باركود: ${it['barcode'] ?? '-'}  •  السعر: \$${p.toStringAsFixed(2)}', style: TextStyle(fontSize: 10.5, color: mutedColor)),
                                 ],
                               ),
                             ),
                             Column(
                               crossAxisAlignment: CrossAxisAlignment.end,
                               children: [
-                                Text(
-                                  'الكمية: $q',
-                                  style: TextStyle(
-                                    color: c,
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 11.5,
-                                  ),
-                                ),
-                                Text(
-                                  '\$${val.toStringAsFixed(2)}',
-                                  style: TextStyle(
-                                    fontWeight: FontWeight.w800,
-                                    fontSize: 13,
-                                    color: titleColor,
-                                  ),
-                                ),
+                                Text('الكمية: $q', style: TextStyle(color: c, fontWeight: FontWeight.bold, fontSize: 11.5)),
+                                Text('\$${(q * p).toStringAsFixed(2)}', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 13, color: titleColor)),
                               ],
                             ),
                           ],
@@ -1810,38 +1132,28 @@ class _ReportsScreenState extends State<ReportsScreen> {
     );
   }
 
-  // ─────────────────────────────────────────────
   // 5. الأرباح والخسائر (P&L)
-  // ─────────────────────────────────────────────
   Widget _buildProfitLossView(bool isDark, bool isWide) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
-    double totalSales = 0.0;
+    double totalSales = 0.0, totalPurchases = 0.0, totalExpenses = 0.0;
     for (final s in _invoices) {
       totalSales += _toDouble(s['total']);
     }
-
-    double totalPurchases = 0.0;
     for (final p in _purchases) {
       if (p['status'] == 'مرتجع') continue;
       totalPurchases += _toDouble(p['total']);
     }
-
-    double totalExpenses = 0.0;
     for (final v in _vouchers) {
-      if (v['voucher_type'] == 'صرف') {
-        totalExpenses += _toDouble(v['amount']);
-      }
+      if (v['voucher_type'] == 'صرف') totalExpenses += _toDouble(v['amount']);
     }
 
     final netProfit = totalSales - totalPurchases - totalExpenses;
     final marginPct = totalSales > 0 ? (netProfit / totalSales) * 100.0 : 0.0;
-    final maxVal = [totalSales, totalPurchases, totalExpenses, 1.0]
-        .reduce((a, b) => a > b ? a : b);
-    final resultColor =
-        netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed;
+    final maxVal = [totalSales, totalPurchases, totalExpenses, 1.0].reduce((a, b) => a > b ? a : b);
+    final resultColor = netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed;
 
     return Container(
       width: double.infinity,
@@ -1856,19 +1168,9 @@ class _ReportsScreenState extends State<ReportsScreen> {
             spacing: 10,
             runSpacing: 10,
             children: [
-              Text(
-                'قائمة الدخل والأرباح والخسائر (P&L)',
-                style: TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.bold,
-                  color: titleColor,
-                ),
-              ),
+              Text('قائمة الدخل والأرباح والخسائر (P&L)', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: titleColor)),
               ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: AppTheme.primaryTeal,
-                  foregroundColor: Colors.white,
-                ),
+                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
                 onPressed: () => _printProfitLossPdf(
                   totalSales: totalSales,
                   totalPurchases: totalPurchases,
@@ -1882,6 +1184,98 @@ class _ReportsScreenState extends State<ReportsScreen> {
             ],
           ),
           const Divider(height: 22),
-          _barRow(
-            'إجمالي المبيعات',
-            totalSales,
+          _barRow('إجمالي المبيعات', totalSales, maxVal, AppTheme.successGreen, innerBg, titleColor, mutedColor),
+          const SizedBox(height: 12),
+          _barRow('إجمالي المشتريات', totalPurchases, maxVal, AppTheme.accentGold, innerBg, titleColor, mutedColor),
+          const SizedBox(height: 12),
+          _barRow('المصروفات التشغيلية (سندات الصرف)', totalExpenses, maxVal, AppTheme.dangerRed, innerBg, titleColor, mutedColor),
+          const Divider(height: 24),
+          Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(color: _tint(resultColor, isDark ? 0.18 : 0.1), borderRadius: BorderRadius.circular(12)),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(netProfit >= 0 ? 'صافي الربح المحقق' : 'صافي الخسارة', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14.5, color: resultColor)),
+                Text('\$${netProfit.toStringAsFixed(2)}  (${marginPct.toStringAsFixed(1)}%)', style: TextStyle(fontWeight: FontWeight.w900, fontSize: 16, color: resultColor)),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _barRow(String label, double value, double maxVal, Color color, Color trackColor, Color titleColor, Color mutedColor) {
+    final ratio = maxVal > 0 ? (value / maxVal).clamp(0.0, 1.0) : 0.0;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          children: [
+            Text(label, style: TextStyle(fontSize: 12.5, color: mutedColor, fontWeight: FontWeight.bold)),
+            Text('\$${value.toStringAsFixed(2)}', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: titleColor)),
+          ],
+        ),
+        const SizedBox(height: 5),
+        LinearProgressIndicator(value: ratio, minHeight: 8, backgroundColor: trackColor, color: color, borderRadius: BorderRadius.circular(8)),
+      ],
+    );
+  }
+
+  Widget _statCard(String title, String value, IconData icon, Color color, bool isDark, bool isWide) {
+    final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
+    final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
+    return Container(
+      padding: EdgeInsets.all(isWide ? 14 : 10),
+      decoration: AppTheme.cardDecoration(dark: isDark),
+      child: Row(
+        children: [
+          Container(
+            padding: EdgeInsets.all(isWide ? 10 : 8),
+            decoration: BoxDecoration(color: _tint(color, isDark ? 0.22 : 0.12), borderRadius: BorderRadius.circular(12)),
+            child: Icon(icon, color: color, size: isWide ? 22 : 19),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: isWide ? 11 : 10, color: mutedColor, fontWeight: FontWeight.bold)),
+                const SizedBox(height: 2),
+                FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(value, style: TextStyle(fontSize: isWide ? 18 : 16, fontWeight: FontWeight.w800, color: titleColor)),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _filterChip(String label, int index, Color color, bool isDark) {
+    final active = _statusFilter == index;
+    return InkWell(
+      onTap: () => setState(() => _statusFilter = index),
+      borderRadius: BorderRadius.circular(10),
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+        decoration: BoxDecoration(
+          color: active ? color : (isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: active ? color : (isDark ? AppTheme.darkBorder : AppTheme.borderLight)),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: active ? Colors.white : (isDark ? AppTheme.darkTextMuted : AppTheme.textMuted)),
+        ),
+      ),
+    );
+  }
+}
+// END_OF_REPORTS_SCREEN
