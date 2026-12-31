@@ -1,9 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show rootBundle;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 import 'package:printing/printing.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
+import '../services/currency_service.dart';
 
 typedef _Row = Map<String, dynamic>;
 typedef _RowList = List<_Row>;
@@ -28,7 +30,7 @@ _RowList _toRowList(dynamic raw) {
 }
 
 Color _tint(Color color, double opacity) {
-  final alpha = (opacity * 255).round().clamp(0, 255);
+  final alpha = (opacity * 255).round().clamp(0, 255).toInt();
   return color.withAlpha(alpha);
 }
 
@@ -42,6 +44,12 @@ class AccountsScreen extends StatefulWidget {
 class _AccountsScreenState extends State<AccountsScreen> {
   // 0: دليل الحسابات, 1: ميزان المراجعة, 2: دفتر القيود اليومية
   int _activeTab = 0;
+
+  static pw.Font? _pdfRegularFont;
+  static pw.Font? _pdfBoldFont;
+  static bool _pdfFontsChecked = false;
+  static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
+  static final RegExp _unsafeFileChars = RegExp(r'[\\/:*?"<>|]');
 
   _RowList _accounts = [];
   _RowList _allEntries = [];
@@ -68,9 +76,94 @@ class _AccountsScreenState extends State<AccountsScreen> {
     super.dispose();
   }
 
+  static Future<void> _loadPdfFontsIfAvailable() async {
+    if (_pdfFontsChecked) return;
+    _pdfFontsChecked = true;
+
+    try {
+      final regData = await rootBundle.load('assets/fonts/Cairo-Regular.ttf');
+      _pdfRegularFont = pw.Font.ttf(regData);
+    } catch (_) {
+      _pdfRegularFont = null;
+    }
+
+    try {
+      final boldData = await rootBundle.load('assets/fonts/Cairo-Bold.ttf');
+      _pdfBoldFont = pw.Font.ttf(boldData);
+    } catch (_) {
+      _pdfBoldFont = _pdfRegularFont;
+    }
+  }
+
+  static pw.TextDirection _textDir(
+    String text, {
+    required bool hasArabicFont,
+  }) {
+    if (hasArabicFont && _arabicRegex.hasMatch(text)) {
+      return pw.TextDirection.rtl;
+    }
+    return pw.TextDirection.ltr;
+  }
+
+  String _pdfMoney(
+    double value, {
+    required String currencyCode,
+    required bool hasArabicFont,
+  }) {
+    if (!hasArabicFont && CurrencyService.isArabicSymbol(currencyCode)) {
+      final neg = value < 0 && value.abs() >= 0.005;
+      final absVal = value.abs() < 0.005 ? 0.0 : value.abs();
+      final parts = absVal.toStringAsFixed(2).split('.');
+      final whole = parts[0].replaceAllMapped(
+        RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
+        (m) => '${m[1]},',
+      );
+      final numStr = '$whole.${parts[1]}';
+      return neg ? '-$numStr $currencyCode' : '$numStr $currencyCode';
+    }
+    return CurrencyService.instance.format(value, currencyCode: currencyCode);
+  }
+
+  String _signedMoney(double debit, double credit, String currencyCode) {
+    if (debit > 0) {
+      return '+${CurrencyService.instance.format(debit, currencyCode: currencyCode)}';
+    }
+    if (credit > 0) {
+      return CurrencyService.instance.format(-credit, currencyCode: currencyCode);
+    }
+    return CurrencyService.instance.format(0.0, currencyCode: currencyCode);
+  }
+
+  pw.Widget _pdfCell(
+    String text, {
+    bool isHeader = false,
+    bool hasArabicFont = false,
+    pw.TextAlign align = pw.TextAlign.left,
+  }) {
+    final safeText = text.trim().isEmpty ? '-' : text.trim();
+    return pw.Padding(
+      padding: const pw.EdgeInsets.symmetric(horizontal: 5, vertical: 4),
+      child: pw.Text(
+        safeText,
+        textAlign: align,
+        textDirection: _textDir(safeText, hasArabicFont: hasArabicFont),
+        style: pw.TextStyle(
+          fontSize: isHeader ? 8.5 : 8,
+          fontWeight: isHeader ? pw.FontWeight.bold : pw.FontWeight.normal,
+        ),
+      ),
+    );
+  }
+
   Future<void> _loadData() async {
     _RowList accounts = [];
     _RowList entries = [];
+
+    try {
+      await CurrencyService.instance.loadFromDb();
+    } catch (_) {
+      // المتابعة بالعملة الحالية المحملة بالذاكرة
+    }
 
     try {
       final rawAccounts = await DbHelper.instance.getAccounts();
@@ -138,11 +231,44 @@ class _AccountsScreenState extends State<AccountsScreen> {
     required _RowList rows,
   }) async {
     try {
+      await _loadPdfFontsIfAvailable();
+
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(
+              base: baseFont,
+              bold: boldFont ?? baseFont,
+            )
+          : null;
+
+      final activeCurrency = CurrencyService.instance.code;
+      final safeCode = code.trim().replaceAll(_unsafeFileChars, '_');
+      final fileName = 'statement_${safeCode.isEmpty ? 'account' : safeCode}.pdf';
+
+      final totalDebitStr = _pdfMoney(
+        totalDebit,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final totalCreditStr = _pdfMoney(
+        totalCredit,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final balanceStr = _pdfMoney(
+        balance,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+
       final doc = pw.Document();
       doc.addPage(
         pw.MultiPage(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) => [
             pw.Row(
               mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
@@ -152,9 +278,15 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   children: [
                     pw.Text(
                       'ONYX NEBRAS ULTRA ERP',
-                      style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold),
+                      style: pw.TextStyle(
+                        fontSize: 16,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
                     ),
-                    pw.Text('Account Statement', style: const pw.TextStyle(fontSize: 11)),
+                    pw.Text(
+                      'Account Statement',
+                      style: const pw.TextStyle(fontSize: 11),
+                    ),
                   ],
                 ),
                 pw.Column(
@@ -162,58 +294,186 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   children: [
                     pw.Text(
                       'Account: $code',
-                      style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
+                      style: pw.TextStyle(
+                        fontSize: 11,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
                     ),
-                    pw.Text('Type: $type', style: const pw.TextStyle(fontSize: 10)),
+                    pw.Text(
+                      'Type: $type',
+                      textDirection: _textDir(type, hasArabicFont: hasArabicFont),
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                    pw.Text(
+                      'Currency: $activeCurrency',
+                      style: const pw.TextStyle(fontSize: 9.5),
+                    ),
                   ],
                 ),
               ],
             ),
             pw.Divider(),
             pw.SizedBox(height: 6),
-            pw.Text(
-              'Name: $name',
-              style: pw.TextStyle(fontSize: 12, fontWeight: pw.FontWeight.bold),
-            ),
-            pw.SizedBox(height: 8),
             pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
               children: [
                 pw.Text(
-                  'Total Debit: \$${totalDebit.toStringAsFixed(2)}',
-                  style: const pw.TextStyle(fontSize: 10),
+                  'Name: ',
+                  style: pw.TextStyle(
+                    fontSize: 12,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
                 ),
-                pw.Text(
-                  'Total Credit: \$${totalCredit.toStringAsFixed(2)}',
-                  style: const pw.TextStyle(fontSize: 10),
+                pw.Expanded(
+                  child: pw.Text(
+                    name,
+                    textDirection: _textDir(name, hasArabicFont: hasArabicFont),
+                    style: pw.TextStyle(
+                      fontSize: 12,
+                      fontWeight: pw.FontWeight.bold,
+                    ),
+                  ),
                 ),
-                pw.Text(
-                  'Current Balance: \$${balance.toStringAsFixed(2)}',
-                  style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold),
+              ],
+            ),
+            pw.SizedBox(height: 8),
+            pw.Wrap(
+              spacing: 16,
+              runSpacing: 6,
+              alignment: pw.WrapAlignment.spaceBetween,
+              children: [
+                pw.Row(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
+                    pw.Text(
+                      'Total Debit: ',
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                    pw.Text(
+                      totalDebitStr,
+                      textDirection: _textDir(
+                        totalDebitStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
+                    pw.Text(
+                      'Total Credit: ',
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                    pw.Text(
+                      totalCreditStr,
+                      textDirection: _textDir(
+                        totalCreditStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                  ],
+                ),
+                pw.Row(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
+                    pw.Text(
+                      'Current Balance: ',
+                      style: pw.TextStyle(
+                        fontSize: 11,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                    pw.Text(
+                      balanceStr,
+                      textDirection: _textDir(
+                        balanceStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
+                      style: pw.TextStyle(
+                        fontSize: 11,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
             pw.SizedBox(height: 12),
-            pw.TableHelper.fromTextArray(
-              headers: const ['Date', 'Ref', 'Debit', 'Credit', 'Note'],
-              data: rows.map((r) {
-                final d = _toDouble(r['debit']);
-                final c = _toDouble(r['credit']);
-                return [
-                  '${r['date'] ?? ''}',
-                  '${r['ref_no'] ?? ''}',
-                  d > 0 ? '\$${d.toStringAsFixed(2)}' : '-',
-                  c > 0 ? '\$${c.toStringAsFixed(2)}' : '-',
-                  '${r['note'] ?? ''}',
-                ];
-              }).toList(),
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
+              columnWidths: const {
+                0: pw.FlexColumnWidth(1.5),
+                1: pw.FlexColumnWidth(1.4),
+                2: pw.FlexColumnWidth(1.7),
+                3: pw.FlexColumnWidth(1.7),
+                4: pw.FlexColumnWidth(2.7),
+              },
+              children: [
+                pw.TableRow(
+                  decoration: const pw.BoxDecoration(color: PdfColors.grey200),
+                  children: [
+                    _pdfCell('Date', isHeader: true, hasArabicFont: hasArabicFont),
+                    _pdfCell('Ref', isHeader: true, hasArabicFont: hasArabicFont),
+                    _pdfCell(
+                      'Debit',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                      align: pw.TextAlign.right,
+                    ),
+                    _pdfCell(
+                      'Credit',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                      align: pw.TextAlign.right,
+                    ),
+                    _pdfCell('Note', isHeader: true, hasArabicFont: hasArabicFont),
+                  ],
+                ),
+                ...rows.map((r) {
+                  final d = _toDouble(r['debit']);
+                  final c = _toDouble(r['credit']);
+                  final dStr = d > 0
+                      ? _pdfMoney(
+                          d,
+                          currencyCode: activeCurrency,
+                          hasArabicFont: hasArabicFont,
+                        )
+                      : '-';
+                  final cStr = c > 0
+                      ? _pdfMoney(
+                          c,
+                          currencyCode: activeCurrency,
+                          hasArabicFont: hasArabicFont,
+                        )
+                      : '-';
+                  return pw.TableRow(
+                    children: [
+                      _pdfCell('${r['date'] ?? ''}', hasArabicFont: hasArabicFont),
+                      _pdfCell('${r['ref_no'] ?? ''}', hasArabicFont: hasArabicFont),
+                      _pdfCell(
+                        dStr,
+                        hasArabicFont: hasArabicFont,
+                        align: pw.TextAlign.right,
+                      ),
+                      _pdfCell(
+                        cStr,
+                        hasArabicFont: hasArabicFont,
+                        align: pw.TextAlign.right,
+                      ),
+                      _pdfCell('${r['note'] ?? ''}', hasArabicFont: hasArabicFont),
+                    ],
+                  );
+                }),
+              ],
             ),
           ],
         ),
       );
       await Printing.layoutPdf(
         onLayout: (PdfPageFormat format) async => doc.save(),
-        name: 'statement_$code.pdf',
+        name: fileName,
       );
     } catch (e) {
       if (!mounted) return;
@@ -235,12 +495,43 @@ class _AccountsScreenState extends State<AccountsScreen> {
     double sumCredit,
   ) async {
     try {
+      await _loadPdfFontsIfAvailable();
+
+      final baseFont = _pdfRegularFont ?? _pdfBoldFont;
+      final boldFont = _pdfBoldFont ?? _pdfRegularFont;
+      final hasArabicFont = baseFont != null;
+      final theme = baseFont != null
+          ? pw.ThemeData.withFont(
+              base: baseFont,
+              bold: boldFont ?? baseFont,
+            )
+          : null;
+
+      final activeCurrency = CurrencyService.instance.code;
+      final sumDebitStr = _pdfMoney(
+        sumDebit,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final sumCreditStr = _pdfMoney(
+        sumCredit,
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final diffStr = _pdfMoney(
+        (sumDebit - sumCredit).abs(),
+        currencyCode: activeCurrency,
+        hasArabicFont: hasArabicFont,
+      );
+      final isBalanced = (sumDebit - sumCredit).abs() < 0.01;
+
       final doc = pw.Document();
       final now = DateTime.now();
       doc.addPage(
         pw.MultiPage(
           pageFormat: PdfPageFormat.a4,
           margin: const pw.EdgeInsets.all(24),
+          theme: theme,
           build: (pw.Context ctx) => [
             pw.Row(
               mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
@@ -250,51 +541,201 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   children: [
                     pw.Text(
                       'ONYX NEBRAS ULTRA ERP',
-                      style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold),
+                      style: pw.TextStyle(
+                        fontSize: 16,
+                        fontWeight: pw.FontWeight.bold,
+                      ),
                     ),
-                    pw.Text('Trial Balance Report', style: const pw.TextStyle(fontSize: 11)),
+                    pw.Text(
+                      'Trial Balance Report',
+                      style: const pw.TextStyle(fontSize: 11),
+                    ),
                   ],
                 ),
-                pw.Text(
-                  'Date: ${now.day}/${now.month}/${now.year}',
-                  style: const pw.TextStyle(fontSize: 10),
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.end,
+                  children: [
+                    pw.Text(
+                      'Date: ${now.day}/${now.month}/${now.year}',
+                      style: const pw.TextStyle(fontSize: 10),
+                    ),
+                    pw.Text(
+                      'Currency: $activeCurrency',
+                      style: const pw.TextStyle(fontSize: 9.5),
+                    ),
+                  ],
                 ),
               ],
             ),
             pw.Divider(),
             pw.SizedBox(height: 10),
-            pw.TableHelper.fromTextArray(
-              headers: const ['Code', 'Account', 'Type', 'Debit', 'Credit', 'Balance'],
-              data: rows.map((r) {
-                return [
-                  '${r['code'] ?? ''}',
-                  '${r['name'] ?? ''}',
-                  '${r['type'] ?? ''}',
-                  '\$${_toDouble(r['debit']).toStringAsFixed(2)}',
-                  '\$${_toDouble(r['credit']).toStringAsFixed(2)}',
-                  '\$${_toDouble(r['balance']).toStringAsFixed(2)}',
-                ];
-              }).toList(),
+            pw.Table(
+              border: pw.TableBorder.all(color: PdfColors.grey400, width: 0.5),
+              columnWidths: const {
+                0: pw.FlexColumnWidth(1.0),
+                1: pw.FlexColumnWidth(2.4),
+                2: pw.FlexColumnWidth(1.2),
+                3: pw.FlexColumnWidth(1.8),
+                4: pw.FlexColumnWidth(1.8),
+                5: pw.FlexColumnWidth(1.8),
+              },
+              children: [
+                pw.TableRow(
+                  decoration: const pw.BoxDecoration(color: PdfColors.grey200),
+                  children: [
+                    _pdfCell('Code', isHeader: true, hasArabicFont: hasArabicFont),
+                    _pdfCell(
+                      'Account',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                    ),
+                    _pdfCell('Type', isHeader: true, hasArabicFont: hasArabicFont),
+                    _pdfCell(
+                      'Debit',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                      align: pw.TextAlign.right,
+                    ),
+                    _pdfCell(
+                      'Credit',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                      align: pw.TextAlign.right,
+                    ),
+                    _pdfCell(
+                      'Balance',
+                      isHeader: true,
+                      hasArabicFont: hasArabicFont,
+                      align: pw.TextAlign.right,
+                    ),
+                  ],
+                ),
+                ...rows.map((r) {
+                  final dStr = _pdfMoney(
+                    _toDouble(r['debit']),
+                    currencyCode: activeCurrency,
+                    hasArabicFont: hasArabicFont,
+                  );
+                  final cStr = _pdfMoney(
+                    _toDouble(r['credit']),
+                    currencyCode: activeCurrency,
+                    hasArabicFont: hasArabicFont,
+                  );
+                  final bStr = _pdfMoney(
+                    _toDouble(r['balance']),
+                    currencyCode: activeCurrency,
+                    hasArabicFont: hasArabicFont,
+                  );
+                  return pw.TableRow(
+                    children: [
+                      _pdfCell('${r['code'] ?? ''}', hasArabicFont: hasArabicFont),
+                      _pdfCell('${r['name'] ?? ''}', hasArabicFont: hasArabicFont),
+                      _pdfCell('${r['type'] ?? ''}', hasArabicFont: hasArabicFont),
+                      _pdfCell(
+                        dStr,
+                        hasArabicFont: hasArabicFont,
+                        align: pw.TextAlign.right,
+                      ),
+                      _pdfCell(
+                        cStr,
+                        hasArabicFont: hasArabicFont,
+                        align: pw.TextAlign.right,
+                      ),
+                      _pdfCell(
+                        bStr,
+                        hasArabicFont: hasArabicFont,
+                        align: pw.TextAlign.right,
+                      ),
+                    ],
+                  );
+                }),
+              ],
             ),
             pw.SizedBox(height: 14),
             pw.Divider(),
-            pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+            pw.Wrap(
+              spacing: 16,
+              runSpacing: 6,
+              alignment: pw.WrapAlignment.spaceBetween,
               children: [
-                pw.Text(
-                  'Total Debit: \$${sumDebit.toStringAsFixed(2)}',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11),
+                pw.Row(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
+                    pw.Text(
+                      'Total Debit: ',
+                      style: pw.TextStyle(
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                    pw.Text(
+                      sumDebitStr,
+                      textDirection: _textDir(
+                        sumDebitStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
+                      style: pw.TextStyle(
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
                 ),
-                pw.Text(
-                  'Total Credit: \$${sumCredit.toStringAsFixed(2)}',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11),
+                pw.Row(
+                  mainAxisSize: pw.MainAxisSize.min,
+                  children: [
+                    pw.Text(
+                      'Total Credit: ',
+                      style: pw.TextStyle(
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                    pw.Text(
+                      sumCreditStr,
+                      textDirection: _textDir(
+                        sumCreditStr,
+                        hasArabicFont: hasArabicFont,
+                      ),
+                      style: pw.TextStyle(
+                        fontWeight: pw.FontWeight.bold,
+                        fontSize: 10.5,
+                      ),
+                    ),
+                  ],
                 ),
-                pw.Text(
-                  (sumDebit - sumCredit).abs() < 0.01
-                      ? 'Status: BALANCED'
-                      : 'Diff: \$${(sumDebit - sumCredit).abs().toStringAsFixed(2)}',
-                  style: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11),
-                ),
+                if (isBalanced)
+                  pw.Text(
+                    'Status: BALANCED',
+                    style: pw.TextStyle(
+                      fontWeight: pw.FontWeight.bold,
+                      fontSize: 10.5,
+                    ),
+                  )
+                else
+                  pw.Row(
+                    mainAxisSize: pw.MainAxisSize.min,
+                    children: [
+                      pw.Text(
+                        'Diff: ',
+                        style: pw.TextStyle(
+                          fontWeight: pw.FontWeight.bold,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                      pw.Text(
+                        diffStr,
+                        textDirection: _textDir(
+                          diffStr,
+                          hasArabicFont: hasArabicFont,
+                        ),
+                        style: pw.TextStyle(
+                          fontWeight: pw.FontWeight.bold,
+                          fontSize: 10.5,
+                        ),
+                      ),
+                    ],
+                  ),
               ],
             ),
           ],
@@ -348,297 +789,342 @@ class _AccountsScreenState extends State<AccountsScreen> {
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setDialogState) {
-          final rows = allRows.where((r) {
-            final d = _toDouble(r['debit']);
-            final c = _toDouble(r['credit']);
-            if (stFilter == 'مدين' && d <= 0) return false;
-            if (stFilter == 'دائن' && c <= 0) return false;
-            if (stSearch.isNotEmpty) {
-              final q = stSearch.toLowerCase();
-              final noteMatch = '${r['note'] ?? ''}'.toLowerCase().contains(q);
-              final refMatch = '${r['ref_no'] ?? ''}'.toLowerCase().contains(q);
-              if (!noteMatch && !refMatch) return false;
-            }
-            return true;
-          }).toList();
+          return ValueListenableBuilder<String>(
+            valueListenable: CurrencyService.instance.codeNotifier,
+            builder: (ctx, activeCurrency, _) {
+              final rows = allRows.where((r) {
+                final d = _toDouble(r['debit']);
+                final c = _toDouble(r['credit']);
+                if (stFilter == 'مدين' && d <= 0) return false;
+                if (stFilter == 'دائن' && c <= 0) return false;
+                if (stSearch.isNotEmpty) {
+                  final q = stSearch.toLowerCase();
+                  final noteMatch =
+                      '${r['note'] ?? ''}'.toLowerCase().contains(q);
+                  final refMatch =
+                      '${r['ref_no'] ?? ''}'.toLowerCase().contains(q);
+                  if (!noteMatch && !refMatch) return false;
+                }
+                return true;
+              }).toList();
 
-          double totalDebit = 0;
-          double totalCredit = 0;
-          for (final r in allRows) {
-            totalDebit += _toDouble(r['debit']);
-            totalCredit += _toDouble(r['credit']);
-          }
+              double totalDebit = 0;
+              double totalCredit = 0;
+              for (final r in allRows) {
+                totalDebit += _toDouble(r['debit']);
+                totalCredit += _toDouble(r['credit']);
+              }
 
-          double running = 0;
-          final color = _typeColor(type);
+              double running = 0;
+              final color = _typeColor(type);
 
-          return Directionality(
-            textDirection: TextDirection.rtl,
-            child: AlertDialog(
-              backgroundColor: surfaceColor,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-              titlePadding: const EdgeInsets.fromLTRB(18, 16, 18, 10),
-              title: Row(
-                children: [
-                  Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      color: _tint(color, isDark ? 0.22 : 0.14),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Icon(_typeIcon(type), color: color, size: 22),
+              return Directionality(
+                textDirection: TextDirection.rtl,
+                child: AlertDialog(
+                  backgroundColor: surfaceColor,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(20),
                   ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          'كشف حساب: $name',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w800,
-                            color: titleColor,
-                          ),
-                        ),
-                        Text(
-                          'رقم: $code  •  $type  •  ${allRows.length} حركة',
-                          style: TextStyle(fontSize: 11, color: mutedColor),
-                        ),
-                      ],
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(Icons.print_rounded, color: accentIcon),
-                    tooltip: 'طباعة / تصدير PDF',
-                    onPressed: () => _printAccountStatementPdf(
-                      code: code,
-                      name: name,
-                      type: type,
-                      totalDebit: totalDebit,
-                      totalCredit: totalCredit,
-                      balance: balance,
-                      rows: rows,
-                    ),
-                  ),
-                ],
-              ),
-              content: SizedBox(
-                width: 620,
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
+                  titlePadding: const EdgeInsets.fromLTRB(18, 16, 18, 10),
+                  title: Row(
                     children: [
-                      Row(
-                        children: [
-                          Expanded(
-                            child: _miniKpi(
-                              'إجمالي المدين',
-                              '\$${totalDebit.toStringAsFixed(2)}',
-                              AppTheme.successGreen,
-                              isDark,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: _miniKpi(
-                              'إجمالي الدائن',
-                              '\$${totalCredit.toStringAsFixed(2)}',
-                              AppTheme.dangerRed,
-                              isDark,
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: _miniKpi(
-                              'الرصيد الحالي',
-                              '\$${balance.toStringAsFixed(2)}',
-                              accentIcon,
-                              isDark,
-                            ),
-                          ),
-                        ],
+                      Container(
+                        width: 42,
+                        height: 42,
+                        decoration: BoxDecoration(
+                          color: _tint(color, isDark ? 0.22 : 0.14),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Icon(_typeIcon(type), color: color, size: 22),
                       ),
-                      const SizedBox(height: 12),
-                      Wrap(
-                        spacing: 8,
-                        runSpacing: 8,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          SizedBox(
-                            width: 220,
-                            child: TextField(
-                              decoration: const InputDecoration(
-                                hintText: 'بحث بالمرجع أو البيان...',
-                                prefixIcon: Icon(Icons.search_rounded, size: 18),
-                                isDense: true,
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'كشف حساب: $name',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 15,
+                                fontWeight: FontWeight.w800,
+                                color: titleColor,
                               ),
-                              onChanged: (v) => setDialogState(() => stSearch = v.trim()),
                             ),
+                            Text(
+                              'رقم: $code  •  $type  •  ${allRows.length} حركة',
+                              style: TextStyle(fontSize: 11, color: mutedColor),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        icon: Icon(Icons.print_rounded, color: accentIcon),
+                        tooltip: 'طباعة / تصدير PDF',
+                        onPressed: () => _printAccountStatementPdf(
+                          code: code,
+                          name: name,
+                          type: type,
+                          totalDebit: totalDebit,
+                          totalCredit: totalCredit,
+                          balance: balance,
+                          rows: rows,
+                        ),
+                      ),
+                    ],
+                  ),
+                  content: SizedBox(
+                    width: 620,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: _miniKpi(
+                                  'إجمالي المدين',
+                                  CurrencyService.instance.format(
+                                    totalDebit,
+                                    currencyCode: activeCurrency,
+                                  ),
+                                  AppTheme.successGreen,
+                                  isDark,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _miniKpi(
+                                  'إجمالي الدائن',
+                                  CurrencyService.instance.format(
+                                    totalCredit,
+                                    currencyCode: activeCurrency,
+                                  ),
+                                  AppTheme.dangerRed,
+                                  isDark,
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: _miniKpi(
+                                  'الرصيد الحالي',
+                                  CurrencyService.instance.format(
+                                    balance,
+                                    currencyCode: activeCurrency,
+                                  ),
+                                  accentIcon,
+                                  isDark,
+                                ),
+                              ),
+                            ],
                           ),
-                          ...['الكل', 'مدين', 'دائن'].map((f) {
-                            final active = stFilter == f;
-                            return InkWell(
-                              onTap: () => setDialogState(() => stFilter = f),
-                              borderRadius: BorderRadius.circular(8),
-                              child: Container(
+                          const SizedBox(height: 12),
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            crossAxisAlignment: WrapCrossAlignment.center,
+                            children: [
+                              SizedBox(
+                                width: 220,
+                                child: TextField(
+                                  decoration: const InputDecoration(
+                                    hintText: 'بحث بالمرجع أو البيان...',
+                                    prefixIcon:
+                                        Icon(Icons.search_rounded, size: 18),
+                                    isDense: true,
+                                  ),
+                                  onChanged: (v) =>
+                                      setDialogState(() => stSearch = v.trim()),
+                                ),
+                              ),
+                              ...['الكل', 'مدين', 'دائن'].map((f) {
+                                final active = stFilter == f;
+                                return InkWell(
+                                  onTap: () =>
+                                      setDialogState(() => stFilter = f),
+                                  borderRadius: BorderRadius.circular(8),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 10,
+                                      vertical: 8,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: active
+                                          ? AppTheme.primaryTeal
+                                          : innerBg,
+                                      borderRadius: BorderRadius.circular(8),
+                                      border: Border.all(
+                                        color: active
+                                            ? AppTheme.primaryTeal
+                                            : borderColor,
+                                      ),
+                                    ),
+                                    child: Text(
+                                      f,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        fontWeight: FontWeight.bold,
+                                        color:
+                                            active ? Colors.white : mutedColor,
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }),
+                            ],
+                          ),
+                          const SizedBox(height: 12),
+                          if (rows.isEmpty)
+                            Container(
+                              width: double.infinity,
+                              padding: const EdgeInsets.all(24),
+                              decoration: BoxDecoration(
+                                color: innerBg,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              child: Center(
+                                child: Text(
+                                  'لا توجد حركات مطابقة في دفتر اليومية لهذا الحساب.',
+                                  style: TextStyle(
+                                    color: mutedColor,
+                                    fontSize: 12.5,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            ...rows.map((r) {
+                              final d = _toDouble(r['debit']);
+                              final c = _toDouble(r['credit']);
+                              final isDebit = d > 0;
+                              running += (d - c);
+                              final badgeColor = isDebit
+                                  ? AppTheme.successGreen
+                                  : AppTheme.dangerRed;
+
+                              return Container(
+                                margin: const EdgeInsets.only(bottom: 8),
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 10,
-                                  vertical: 8,
+                                  horizontal: 12,
+                                  vertical: 10,
                                 ),
                                 decoration: BoxDecoration(
-                                  color: active ? AppTheme.primaryTeal : innerBg,
-                                  borderRadius: BorderRadius.circular(8),
-                                  border: Border.all(
-                                    color: active ? AppTheme.primaryTeal : borderColor,
-                                  ),
+                                  color: innerBg,
+                                  borderRadius: BorderRadius.circular(12),
+                                  border: Border.all(color: borderColor),
                                 ),
-                                child: Text(
-                                  f,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.bold,
-                                    color: active ? Colors.white : mutedColor,
-                                  ),
-                                ),
-                              ),
-                            );
-                          }),
-                        ],
-                      ),
-                      const SizedBox(height: 12),
-                      if (rows.isEmpty)
-                        Container(
-                          width: double.infinity,
-                          padding: const EdgeInsets.all(24),
-                          decoration: BoxDecoration(
-                            color: innerBg,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Center(
-                            child: Text(
-                              'لا توجد حركات مطابقة في دفتر اليومية لهذا الحساب.',
-                              style: TextStyle(color: mutedColor, fontSize: 12.5),
-                            ),
-                          ),
-                        )
-                      else
-                        ...rows.map((r) {
-                          final d = _toDouble(r['debit']);
-                          final c = _toDouble(r['credit']);
-                          final isDebit = d > 0;
-                          running += (d - c);
-                          final badgeColor = isDebit
-                              ? AppTheme.successGreen
-                              : AppTheme.dangerRed;
-
-                          return Container(
-                            margin: const EdgeInsets.only(bottom: 8),
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            decoration: BoxDecoration(
-                              color: innerBg,
-                              borderRadius: BorderRadius.circular(12),
-                              border: Border.all(color: borderColor),
-                            ),
-                            child: Row(
-                              children: [
-                                CircleAvatar(
-                                  radius: 16,
-                                  backgroundColor: _tint(badgeColor, isDark ? 0.22 : 0.14),
-                                  child: Icon(
-                                    isDebit
-                                        ? Icons.arrow_downward_rounded
-                                        : Icons.arrow_upward_rounded,
-                                    size: 16,
-                                    color: badgeColor,
-                                  ),
-                                ),
-                                const SizedBox(width: 10),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        '${r['note'] ?? ''}',
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 12.5,
-                                          color: titleColor,
-                                        ),
-                                      ),
-                                      Text(
-                                        'المرجع: ${r['ref_no'] ?? '-'}  •  التاريخ: ${r['date'] ?? '-'}',
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          color: mutedColor,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Column(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
+                                child: Row(
                                   children: [
-                                    Text(
-                                      isDebit
-                                          ? '+\$${d.toStringAsFixed(2)}'
-                                          : '-\$${c.toStringAsFixed(2)}',
-                                      style: TextStyle(
-                                        fontSize: 13,
-                                        fontWeight: FontWeight.w800,
+                                    CircleAvatar(
+                                      radius: 16,
+                                      backgroundColor: _tint(
+                                        badgeColor,
+                                        isDark ? 0.22 : 0.14,
+                                      ),
+                                      child: Icon(
+                                        isDebit
+                                            ? Icons.arrow_downward_rounded
+                                            : Icons.arrow_upward_rounded,
+                                        size: 16,
                                         color: badgeColor,
                                       ),
                                     ),
-                                    Text(
-                                      'التراكمي: \$${running.toStringAsFixed(2)}',
-                                      style: TextStyle(
-                                        fontSize: 10,
-                                        color: mutedColor,
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            '${r['note'] ?? ''}',
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 12.5,
+                                              color: titleColor,
+                                            ),
+                                          ),
+                                          Text(
+                                            'المرجع: ${r['ref_no'] ?? '-'}  •  التاريخ: ${r['date'] ?? '-'}',
+                                            style: TextStyle(
+                                              fontSize: 10.5,
+                                              color: mutedColor,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                    const SizedBox(width: 8),
+                                    ConstrainedBox(
+                                      constraints:
+                                          const BoxConstraints(maxWidth: 145),
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.end,
+                                        children: [
+                                          FittedBox(
+                                            fit: BoxFit.scaleDown,
+                                            alignment: Alignment.centerLeft,
+                                            child: Text(
+                                              _signedMoney(d, c, activeCurrency),
+                                              style: TextStyle(
+                                                fontSize: 13,
+                                                fontWeight: FontWeight.w800,
+                                                color: badgeColor,
+                                              ),
+                                            ),
+                                          ),
+                                          FittedBox(
+                                            fit: BoxFit.scaleDown,
+                                            alignment: Alignment.centerLeft,
+                                            child: Text(
+                                              'التراكمي: ${CurrencyService.instance.format(running, currencyCode: activeCurrency)}',
+                                              style: TextStyle(
+                                                fontSize: 10,
+                                                color: mutedColor,
+                                              ),
+                                            ),
+                                          ),
+                                        ],
                                       ),
                                     ),
                                   ],
                                 ),
-                              ],
-                            ),
-                          );
-                        }),
-                    ],
+                              );
+                            }),
+                        ],
+                      ),
+                    ),
                   ),
+                  actions: [
+                    TextButton(
+                      onPressed: () => Navigator.pop(ctx),
+                      child: const Text('إغلاق'),
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: AppTheme.primaryTeal,
+                        foregroundColor: Colors.white,
+                      ),
+                      onPressed: () => _printAccountStatementPdf(
+                        code: code,
+                        name: name,
+                        type: type,
+                        totalDebit: totalDebit,
+                        totalCredit: totalCredit,
+                        balance: balance,
+                        rows: rows,
+                      ),
+                      icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
+                      label: const Text('تصدير PDF'),
+                    ),
+                  ],
                 ),
-              ),
-              actions: [
-                TextButton(
-                  onPressed: () => Navigator.pop(ctx),
-                  child: const Text('إغلاق'),
-                ),
-                ElevatedButton.icon(
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.primaryTeal,
-                    foregroundColor: Colors.white,
-                  ),
-                  onPressed: () => _printAccountStatementPdf(
-                    code: code,
-                    name: name,
-                    type: type,
-                    totalDebit: totalDebit,
-                    totalCredit: totalCredit,
-                    balance: balance,
-                    rows: rows,
-                  ),
-                  icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
-                  label: const Text('تصدير PDF'),
-                ),
-              ],
-            ),
+              );
+            },
           );
         },
       ),
@@ -709,191 +1195,223 @@ class _AccountsScreenState extends State<AccountsScreen> {
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
     final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
-    if (_loading) {
-      return const Padding(
-        padding: EdgeInsets.symmetric(vertical: 60),
-        child: Center(child: CircularProgressIndicator()),
-      );
-    }
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        if (_loading) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 60),
+            child: Center(child: CircularProgressIndicator()),
+          );
+        }
 
-    double assets = 0;
-    double liabilities = 0;
-    double revenues = 0;
-    double expenses = 0;
+        double assets = 0;
+        double liabilities = 0;
+        double revenues = 0;
+        double expenses = 0;
 
-    for (final a in _accounts) {
-      final b = _toDouble(a['balance']);
-      switch ('${a['type'] ?? ''}') {
-        case 'أصول':
-          assets += b;
-          break;
-        case 'خصوم':
-          liabilities += b;
-          break;
-        case 'إيرادات':
-          revenues += b;
-          break;
-        case 'مصروفات':
-          expenses += b;
-          break;
-      }
-    }
+        for (final a in _accounts) {
+          final b = _toDouble(a['balance']);
+          switch ('${a['type'] ?? ''}') {
+            case 'أصول':
+              assets += b;
+              break;
+            case 'خصوم':
+              liabilities += b;
+              break;
+            case 'إيرادات':
+              revenues += b;
+              break;
+            case 'مصروفات':
+              expenses += b;
+              break;
+          }
+        }
 
-    final netPosition = assets - liabilities;
+        final netPosition = assets - liabilities;
 
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final isWide = constraints.maxWidth >= 850;
+        return LayoutBuilder(
+          builder: (context, constraints) {
+            final isWide = constraints.maxWidth >= 850;
 
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 12,
-              runSpacing: 12,
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'الحسابات العامة',
-                      style: TextStyle(
-                        fontSize: isWide ? 20 : 17.5,
-                        fontWeight: FontWeight.w800,
-                        color: titleColor,
-                      ),
-                    ),
-                    Text(
-                      'صافي المركز المالي (الأصول - الخصوم): \$${netPosition.toStringAsFixed(2)}',
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: accentIcon,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ],
-                ),
                 Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 12,
+                  runSpacing: 12,
                   children: [
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.accentGold,
-                        foregroundColor: AppTheme.darkTeal,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          'الحسابات العامة',
+                          style: TextStyle(
+                            fontSize: isWide ? 20 : 17.5,
+                            fontWeight: FontWeight.w800,
+                            color: titleColor,
+                          ),
                         ),
-                      ),
-                      onPressed: _showManualJournalDialog,
-                      icon: const Icon(Icons.compare_arrows_rounded, size: 18),
-                      label: const Text(
-                        'قيد يدوي',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
+                        FittedBox(
+                          fit: BoxFit.scaleDown,
+                          alignment: Alignment.centerRight,
+                          child: Text(
+                            'صافي المركز المالي (الأصول - الخصوم): ${CurrencyService.instance.format(netPosition, currencyCode: activeCurrency)}',
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: accentIcon,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: AppTheme.primaryTeal,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 14,
-                          vertical: 10,
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppTheme.accentGold,
+                            foregroundColor: AppTheme.darkTeal,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                          ),
+                          onPressed: _showManualJournalDialog,
+                          icon: const Icon(Icons.compare_arrows_rounded, size: 18),
+                          label: const Text(
+                            'قيد يدوي',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
                         ),
-                      ),
-                      onPressed: () => _showAddOrEditAccountDialog(),
-                      icon: const Icon(Icons.add_rounded, size: 18),
-                      label: const Text(
-                        'حساب جديد',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
+                        ElevatedButton.icon(
+                          style: ElevatedButton.styleFrom(
+                            backgroundColor: AppTheme.primaryTeal,
+                            foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 14,
+                              vertical: 10,
+                            ),
+                          ),
+                          onPressed: () => _showAddOrEditAccountDialog(),
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: const Text(
+                            'حساب جديد',
+                            style: TextStyle(fontWeight: FontWeight.bold),
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            GridView.count(
-              crossAxisCount: isWide ? 4 : 2,
-              shrinkWrap: true,
-              physics: const NeverScrollableScrollPhysics(),
-              mainAxisSpacing: 12,
-              crossAxisSpacing: 12,
-              childAspectRatio: isWide ? 2.2 : 1.55,
-              children: [
-                _statCard(
-                  'إجمالي الأصول',
-                  '\$${assets.toStringAsFixed(0)}',
-                  Icons.account_balance_rounded,
-                  AppTheme.primaryTeal,
-                  isDark,
-                ),
-                _statCard(
-                  'إجمالي الخصوم',
-                  '\$${liabilities.toStringAsFixed(0)}',
-                  Icons.credit_card_rounded,
-                  AppTheme.accentGold,
-                  isDark,
-                ),
-                _statCard(
-                  'إجمالي الإيرادات',
-                  '\$${revenues.toStringAsFixed(0)}',
-                  Icons.trending_up_rounded,
-                  AppTheme.successGreen,
-                  isDark,
-                ),
-                _statCard(
-                  'إجمالي المصروفات',
-                  '\$${expenses.toStringAsFixed(0)}',
-                  Icons.trending_down_rounded,
-                  AppTheme.dangerRed,
-                  isDark,
-                ),
-              ],
-            ),
-            const SizedBox(height: 14),
-            SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Container(
-                padding: const EdgeInsets.all(4),
-                decoration: BoxDecoration(
-                  color: surfaceColor,
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: borderColor),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
+                const SizedBox(height: 14),
+                GridView.count(
+                  crossAxisCount: isWide ? 4 : 2,
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  mainAxisSpacing: 12,
+                  crossAxisSpacing: 12,
+                  childAspectRatio: isWide ? 2.2 : 1.55,
                   children: [
-                    _tabPill('دليل الحسابات', Icons.account_tree_rounded, 0, isDark),
-                    _tabPill('ميزان المراجعة', Icons.balance_rounded, 1, isDark),
-                    _tabPill(
-                      'دفتر القيود (${_allEntries.length})',
-                      Icons.receipt_long_rounded,
-                      2,
+                    _statCard(
+                      'إجمالي الأصول',
+                      CurrencyService.instance.format(
+                        assets,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.account_balance_rounded,
+                      AppTheme.primaryTeal,
+                      isDark,
+                    ),
+                    _statCard(
+                      'إجمالي الخصوم',
+                      CurrencyService.instance.format(
+                        liabilities,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.credit_card_rounded,
+                      AppTheme.accentGold,
+                      isDark,
+                    ),
+                    _statCard(
+                      'إجمالي الإيرادات',
+                      CurrencyService.instance.format(
+                        revenues,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.trending_up_rounded,
+                      AppTheme.successGreen,
+                      isDark,
+                    ),
+                    _statCard(
+                      'إجمالي المصروفات',
+                      CurrencyService.instance.format(
+                        expenses,
+                        currencyCode: activeCurrency,
+                      ),
+                      Icons.trending_down_rounded,
+                      AppTheme.dangerRed,
                       isDark,
                     ),
                   ],
                 ),
-              ),
-            ),
-            const SizedBox(height: 14),
-            if (_activeTab == 0)
-              _buildChartOfAccountsTab(
-                isDark,
-                isWide,
-                assets,
-                liabilities,
-                revenues,
-                expenses,
-              )
-            else if (_activeTab == 1)
-              _buildTrialBalanceTab(isDark, isWide)
-            else
-              _buildJournalLedgerTab(isDark, isWide),
-          ],
+                const SizedBox(height: 14),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: surfaceColor,
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: borderColor),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _tabPill(
+                          'دليل الحسابات',
+                          Icons.account_tree_rounded,
+                          0,
+                          isDark,
+                        ),
+                        _tabPill(
+                          'ميزان المراجعة',
+                          Icons.balance_rounded,
+                          1,
+                          isDark,
+                        ),
+                        _tabPill(
+                          'دفتر القيود (${_allEntries.length})',
+                          Icons.receipt_long_rounded,
+                          2,
+                          isDark,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                if (_activeTab == 0)
+                  _buildChartOfAccountsTab(
+                    isDark,
+                    isWide,
+                    assets,
+                    liabilities,
+                    revenues,
+                    expenses,
+                    activeCurrency,
+                  )
+                else if (_activeTab == 1)
+                  _buildTrialBalanceTab(isDark, isWide, activeCurrency)
+                else
+                  _buildJournalLedgerTab(isDark, isWide, activeCurrency),
+              ],
+            );
+          },
         );
       },
     );
@@ -906,6 +1424,7 @@ class _AccountsScreenState extends State<AccountsScreen> {
     double liabilities,
     double revenues,
     double expenses,
+    String activeCurrency,
   ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
@@ -1009,9 +1528,11 @@ class _AccountsScreenState extends State<AccountsScreen> {
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: Row(
-                  children: ['الكل', 'أصول', 'خصوم', 'إيرادات', 'مصروفات'].map((t) {
+                  children:
+                      ['الكل', 'أصول', 'خصوم', 'إيرادات', 'مصروفات'].map((t) {
                     final active = _filterType == t;
-                    final color = t == 'الكل' ? AppTheme.primaryTeal : _typeColor(t);
+                    final color =
+                        t == 'الكل' ? AppTheme.primaryTeal : _typeColor(t);
                     return Padding(
                       padding: const EdgeInsets.only(left: 8),
                       child: InkWell(
@@ -1025,7 +1546,9 @@ class _AccountsScreenState extends State<AccountsScreen> {
                           decoration: BoxDecoration(
                             color: active ? color : innerBg,
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: active ? color : borderColor),
+                            border: Border.all(
+                              color: active ? color : borderColor,
+                            ),
                           ),
                           child: Text(
                             t,
@@ -1076,7 +1599,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
               final bal = _toDouble(a['balance']);
               final color = _typeColor(type);
               final typeTotal = totalsByType[type] ?? 1.0;
-              final ratio = typeTotal > 0 ? (bal.abs() / typeTotal).clamp(0.0, 1.0) : 0.0;
+              final ratio =
+                  typeTotal > 0 ? (bal.abs() / typeTotal).clamp(0.0, 1.0) : 0.0;
 
               return InkWell(
                 onTap: () => _showStatementDialog(code, name, type, bal),
@@ -1116,7 +1640,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
                                 ),
                                 Text(
                                   'رقم: $code  •  $type',
-                                  style: TextStyle(fontSize: 11, color: mutedColor),
+                                  style:
+                                      TextStyle(fontSize: 11, color: mutedColor),
                                 ),
                               ],
                             ),
@@ -1128,7 +1653,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
                               color: mutedColor,
                             ),
                             tooltip: 'تعديل الحساب',
-                            onPressed: () => _showAddOrEditAccountDialog(existing: a),
+                            onPressed: () =>
+                                _showAddOrEditAccountDialog(existing: a),
                           ),
                         ],
                       ),
@@ -1146,15 +1672,26 @@ class _AccountsScreenState extends State<AccountsScreen> {
                           Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              Text(
-                                '\$${bal.toStringAsFixed(2)}',
-                                style: TextStyle(
-                                  fontSize: 18,
-                                  fontWeight: FontWeight.w800,
-                                  color: color,
+                              Flexible(
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: Text(
+                                    CurrencyService.instance.format(
+                                      bal,
+                                      currencyCode: activeCurrency,
+                                    ),
+                                    style: TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                      color: color,
+                                    ),
+                                  ),
                                 ),
                               ),
+                              const SizedBox(width: 8),
                               Row(
+                                mainAxisSize: MainAxisSize.min,
                                 children: [
                                   Text(
                                     'كشف الحساب',
@@ -1186,7 +1723,11 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  Widget _buildTrialBalanceTab(bool isDark, bool isWide) {
+  Widget _buildTrialBalanceTab(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -1242,18 +1783,23 @@ class _AccountsScreenState extends State<AccountsScreen> {
                     isBalanced
                         ? Icons.check_circle_rounded
                         : Icons.warning_amber_rounded,
-                    color: isBalanced ? AppTheme.successGreen : AppTheme.dangerRed,
+                    color:
+                        isBalanced ? AppTheme.successGreen : AppTheme.dangerRed,
                     size: 20,
                   ),
                   const SizedBox(width: 6),
-                  Text(
-                    isBalanced
-                        ? 'ميزان المراجعة متوازن'
-                        : 'يوجد فرق: \$${(sumDebit - sumCredit).abs().toStringAsFixed(2)}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 13.5,
-                      color: isBalanced ? AppTheme.successGreen : AppTheme.dangerRed,
+                  Flexible(
+                    child: Text(
+                      isBalanced
+                          ? 'ميزان المراجعة متوازن'
+                          : 'يوجد فرق: ${CurrencyService.instance.format((sumDebit - sumCredit).abs(), currencyCode: activeCurrency)}',
+                      style: TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 13.5,
+                        color: isBalanced
+                            ? AppTheme.successGreen
+                            : AppTheme.dangerRed,
+                      ),
                     ),
                   ),
                 ],
@@ -1263,7 +1809,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
                   backgroundColor: AppTheme.primaryTeal,
                   foregroundColor: Colors.white,
                 ),
-                onPressed: () => _printTrialBalancePdf(tbRows, sumDebit, sumCredit),
+                onPressed: () =>
+                    _printTrialBalancePdf(tbRows, sumDebit, sumCredit),
                 icon: const Icon(Icons.picture_as_pdf_rounded, size: 16),
                 label: const Text('تصدير PDF'),
               ),
@@ -1275,7 +1822,10 @@ class _AccountsScreenState extends State<AccountsScreen> {
               Expanded(
                 child: _miniKpi(
                   'مجموع المدين',
-                  '\$${sumDebit.toStringAsFixed(2)}',
+                  CurrencyService.instance.format(
+                    sumDebit,
+                    currencyCode: activeCurrency,
+                  ),
                   AppTheme.successGreen,
                   isDark,
                 ),
@@ -1284,7 +1834,10 @@ class _AccountsScreenState extends State<AccountsScreen> {
               Expanded(
                 child: _miniKpi(
                   'مجموع الدائن',
-                  '\$${sumCredit.toStringAsFixed(2)}',
+                  CurrencyService.instance.format(
+                    sumCredit,
+                    currencyCode: activeCurrency,
+                  ),
                   AppTheme.dangerRed,
                   isDark,
                 ),
@@ -1321,18 +1874,31 @@ class _AccountsScreenState extends State<AccountsScreen> {
                           ),
                         ),
                         Text(
-                          '${r['code'] ?? ''} • مدين: \$${d.toStringAsFixed(2)} • دائن: \$${c.toStringAsFixed(2)}',
+                          '${r['code'] ?? ''} • مدين: ${CurrencyService.instance.format(d, currencyCode: activeCurrency)} • دائن: ${CurrencyService.instance.format(c, currencyCode: activeCurrency)}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(fontSize: 10.5, color: mutedColor),
                         ),
                       ],
                     ),
                   ),
-                  Text(
-                    '\$${bal.toStringAsFixed(2)}',
-                    style: TextStyle(
-                      fontWeight: FontWeight.w800,
-                      fontSize: 13.5,
-                      color: _typeColor('${r['type'] ?? ''}'),
+                  const SizedBox(width: 8),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 135),
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        CurrencyService.instance.format(
+                          bal,
+                          currencyCode: activeCurrency,
+                        ),
+                        style: TextStyle(
+                          fontWeight: FontWeight.w800,
+                          fontSize: 13.5,
+                          color: _typeColor('${r['type'] ?? ''}'),
+                        ),
+                      ),
                     ),
                   ),
                 ],
@@ -1344,7 +1910,11 @@ class _AccountsScreenState extends State<AccountsScreen> {
     );
   }
 
-  Widget _buildJournalLedgerTab(bool isDark, bool isWide) {
+  Widget _buildJournalLedgerTab(
+    bool isDark,
+    bool isWide,
+    String activeCurrency,
+  ) {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final innerBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
@@ -1389,11 +1959,13 @@ class _AccountsScreenState extends State<AccountsScreen> {
               final d = _toDouble(e['debit']);
               final c = _toDouble(e['credit']);
               final isDebit = d > 0;
-              final color = isDebit ? AppTheme.successGreen : AppTheme.dangerRed;
+              final color =
+                  isDebit ? AppTheme.successGreen : AppTheme.dangerRed;
 
               return Container(
                 margin: const EdgeInsets.only(bottom: 8),
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
                 decoration: BoxDecoration(
                   color: innerBg,
                   borderRadius: BorderRadius.circular(12),
@@ -1436,14 +2008,20 @@ class _AccountsScreenState extends State<AccountsScreen> {
                         ],
                       ),
                     ),
-                    Text(
-                      isDebit
-                          ? '+\$${d.toStringAsFixed(2)}'
-                          : '-\$${c.toStringAsFixed(2)}',
-                      style: TextStyle(
-                        fontWeight: FontWeight.w800,
-                        fontSize: 13,
-                        color: color,
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 135),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          _signedMoney(d, c, activeCurrency),
+                          style: TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 13,
+                            color: color,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -1562,6 +2140,8 @@ class _AccountsScreenState extends State<AccountsScreen> {
         children: [
           Text(
             label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: TextStyle(
               fontSize: 10.5,
               color: color,
@@ -1569,12 +2149,15 @@ class _AccountsScreenState extends State<AccountsScreen> {
             ),
           ),
           const SizedBox(height: 3),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 13.5,
-              color: color,
-              fontWeight: FontWeight.w800,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              value,
+              style: TextStyle(
+                fontSize: 13.5,
+                color: color,
+                fontWeight: FontWeight.w800,
+              ),
             ),
           ),
         ],
@@ -1699,124 +2282,139 @@ class _ManualJournalDialogState extends State<_ManualJournalDialog> {
       );
     }).toList();
 
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        backgroundColor: surfaceColor,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: Row(
-          children: [
-            const Icon(Icons.compare_arrows_rounded, color: AppTheme.accentGold),
-            const SizedBox(width: 8),
-            Text(
-              'إنشاء قيد يومي مزدوج',
-              style: TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.bold,
-                color: titleColor,
-              ),
-            ),
-          ],
-        ),
-        content: SizedBox(
-          width: 440,
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        final curSymbol = CurrencyService.symbolFor(activeCurrency);
+
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: surfaceColor,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+            title: Row(
               children: [
-                if (_errorText != null) ...[
-                  Text(
-                    _errorText!,
-                    style: const TextStyle(
-                      color: AppTheme.dangerRed,
-                      fontSize: 12,
-                      fontWeight: FontWeight.bold,
-                    ),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: 'الحساب المدين (من حـ/)',
-                  ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      value: _debitCode,
-                      isExpanded: true,
-                      isDense: true,
-                      dropdownColor: surfaceColor,
-                      items: items,
-                      onChanged: (v) {
-                        if (v != null) setState(() => _debitCode = v);
-                      },
-                    ),
-                  ),
+                const Icon(
+                  Icons.compare_arrows_rounded,
+                  color: AppTheme.accentGold,
                 ),
-                const SizedBox(height: 10),
-                InputDecorator(
-                  decoration: const InputDecoration(
-                    labelText: 'الحساب الدائن (إلى حـ/)',
+                const SizedBox(width: 8),
+                Text(
+                  'إنشاء قيد يومي مزدوج',
+                  style: TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                    color: titleColor,
                   ),
-                  child: DropdownButtonHideUnderline(
-                    child: DropdownButton<String>(
-                      value: _creditCode,
-                      isExpanded: true,
-                      isDense: true,
-                      dropdownColor: surfaceColor,
-                      items: items,
-                      onChanged: (v) {
-                        if (v != null) setState(() => _creditCode = v);
-                      },
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _amountCtrl,
-                        keyboardType: const TextInputType.numberWithOptions(
-                          decimal: true,
-                        ),
-                        decoration: const InputDecoration(labelText: 'المبلغ (\$)'),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: TextField(
-                        controller: _refCtrl,
-                        decoration: const InputDecoration(labelText: 'رقم المرجع'),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: _noteCtrl,
-                  maxLines: 2,
-                  decoration: const InputDecoration(labelText: 'البيان / شرح القيد'),
                 ),
               ],
             ),
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _saving ? null : () => Navigator.pop(context),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.accentGold,
-              foregroundColor: AppTheme.darkTeal,
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (_errorText != null) ...[
+                      Text(
+                        _errorText!,
+                        style: const TextStyle(
+                          color: AppTheme.dangerRed,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                    ],
+                    InputDecorator(
+                      decoration: const InputDecoration(
+                        labelText: 'الحساب المدين (من حـ/)',
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: _debitCode,
+                          isExpanded: true,
+                          isDense: true,
+                          dropdownColor: surfaceColor,
+                          items: items,
+                          onChanged: (v) {
+                            if (v != null) setState(() => _debitCode = v);
+                          },
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    InputDecorator(
+                      decoration: const InputDecoration(
+                        labelText: 'الحساب الدائن (إلى حـ/)',
+                      ),
+                      child: DropdownButtonHideUnderline(
+                        child: DropdownButton<String>(
+                          value: _creditCode,
+                          isExpanded: true,
+                          isDense: true,
+                          dropdownColor: surfaceColor,
+                          items: items,
+                          onChanged: (v) {
+                            if (v != null) setState(() => _creditCode = v);
+                          },
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            controller: _amountCtrl,
+                            keyboardType: const TextInputType.numberWithOptions(
+                              decimal: true,
+                            ),
+                            decoration: InputDecoration(
+                              labelText: 'المبلغ ($curSymbol)',
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: TextField(
+                            controller: _refCtrl,
+                            decoration:
+                                const InputDecoration(labelText: 'رقم المرجع'),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: _noteCtrl,
+                      maxLines: 2,
+                      decoration:
+                          const InputDecoration(labelText: 'البيان / شرح القيد'),
+                    ),
+                  ],
+                ),
+              ),
             ),
-            onPressed: _saving ? null : _submit,
-            icon: const Icon(Icons.check_circle_rounded, size: 16),
-            label: Text(_saving ? 'جارٍ الترحيل...' : 'ترحيل القيد'),
+            actions: [
+              TextButton(
+                onPressed: _saving ? null : () => Navigator.pop(context),
+                child: const Text('إلغاء'),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.accentGold,
+                  foregroundColor: AppTheme.darkTeal,
+                ),
+                onPressed: _saving ? null : _submit,
+                icon: const Icon(Icons.check_circle_rounded, size: 16),
+                label: Text(_saving ? 'جارٍ الترحيل...' : 'ترحيل القيد'),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -1846,8 +2444,10 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
   void initState() {
     super.initState();
     final e = widget.existing;
-    _codeCtrl = TextEditingController(text: _isEdit ? '${e?['code'] ?? ''}' : '');
-    _nameCtrl = TextEditingController(text: _isEdit ? '${e?['name'] ?? ''}' : '');
+    _codeCtrl =
+        TextEditingController(text: _isEdit ? '${e?['code'] ?? ''}' : '');
+    _nameCtrl =
+        TextEditingController(text: _isEdit ? '${e?['name'] ?? ''}' : '');
     _balanceCtrl = TextEditingController(
       text: _isEdit ? '${e?['balance'] ?? 0}' : '0',
     );
@@ -1901,101 +2501,117 @@ class _AccountFormDialogState extends State<_AccountFormDialog> {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final accentIcon = isDark ? AppTheme.lightGold : AppTheme.primaryTeal;
 
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        backgroundColor: surfaceColor,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Row(
-          children: [
-            Icon(
-              _isEdit ? Icons.edit_rounded : Icons.account_balance_wallet_rounded,
-              color: accentIcon,
-            ),
-            const SizedBox(width: 8),
-            Text(
-              _isEdit ? 'تعديل بيانات الحساب' : 'إضافة حساب جديد',
-              style: TextStyle(
-                fontSize: 15,
-                fontWeight: FontWeight.bold,
-                color: titleColor,
-              ),
-            ),
-          ],
-        ),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (_errorText != null) ...[
+    return ValueListenableBuilder<String>(
+      valueListenable: CurrencyService.instance.codeNotifier,
+      builder: (context, activeCurrency, _) {
+        final curSymbol = CurrencyService.symbolFor(activeCurrency);
+
+        return Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            backgroundColor: surfaceColor,
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+            title: Row(
+              children: [
+                Icon(
+                  _isEdit
+                      ? Icons.edit_rounded
+                      : Icons.account_balance_wallet_rounded,
+                  color: accentIcon,
+                ),
+                const SizedBox(width: 8),
                 Text(
-                  _errorText!,
-                  style: const TextStyle(
-                    color: AppTheme.dangerRed,
-                    fontSize: 12,
+                  _isEdit ? 'تعديل بيانات الحساب' : 'إضافة حساب جديد',
+                  style: TextStyle(
+                    fontSize: 15,
                     fontWeight: FontWeight.bold,
+                    color: titleColor,
                   ),
                 ),
-                const SizedBox(height: 8),
               ],
-              TextField(
-                controller: _codeCtrl,
-                enabled: !_isEdit,
-                decoration: const InputDecoration(
-                  labelText: 'رقم الحساب (مثال: 1205)',
-                ),
-              ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _nameCtrl,
-                decoration: const InputDecoration(labelText: 'اسم الحساب'),
-              ),
-              const SizedBox(height: 10),
-              InputDecorator(
-                decoration: const InputDecoration(labelText: 'نوع الحساب'),
-                child: DropdownButtonHideUnderline(
-                  child: DropdownButton<String>(
-                    value: _selectedType,
-                    isExpanded: true,
-                    isDense: true,
-                    dropdownColor: surfaceColor,
-                    items: _types.map((t) {
-                      return DropdownMenuItem<String>(value: t, child: Text(t));
-                    }).toList(),
-                    onChanged: (v) {
-                      if (v != null) setState(() => _selectedType = v);
-                    },
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (_errorText != null) ...[
+                    Text(
+                      _errorText!,
+                      style: const TextStyle(
+                        color: AppTheme.dangerRed,
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                  TextField(
+                    controller: _codeCtrl,
+                    enabled: !_isEdit,
+                    decoration: const InputDecoration(
+                      labelText: 'رقم الحساب (مثال: 1205)',
+                    ),
                   ),
-                ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _nameCtrl,
+                    decoration: const InputDecoration(labelText: 'اسم الحساب'),
+                  ),
+                  const SizedBox(height: 10),
+                  InputDecorator(
+                    decoration: const InputDecoration(labelText: 'نوع الحساب'),
+                    child: DropdownButtonHideUnderline(
+                      child: DropdownButton<String>(
+                        value: _selectedType,
+                        isExpanded: true,
+                        isDense: true,
+                        dropdownColor: surfaceColor,
+                        items: _types.map((t) {
+                          return DropdownMenuItem<String>(
+                            value: t,
+                            child: Text(t),
+                          );
+                        }).toList(),
+                        onChanged: (v) {
+                          if (v != null) setState(() => _selectedType = v);
+                        },
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _balanceCtrl,
+                    keyboardType: const TextInputType.numberWithOptions(
+                      decimal: true,
+                      signed: true,
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'الرصيد الحالي ($curSymbol)',
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 10),
-              TextField(
-                controller: _balanceCtrl,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                  signed: true,
+            ),
+            actions: [
+              TextButton(
+                onPressed: _saving ? null : () => Navigator.pop(context, false),
+                child: const Text('إلغاء'),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
                 ),
-                decoration: const InputDecoration(labelText: 'الرصيد الحالي (\$)'),
+                onPressed: _saving ? null : _save,
+                icon: const Icon(Icons.save_rounded, size: 16),
+                label: Text(_saving ? 'جارٍ الحفظ...' : 'حفظ'),
               ),
             ],
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: _saving ? null : () => Navigator.pop(context, false),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: AppTheme.primaryTeal,
-              foregroundColor: Colors.white,
-            ),
-            onPressed: _saving ? null : _save,
-            icon: const Icon(Icons.save_rounded, size: 16),
-            label: Text(_saving ? 'جارٍ الحفظ...' : 'حفظ'),
-          ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
+// END_OF_ACCOUNTS_SCREEN
