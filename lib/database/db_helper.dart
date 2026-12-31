@@ -335,6 +335,45 @@ class DbHelper {
     );
   }
 
+  Future<String> _resolveActiveCurrencyCode(DatabaseExecutor db) async {
+    try {
+      final rows = await db.query(
+        'app_settings',
+        columns: ['key', 'value'],
+        where: 'key IN (?, ?)',
+        whereArgs: ['currency_code', 'base_currency'],
+      );
+      String? currencyCode;
+      String? baseCurrency;
+      for (final r in rows) {
+        final k = '${r['key'] ?? ''}';
+        final v = '${r['value'] ?? ''}'.trim().toUpperCase();
+        if (v.isEmpty) continue;
+        if (k == 'currency_code') {
+          currencyCode = v;
+        } else if (k == 'base_currency') {
+          baseCurrency = v;
+        }
+      }
+      if (currencyCode != null) return currencyCode;
+      if (baseCurrency != null) return baseCurrency;
+
+      final baseCur = await db.query(
+        'currencies',
+        columns: ['code'],
+        where: 'is_base = 1',
+        limit: 1,
+      );
+      if (baseCur.isNotEmpty) {
+        final c = '${baseCur.first['code'] ?? ''}'.trim().toUpperCase();
+        if (c.isNotEmpty) return c;
+      }
+    } catch (_) {
+      // الرجوع للعملة الافتراضية للنظام
+    }
+    return defaultCurrencyCode;
+  }
+
   Future<void> _ensureMainWarehouse(DatabaseExecutor db) async {
     final countRes = await db.rawQuery('SELECT COUNT(*) as c FROM warehouses');
     final whCount = countRes.isEmpty ? 0 : _toInt(countRes.first['c']);
@@ -546,11 +585,11 @@ class DbHelper {
         whereArgs: ['base_currency'],
         limit: 1,
       );
-      final currentCode = baseRows.isEmpty
-          ? defaultCurrencyCode
-          : '${baseRows.first['value'] ?? defaultCurrencyCode}'
-              .trim()
-              .toUpperCase();
+      final rawBaseCode = baseRows.isEmpty
+          ? ''
+          : '${baseRows.first['value'] ?? ''}'.trim().toUpperCase();
+      final currentCode =
+          rawBaseCode.isEmpty ? defaultCurrencyCode : rawBaseCode;
       final meta = _currencyMetaFor(currentCode);
 
       await _upsertSetting(
@@ -668,8 +707,7 @@ class DbHelper {
         (customSymbol != null && customSymbol.trim().isNotEmpty)
             ? customSymbol.trim()
             : '${meta['symbol']}';
-    final effectiveDecimals =
-        customDecimals ?? _toInt(meta['decimals']);
+    final effectiveDecimals = customDecimals ?? _toInt(meta['decimals']);
 
     final cCols = await _getTableColumns(db, 'currencies');
     if (cCols.isNotEmpty) {
@@ -951,7 +989,7 @@ class DbHelper {
   }
 
   /// تصفير البيانات التشغيلية والتجريبية عند الشراء/التفعيل مع حفظ:
-  /// هيكل دليل الحسابات (بأرصدة 0)، مستخدم admin، إعدادات ملصقات الباركود، وبيانات التفعيل.
+  /// هيكل دليل الحسابات وحسابات الخزينة (بأرصدة 0)، مستخدم admin، إعدادات ملصقات الباركود، وبيانات التفعيل.
   /// يُرجع مسار النسخة الاحتياطية التي أُنشئت قبل التصفير (أو null إن تعطّلت/تعذّرت).
   Future<String?> resetSystemForPurchase({
     bool createBackupFirst = true,
@@ -981,7 +1019,11 @@ class DbHelper {
       'stock_transfers',
       'item_serials',
       'warehouse_stock',
+      'treasury_vouchers',
+      'treasury_checks',
+      'treasury_closures',
       'invoices',
+      'purchase_invoices',
       'sales',
       'purchases',
       'vouchers',
@@ -1019,6 +1061,18 @@ class DbHelper {
 
       if (existingTables.contains('accounts')) {
         await _seedDefaultAccounts(txn, resetBalances: true);
+      }
+
+      if (existingTables.contains('treasury_accounts')) {
+        final tCols = await _getTableColumns(txn, 'treasury_accounts');
+        final _SqlRow tUpdates = {};
+        if (tCols.contains('balance')) tUpdates['balance'] = 0.0;
+        if (setYemeniCurrencyDefault && tCols.contains('currency')) {
+          tUpdates['currency'] = defaultCurrencyCode;
+        }
+        if (tUpdates.isNotEmpty) {
+          await txn.update('treasury_accounts', tUpdates);
+        }
       }
 
       if (existingTables.contains('warehouses')) {
@@ -1239,7 +1293,7 @@ class DbHelper {
     }
   }
 
-  /// تحديث صنف مع تمرير أي تغيير في الباركود تلقائياً إلى الفواتير والأرقام التسلسلية
+  /// تحديث صنف مع تمرير أي تغيير في الباركود أو الاسم إلى الفواتير والأرقام التسلسلية والمخازن
   Future<void> updateItemWithCascade({
     required String oldBarcode,
     required Map data,
@@ -1283,6 +1337,8 @@ class DbHelper {
         whereArgs: [oldBarcode],
       );
 
+      final whStockCols = await _getTableColumns(txn, 'warehouse_stock');
+
       if (effectiveBarcode != oldBarcode) {
         await txn.update(
           'item_serials',
@@ -1296,6 +1352,14 @@ class DbHelper {
           where: 'barcode = ?',
           whereArgs: [oldBarcode],
         );
+        if (whStockCols.contains('item_barcode')) {
+          await txn.update(
+            'warehouse_stock',
+            {'item_barcode': effectiveBarcode},
+            where: 'item_barcode = ?',
+            whereArgs: [oldBarcode],
+          );
+        }
       }
 
       if (row.containsKey('name')) {
@@ -1307,6 +1371,15 @@ class DbHelper {
             where: 'item_barcode = ?',
             whereArgs: [effectiveBarcode],
           );
+          if (whStockCols.contains('item_barcode') &&
+              whStockCols.contains('item_name')) {
+            await txn.update(
+              'warehouse_stock',
+              {'item_name': newName},
+              where: 'item_barcode = ?',
+              whereArgs: [effectiveBarcode],
+            );
+          }
         }
       }
     }
@@ -1459,9 +1532,14 @@ class DbHelper {
     final party = '${invoice['party_name'] ?? 'عميل نقدي'}';
 
     await db.transaction((txn) async {
+      final invoiceRow = _SqlRow.from(invoice);
+      if ('${invoiceRow['currency'] ?? ''}'.trim().isEmpty) {
+        invoiceRow['currency'] = await _resolveActiveCurrencyCode(txn);
+      }
+
       await txn.insert(
         'invoices',
-        _SqlRow.from(invoice),
+        invoiceRow,
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
 
@@ -1609,9 +1687,14 @@ class DbHelper {
     final amount = _toDouble(data['amount']);
     final isReceipt = data['type'] == 'سند قبض';
     await db.transaction((txn) async {
+      final voucherRow = _SqlRow.from(data);
+      if ('${voucherRow['currency'] ?? ''}'.trim().isEmpty) {
+        voucherRow['currency'] = await _resolveActiveCurrencyCode(txn);
+      }
+
       await txn.insert(
         'vouchers',
-        _SqlRow.from(data),
+        voucherRow,
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
       if (isReceipt) {
@@ -1660,22 +1743,23 @@ class DbHelper {
     await db.update(
       'currencies',
       {'rate': rate},
-      where: 'code = ?',
-      whereArgs: [code],
+      where: 'UPPER(code) = UPPER(?)',
+      whereArgs: [code.trim()],
     );
   }
 
   Future<_JsonMap> getDailyClosingReport(String dateStr) async {
     final db = await database;
+    final cleanDate = dateStr.trim();
     final sales = await db.query(
       'invoices',
-      where: 'kind = ? AND date = ?',
-      whereArgs: ['sale', dateStr],
+      where: 'kind = ? AND date LIKE ?',
+      whereArgs: ['sale', '$cleanDate%'],
     );
     final vouchers = await db.query(
       'vouchers',
-      where: 'date = ?',
-      whereArgs: [dateStr],
+      where: 'date LIKE ?',
+      whereArgs: ['$cleanDate%'],
     );
 
     double totalSales = 0;
@@ -1707,7 +1791,7 @@ class DbHelper {
     }
 
     return {
-      'date': dateStr,
+      'date': cleanDate,
       'invoice_count': sales.length,
       'total_sales': totalSales,
       'cash_sales': cashSales,
@@ -1932,3 +2016,4 @@ class DbHelper {
     return updated;
   }
 }
+// END_OF_DB_HELPER
