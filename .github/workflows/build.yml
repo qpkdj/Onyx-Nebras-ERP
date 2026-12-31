@@ -807,6 +807,246 @@ jobs:
           PY
           rm -rf /tmp/icon_venv
 
+      - name: Ensure Arabic PDF fonts (Cairo Static TTF) & patch pubspec.yaml
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          import re
+          import struct
+          import urllib.request
+
+          REQUIRED_FONTS = [
+              (400, "assets/fonts/Cairo-Regular.ttf"),
+              (700, "assets/fonts/Cairo-Bold.ttf"),
+          ]
+
+          def is_valid_static_arabic_ttf(data: bytes):
+              if len(data) < 25_000:
+                  return False, f"file too small ({len(data)} bytes)"
+              if data[:4] != b"\x00\x01\x00\x00":
+                  return False, f"not TrueType TTF ({data[:4]!r})"
+              num_tables = struct.unpack_from(">H", data, 4)[0]
+              if len(data) < 12 + num_tables * 16:
+                  return False, "corrupt TTF table directory"
+              tables = {}
+              for i in range(num_tables):
+                  tag, _csum, offset, length = struct.unpack_from(">4sIII", data, 12 + i * 16)
+                  tables[tag] = (offset, length)
+              if b"fvar" in tables:
+                  return False, "variable font detected (fvar present); static TTF required"
+              if b"GSUB" not in tables or b"GPOS" not in tables:
+                  return False, "missing GSUB/GPOS Arabic shaping tables"
+              if b"cmap" not in tables:
+                  return False, "missing cmap table"
+
+              cmap_off, _ = tables[b"cmap"]
+              _ver, num_enc = struct.unpack_from(">HH", data, cmap_off)
+              has_arabic = False
+              has_latin = False
+              for i in range(num_enc):
+                  plat_id, enc_id, sub_rel = struct.unpack_from(">HHI", data, cmap_off + 4 + i * 8)
+                  if not ((plat_id == 3 and enc_id in (1, 10)) or plat_id == 0):
+                      continue
+                  sub = cmap_off + sub_rel
+                  if sub + 14 > len(data):
+                      continue
+                  fmt = struct.unpack_from(">H", data, sub)[0]
+                  if fmt == 4:
+                      seg_count_x2 = struct.unpack_from(">H", data, sub + 6)[0]
+                      seg_count = seg_count_x2 // 2
+                      if sub + 16 + seg_count_x2 * 2 <= len(data):
+                          end_codes = struct.unpack_from(f">{seg_count}H", data, sub + 14)
+                          start_codes = struct.unpack_from(f">{seg_count}H", data, sub + 16 + seg_count_x2)
+                          for s, e in zip(start_codes, end_codes):
+                              if s <= 0x0627 <= e:
+                                  has_arabic = True
+                              if s <= 0x0041 <= e:
+                                  has_latin = True
+                  elif fmt == 12:
+                      if sub + 16 > len(data):
+                          continue
+                      num_groups = struct.unpack_from(">I", data, sub + 12)[0]
+                      for g in range(num_groups):
+                          off = sub + 16 + g * 12
+                          if off + 12 > len(data):
+                              break
+                          s, e, _gid = struct.unpack_from(">III", data, off)
+                          if s <= 0x0627 <= e:
+                              has_arabic = True
+                          if s <= 0x0041 <= e:
+                              has_latin = True
+              if not has_arabic:
+                  return False, "missing Arabic glyph (U+0627)"
+              if not has_latin:
+                  return False, "missing Latin glyph (U+0041)"
+              return True, f"ok ({len(data)} bytes, {num_tables} tables)"
+
+          def fetch_bytes(url: str, ua: str) -> bytes:
+              req = urllib.request.Request(url, headers={"User-Agent": ua})
+              with urllib.request.urlopen(req, timeout=45) as resp:
+                  return resp.read()
+
+          def download_cairo_weight(weight: int, dest: pathlib.Path):
+              if dest.is_file():
+                  ok, msg = is_valid_static_arabic_ttf(dest.read_bytes())
+                  if ok:
+                      print(f"Using existing valid font: {dest} ({msg})")
+                      return
+                  print(f"Existing {dest} rejected ({msg}); downloading fresh copy...")
+
+              css_attempts = [
+                  (f"https://fonts.googleapis.com/css2?family=Cairo:wght@{weight}", "curl/7.81.0"),
+                  (f"https://fonts.googleapis.com/css2?family=Cairo:wght@{weight}", "Python-urllib/3.11"),
+                  (f"https://fonts.googleapis.com/css?family=Cairo:{weight}", "Mozilla/4.0"),
+                  (f"https://fonts.googleapis.com/css?family=Cairo:{weight}", "Dart/3.5 (dart:io)"),
+              ]
+              last_err = "no TTF URL found"
+              for css_url, ua in css_attempts:
+                  try:
+                      css = fetch_bytes(css_url, ua).decode("utf-8", errors="ignore")
+                      blocks = re.findall(r"@font-face\s*\{([^}]+)\}", css, flags=re.S)
+                      candidates = []
+                      for b in blocks:
+                          m_url = re.search(r"url\(\s*['\"]?(https://[^)'\"]+\.ttf)['\"]?\s*\)", b)
+                          if not m_url:
+                              continue
+                          url = m_url.group(1)
+                          has_range = "unicode-range" in b
+                          has_arabic_range = bool(re.search(r"U\+0?6", b, flags=re.I))
+                          prio = 0 if not has_range else (1 if has_arabic_range else 2)
+                          candidates.append((prio, url))
+                      if not candidates:
+                          for url in re.findall(r"https://[^\s)'\"]+\.ttf", css):
+                              candidates.append((3, url))
+                      candidates.sort(key=lambda x: x[0])
+                      for _prio, font_url in candidates:
+                          data = fetch_bytes(font_url, ua)
+                          ok, msg = is_valid_static_arabic_ttf(data)
+                          if ok:
+                              dest.write_bytes(data)
+                              print(f"Downloaded {dest} from {font_url} ({msg})")
+                              return
+                          last_err = f"{font_url}: {msg}"
+                  except Exception as exc:
+                      last_err = f"{css_url} ({ua}): {exc}"
+              raise RuntimeError(f"Failed to download valid static Cairo weight {weight}: {last_err}")
+
+          def patch_pubspec_assets(required_paths):
+              pubspec = pathlib.Path("pubspec.yaml")
+              if not pubspec.is_file():
+                  raise RuntimeError("pubspec.yaml not found!")
+              text = pubspec.read_text(encoding="utf-8")
+              nl = "\r\n" if "\r\n" in text else "\n"
+              lines = text.splitlines(keepends=True)
+
+              flutter_start = None
+              flutter_end = len(lines)
+              for i, line in enumerate(lines):
+                  if re.match(r"^flutter\s*:", line.rstrip("\r\n")):
+                      flutter_start = i
+                      break
+
+              if flutter_start is None:
+                  if lines and not lines[-1].endswith(("\n", "\r")):
+                      lines[-1] += nl
+                  lines.extend([
+                      f"{nl}flutter:{nl}",
+                      f"  assets:{nl}",
+                      *[f"    - {p}{nl}" for p in required_paths],
+                  ])
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+                  print("Added flutter.assets with Cairo fonts to pubspec.yaml.")
+                  return
+
+              for i in range(flutter_start + 1, len(lines)):
+                  raw = lines[i].rstrip("\r\n")
+                  if raw.strip() == "" or raw.lstrip().startswith("#"):
+                      continue
+                  if not raw[0].isspace():
+                      flutter_end = i
+                      break
+
+              assets_idx = None
+              assets_indent = "  "
+              for i in range(flutter_start + 1, flutter_end):
+                  raw = lines[i].rstrip("\r\n")
+                  m = re.match(r"^([ \t]+)assets\s*:\s*(?:#.*)?$", raw)
+                  if m:
+                      assets_idx = i
+                      assets_indent = m.group(1)
+                      break
+
+              if assets_idx is None:
+                  item_indent = assets_indent + "  "
+                  if flutter_end > 0 and not lines[flutter_end - 1].endswith(("\n", "\r")):
+                      lines[flutter_end - 1] += nl
+                  insert_lines = [f"{assets_indent}assets:{nl}"] + [
+                      f"{item_indent}- {p}{nl}" for p in required_paths
+                  ]
+                  lines[flutter_end:flutter_end] = insert_lines
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+                  print("Added assets section with Cairo fonts to pubspec.yaml.")
+                  return
+
+              assets_end = flutter_end
+              item_indent = assets_indent + "  "
+              for i in range(assets_idx + 1, flutter_end):
+                  raw = lines[i].rstrip("\r\n")
+                  if raw.strip() == "" or raw.lstrip().startswith("#"):
+                      continue
+                  lead = len(raw) - len(raw.lstrip(" \t"))
+                  if lead <= len(assets_indent):
+                      assets_end = i
+                      break
+                  m_item = re.match(r"^([ \t]+)-\s+", raw)
+                  if m_item:
+                      item_indent = m_item.group(1)
+
+              changed = False
+              for font_path in required_paths:
+                  active_pat = re.compile(
+                      rf"^[ \t]+-\s*['\"]?{re.escape(font_path)}['\"]?\s*(?:#.*)?$"
+                  )
+                  commented_pat = re.compile(
+                      rf"^[ \t]*#[ \t]*-\s*['\"]?{re.escape(font_path)}['\"]?\s*(?:#.*)?$"
+                  )
+                  if any(active_pat.match(lines[i].rstrip("\r\n")) for i in range(assets_idx + 1, assets_end)):
+                      print(f"pubspec.yaml already lists active asset: {font_path}")
+                      continue
+                  uncommented = False
+                  for i in range(assets_idx + 1, assets_end):
+                      if commented_pat.match(lines[i].rstrip("\r\n")):
+                          lines[i] = f"{item_indent}- {font_path}{nl}"
+                          uncommented = True
+                          changed = True
+                          print(f"Uncommented asset in pubspec.yaml: {font_path}")
+                          break
+                  if not uncommented:
+                      insert_pos = assets_end
+                      while insert_pos > assets_idx + 1 and lines[insert_pos - 1].strip() == "":
+                          insert_pos -= 1
+                      if insert_pos > 0 and not lines[insert_pos - 1].endswith(("\n", "\r")):
+                          lines[insert_pos - 1] += nl
+                      lines.insert(insert_pos, f"{item_indent}- {font_path}{nl}")
+                      assets_end += 1
+                      changed = True
+                      print(f"Inserted asset into pubspec.yaml: {font_path}")
+
+              if changed:
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+
+          pathlib.Path("assets/fonts").mkdir(parents=True, exist_ok=True)
+          for weight, rel_path in REQUIRED_FONTS:
+              download_cairo_weight(weight, pathlib.Path(rel_path))
+          patch_pubspec_assets([p for _w, p in REQUIRED_FONTS])
+          PY
+          echo "=== assets/fonts ==="
+          ls -lh assets/fonts/
+          echo "=== pubspec.yaml (flutter assets) ==="
+          grep -n -A 10 "^flutter:" pubspec.yaml || true
+
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
         run: flutter pub get
@@ -1058,6 +1298,250 @@ jobs:
           square.save(out, format="ICO", sizes=sizes)
           print("Windows app_icon.ico updated successfully.")
           '@ | python -
+
+      - name: Ensure Arabic PDF fonts (Cairo Static TTF) & patch pubspec.yaml
+        working-directory: ${{ steps.proj.outputs.dir }}
+        shell: pwsh
+        run: |
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            Write-Error "Python is required to fetch and verify Arabic PDF fonts."
+            exit 1
+          }
+
+          @'
+          import pathlib
+          import re
+          import struct
+          import urllib.request
+
+          REQUIRED_FONTS = [
+              (400, "assets/fonts/Cairo-Regular.ttf"),
+              (700, "assets/fonts/Cairo-Bold.ttf"),
+          ]
+
+          def is_valid_static_arabic_ttf(data: bytes):
+              if len(data) < 25_000:
+                  return False, f"file too small ({len(data)} bytes)"
+              if data[:4] != b"\x00\x01\x00\x00":
+                  return False, f"not TrueType TTF ({data[:4]!r})"
+              num_tables = struct.unpack_from(">H", data, 4)[0]
+              if len(data) < 12 + num_tables * 16:
+                  return False, "corrupt TTF table directory"
+              tables = {}
+              for i in range(num_tables):
+                  tag, _csum, offset, length = struct.unpack_from(">4sIII", data, 12 + i * 16)
+                  tables[tag] = (offset, length)
+              if b"fvar" in tables:
+                  return False, "variable font detected (fvar present); static TTF required"
+              if b"GSUB" not in tables or b"GPOS" not in tables:
+                  return False, "missing GSUB/GPOS Arabic shaping tables"
+              if b"cmap" not in tables:
+                  return False, "missing cmap table"
+
+              cmap_off, _ = tables[b"cmap"]
+              _ver, num_enc = struct.unpack_from(">HH", data, cmap_off)
+              has_arabic = False
+              has_latin = False
+              for i in range(num_enc):
+                  plat_id, enc_id, sub_rel = struct.unpack_from(">HHI", data, cmap_off + 4 + i * 8)
+                  if not ((plat_id == 3 and enc_id in (1, 10)) or plat_id == 0):
+                      continue
+                  sub = cmap_off + sub_rel
+                  if sub + 14 > len(data):
+                      continue
+                  fmt = struct.unpack_from(">H", data, sub)[0]
+                  if fmt == 4:
+                      seg_count_x2 = struct.unpack_from(">H", data, sub + 6)[0]
+                      seg_count = seg_count_x2 // 2
+                      if sub + 16 + seg_count_x2 * 2 <= len(data):
+                          end_codes = struct.unpack_from(f">{seg_count}H", data, sub + 14)
+                          start_codes = struct.unpack_from(f">{seg_count}H", data, sub + 16 + seg_count_x2)
+                          for s, e in zip(start_codes, end_codes):
+                              if s <= 0x0627 <= e:
+                                  has_arabic = True
+                              if s <= 0x0041 <= e:
+                                  has_latin = True
+                  elif fmt == 12:
+                      if sub + 16 > len(data):
+                          continue
+                      num_groups = struct.unpack_from(">I", data, sub + 12)[0]
+                      for g in range(num_groups):
+                          off = sub + 16 + g * 12
+                          if off + 12 > len(data):
+                              break
+                          s, e, _gid = struct.unpack_from(">III", data, off)
+                          if s <= 0x0627 <= e:
+                              has_arabic = True
+                          if s <= 0x0041 <= e:
+                              has_latin = True
+              if not has_arabic:
+                  return False, "missing Arabic glyph (U+0627)"
+              if not has_latin:
+                  return False, "missing Latin glyph (U+0041)"
+              return True, f"ok ({len(data)} bytes, {num_tables} tables)"
+
+          def fetch_bytes(url: str, ua: str) -> bytes:
+              req = urllib.request.Request(url, headers={"User-Agent": ua})
+              with urllib.request.urlopen(req, timeout=45) as resp:
+                  return resp.read()
+
+          def download_cairo_weight(weight: int, dest: pathlib.Path):
+              if dest.is_file():
+                  ok, msg = is_valid_static_arabic_ttf(dest.read_bytes())
+                  if ok:
+                      print(f"Using existing valid font: {dest} ({msg})")
+                      return
+                  print(f"Existing {dest} rejected ({msg}); downloading fresh copy...")
+
+              css_attempts = [
+                  (f"https://fonts.googleapis.com/css2?family=Cairo:wght@{weight}", "curl/7.81.0"),
+                  (f"https://fonts.googleapis.com/css2?family=Cairo:wght@{weight}", "Python-urllib/3.11"),
+                  (f"https://fonts.googleapis.com/css?family=Cairo:{weight}", "Mozilla/4.0"),
+                  (f"https://fonts.googleapis.com/css?family=Cairo:{weight}", "Dart/3.5 (dart:io)"),
+              ]
+              last_err = "no TTF URL found"
+              for css_url, ua in css_attempts:
+                  try:
+                      css = fetch_bytes(css_url, ua).decode("utf-8", errors="ignore")
+                      blocks = re.findall(r"@font-face\s*\{([^}]+)\}", css, flags=re.S)
+                      candidates = []
+                      for b in blocks:
+                          m_url = re.search(r"url\(\s*['\"]?(https://[^)'\"]+\.ttf)['\"]?\s*\)", b)
+                          if not m_url:
+                              continue
+                          url = m_url.group(1)
+                          has_range = "unicode-range" in b
+                          has_arabic_range = bool(re.search(r"U\+0?6", b, flags=re.I))
+                          prio = 0 if not has_range else (1 if has_arabic_range else 2)
+                          candidates.append((prio, url))
+                      if not candidates:
+                          for url in re.findall(r"https://[^\s)'\"]+\.ttf", css):
+                              candidates.append((3, url))
+                      candidates.sort(key=lambda x: x[0])
+                      for _prio, font_url in candidates:
+                          data = fetch_bytes(font_url, ua)
+                          ok, msg = is_valid_static_arabic_ttf(data)
+                          if ok:
+                              dest.write_bytes(data)
+                              print(f"Downloaded {dest} from {font_url} ({msg})")
+                              return
+                          last_err = f"{font_url}: {msg}"
+                  except Exception as exc:
+                      last_err = f"{css_url} ({ua}): {exc}"
+              raise RuntimeError(f"Failed to download valid static Cairo weight {weight}: {last_err}")
+
+          def patch_pubspec_assets(required_paths):
+              pubspec = pathlib.Path("pubspec.yaml")
+              if not pubspec.is_file():
+                  raise RuntimeError("pubspec.yaml not found!")
+              text = pubspec.read_text(encoding="utf-8")
+              nl = "\r\n" if "\r\n" in text else "\n"
+              lines = text.splitlines(keepends=True)
+
+              flutter_start = None
+              flutter_end = len(lines)
+              for i, line in enumerate(lines):
+                  if re.match(r"^flutter\s*:", line.rstrip("\r\n")):
+                      flutter_start = i
+                      break
+
+              if flutter_start is None:
+                  if lines and not lines[-1].endswith(("\n", "\r")):
+                      lines[-1] += nl
+                  lines.extend([
+                      f"{nl}flutter:{nl}",
+                      f"  assets:{nl}",
+                      *[f"    - {p}{nl}" for p in required_paths],
+                  ])
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+                  print("Added flutter.assets with Cairo fonts to pubspec.yaml.")
+                  return
+
+              for i in range(flutter_start + 1, len(lines)):
+                  raw = lines[i].rstrip("\r\n")
+                  if raw.strip() == "" or raw.lstrip().startswith("#"):
+                      continue
+                  if not raw[0].isspace():
+                      flutter_end = i
+                      break
+
+              assets_idx = None
+              assets_indent = "  "
+              for i in range(flutter_start + 1, flutter_end):
+                  raw = lines[i].rstrip("\r\n")
+                  m = re.match(r"^([ \t]+)assets\s*:\s*(?:#.*)?$", raw)
+                  if m:
+                      assets_idx = i
+                      assets_indent = m.group(1)
+                      break
+
+              if assets_idx is None:
+                  item_indent = assets_indent + "  "
+                  if flutter_end > 0 and not lines[flutter_end - 1].endswith(("\n", "\r")):
+                      lines[flutter_end - 1] += nl
+                  insert_lines = [f"{assets_indent}assets:{nl}"] + [
+                      f"{item_indent}- {p}{nl}" for p in required_paths
+                  ]
+                  lines[flutter_end:flutter_end] = insert_lines
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+                  print("Added assets section with Cairo fonts to pubspec.yaml.")
+                  return
+
+              assets_end = flutter_end
+              item_indent = assets_indent + "  "
+              for i in range(assets_idx + 1, flutter_end):
+                  raw = lines[i].rstrip("\r\n")
+                  if raw.strip() == "" or raw.lstrip().startswith("#"):
+                      continue
+                  lead = len(raw) - len(raw.lstrip(" \t"))
+                  if lead <= len(assets_indent):
+                      assets_end = i
+                      break
+                  m_item = re.match(r"^([ \t]+)-\s+", raw)
+                  if m_item:
+                      item_indent = m_item.group(1)
+
+              changed = False
+              for font_path in required_paths:
+                  active_pat = re.compile(
+                      rf"^[ \t]+-\s*['\"]?{re.escape(font_path)}['\"]?\s*(?:#.*)?$"
+                  )
+                  commented_pat = re.compile(
+                      rf"^[ \t]*#[ \t]*-\s*['\"]?{re.escape(font_path)}['\"]?\s*(?:#.*)?$"
+                  )
+                  if any(active_pat.match(lines[i].rstrip("\r\n")) for i in range(assets_idx + 1, assets_end)):
+                      print(f"pubspec.yaml already lists active asset: {font_path}")
+                      continue
+                  uncommented = False
+                  for i in range(assets_idx + 1, assets_end):
+                      if commented_pat.match(lines[i].rstrip("\r\n")):
+                          lines[i] = f"{item_indent}- {font_path}{nl}"
+                          uncommented = True
+                          changed = True
+                          print(f"Uncommented asset in pubspec.yaml: {font_path}")
+                          break
+                  if not uncommented:
+                      insert_pos = assets_end
+                      while insert_pos > assets_idx + 1 and lines[insert_pos - 1].strip() == "":
+                          insert_pos -= 1
+                      if insert_pos > 0 and not lines[insert_pos - 1].endswith(("\n", "\r")):
+                          lines[insert_pos - 1] += nl
+                      lines.insert(insert_pos, f"{item_indent}- {font_path}{nl}")
+                      assets_end += 1
+                      changed = True
+                      print(f"Inserted asset into pubspec.yaml: {font_path}")
+
+              if changed:
+                  pubspec.write_text("".join(lines), encoding="utf-8")
+
+          pathlib.Path("assets/fonts").mkdir(parents=True, exist_ok=True)
+          for weight, rel_path in REQUIRED_FONTS:
+              download_cairo_weight(weight, pathlib.Path(rel_path))
+          patch_pubspec_assets([p for _w, p in REQUIRED_FONTS])
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-ChildItem assets/fonts | Format-Table Name, Length
+          Select-String -Path pubspec.yaml -Pattern "Cairo|assets:"
 
       - name: Flutter pub get
         working-directory: ${{ steps.proj.outputs.dir }}
