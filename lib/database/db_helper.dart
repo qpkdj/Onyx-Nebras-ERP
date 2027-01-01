@@ -21,6 +21,17 @@ int _toInt(dynamic value) {
   return int.tryParse('$value'.trim()) ?? _toDouble(value).toInt();
 }
 
+int? _toNullableInt(dynamic value) {
+  if (value == null) return null;
+  if (value is int) return value > 0 ? value : null;
+  if (value is num) {
+    final v = value.toInt();
+    return v > 0 ? v : null;
+  }
+  final parsed = int.tryParse('$value'.trim());
+  return (parsed != null && parsed > 0) ? parsed : null;
+}
+
 Object _numOrInt(double value) {
   if (value.isFinite && value == value.roundToDouble()) {
     return value.toInt();
@@ -82,7 +93,7 @@ class DbHelper {
   static Database? _db;
 
   static const String _dbName = 'onyx_nebras_erp.db';
-  static const int _dbVersion = 4;
+  static const int _dbVersion = 5;
 
   static const String defaultCurrencyCode = 'YER';
   static const String defaultCurrencyName = 'ريال يمني';
@@ -178,6 +189,7 @@ class DbHelper {
         invoice_no TEXT PRIMARY KEY,
         kind TEXT NOT NULL,
         party_name TEXT NOT NULL,
+        party_id INTEGER,
         date TEXT NOT NULL,
         subtotal REAL NOT NULL DEFAULT 0,
         discount REAL NOT NULL DEFAULT 0,
@@ -207,6 +219,10 @@ class DbHelper {
         voucher_no TEXT PRIMARY KEY,
         type TEXT NOT NULL,
         party_name TEXT NOT NULL,
+        party_id INTEGER,
+        party_type TEXT DEFAULT '',
+        payment_method TEXT NOT NULL DEFAULT 'نقدي',
+        note TEXT DEFAULT '',
         amount REAL NOT NULL DEFAULT 0,
         currency TEXT NOT NULL DEFAULT 'YER',
         date TEXT NOT NULL
@@ -240,6 +256,7 @@ class DbHelper {
     await _createV2Tables(db);
     await _ensureV3Schema(db);
     await _ensureV4Schema(db);
+    await _ensureV5Schema(db);
     await _seedDefaults(db);
   }
 
@@ -254,11 +271,15 @@ class DbHelper {
     if (oldVersion < 4) {
       await _ensureV4Schema(db);
     }
+    if (oldVersion < 5) {
+      await _ensureV5Schema(db);
+    }
   }
 
   Future<void> _onOpen(Database db) async {
     await _ensureV3Schema(db);
     await _ensureV4Schema(db);
+    await _ensureV5Schema(db);
   }
 
   Future<void> _createV2Tables(Database db) async {
@@ -278,8 +299,10 @@ class DbHelper {
         role TEXT NOT NULL,
         active INTEGER NOT NULL DEFAULT 1,
         last_login TEXT,
+        p_customers INTEGER NOT NULL DEFAULT 0,
         p_sales INTEGER NOT NULL DEFAULT 1,
         p_purchases INTEGER NOT NULL DEFAULT 0,
+        p_suppliers INTEGER NOT NULL DEFAULT 0,
         p_inventory INTEGER NOT NULL DEFAULT 0,
         p_reports INTEGER NOT NULL DEFAULT 0,
         p_settings INTEGER NOT NULL DEFAULT 0
@@ -619,6 +642,251 @@ class DbHelper {
     }
   }
 
+  /// ترقية الإصدار 5: جداول مستقلة للعملاء والموردين وربط الفواتير والسندات والصلاحيات
+  Future<void> _ensureV5Schema(DatabaseExecutor db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS customers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE,
+        name TEXT NOT NULL,
+        phone TEXT DEFAULT '',
+        address TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        tax_no TEXT DEFAULT '',
+        opening_balance REAL NOT NULL DEFAULT 0,
+        balance REAL NOT NULL DEFAULT 0,
+        credit_limit REAL NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    final custCols = await _getTableColumns(db, 'customers');
+    if (custCols.isNotEmpty) {
+      await _addColumnIfMissing(db, custCols, 'customers', 'code', 'TEXT');
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'phone',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'address',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'email',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'tax_no',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'opening_balance',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'balance',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'credit_limit',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'notes',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'active',
+        'INTEGER NOT NULL DEFAULT 1',
+      );
+      await _addColumnIfMissing(
+        db,
+        custCols,
+        'customers',
+        'created_at',
+        "TEXT DEFAULT ''",
+      );
+    }
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS suppliers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        code TEXT UNIQUE,
+        name TEXT NOT NULL,
+        phone TEXT DEFAULT '',
+        address TEXT DEFAULT '',
+        email TEXT DEFAULT '',
+        tax_no TEXT DEFAULT '',
+        opening_balance REAL NOT NULL DEFAULT 0,
+        balance REAL NOT NULL DEFAULT 0,
+        notes TEXT DEFAULT '',
+        active INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL
+      )
+    ''');
+
+    final supCols = await _getTableColumns(db, 'suppliers');
+    if (supCols.isNotEmpty) {
+      await _addColumnIfMissing(db, supCols, 'suppliers', 'code', 'TEXT');
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'phone',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'address',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'email',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'tax_no',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'opening_balance',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'balance',
+        'REAL NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'notes',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'active',
+        'INTEGER NOT NULL DEFAULT 1',
+      );
+      await _addColumnIfMissing(
+        db,
+        supCols,
+        'suppliers',
+        'created_at',
+        "TEXT DEFAULT ''",
+      );
+    }
+
+    final invCols = await _getTableColumns(db, 'invoices');
+    if (invCols.isNotEmpty) {
+      await _addColumnIfMissing(db, invCols, 'invoices', 'party_id', 'INTEGER');
+    }
+
+    final vCols = await _getTableColumns(db, 'vouchers');
+    if (vCols.isNotEmpty) {
+      await _addColumnIfMissing(db, vCols, 'vouchers', 'party_id', 'INTEGER');
+      await _addColumnIfMissing(
+        db,
+        vCols,
+        'vouchers',
+        'party_type',
+        "TEXT DEFAULT ''",
+      );
+      await _addColumnIfMissing(
+        db,
+        vCols,
+        'vouchers',
+        'payment_method',
+        "TEXT NOT NULL DEFAULT 'نقدي'",
+      );
+      await _addColumnIfMissing(
+        db,
+        vCols,
+        'vouchers',
+        'note',
+        "TEXT DEFAULT ''",
+      );
+    }
+
+    final userCols = await _getTableColumns(db, 'users');
+    if (userCols.isNotEmpty) {
+      final hadCustomersCol = userCols.contains('p_customers');
+      final hadSuppliersCol = userCols.contains('p_suppliers');
+
+      await _addColumnIfMissing(
+        db,
+        userCols,
+        'users',
+        'p_customers',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+      await _addColumnIfMissing(
+        db,
+        userCols,
+        'users',
+        'p_suppliers',
+        'INTEGER NOT NULL DEFAULT 0',
+      );
+
+      // توريث صلاحيات قواعد البيانات السابقة مرة واحدة عند إضافة العمودين
+      if (!hadCustomersCol && userCols.contains('p_sales')) {
+        try {
+          await db.execute('UPDATE users SET p_customers = p_sales');
+        } catch (_) {}
+      }
+      if (!hadSuppliersCol && userCols.contains('p_purchases')) {
+        try {
+          await db.execute('UPDATE users SET p_suppliers = p_purchases');
+        } catch (_) {}
+      }
+    }
+  }
+
   Future<void> _seedDefaultAccounts(
     DatabaseExecutor db, {
     bool resetBalances = false,
@@ -820,8 +1088,10 @@ class DbHelper {
         'role': 'مدير نظام',
         'active': 1,
         'last_login': 'اليوم',
+        'p_customers': 1,
         'p_sales': 1,
         'p_purchases': 1,
+        'p_suppliers': 1,
         'p_inventory': 1,
         'p_reports': 1,
         'p_settings': 1,
@@ -833,8 +1103,10 @@ class DbHelper {
         'role': 'موزع / مندوب',
         'active': 1,
         'last_login': 'لم يسجل دخول بعد',
+        'p_customers': 1,
         'p_sales': 1,
         'p_purchases': 0,
+        'p_suppliers': 0,
         'p_inventory': 0,
         'p_reports': 1,
         'p_settings': 0,
@@ -846,8 +1118,10 @@ class DbHelper {
         'role': 'مخازن',
         'active': 1,
         'last_login': 'لم يسجل دخول بعد',
+        'p_customers': 0,
         'p_sales': 0,
         'p_purchases': 1,
+        'p_suppliers': 1,
         'p_inventory': 1,
         'p_reports': 1,
         'p_settings': 0,
@@ -990,7 +1264,6 @@ class DbHelper {
 
   /// تصفير البيانات التشغيلية والتجريبية عند الشراء/التفعيل مع حفظ:
   /// هيكل دليل الحسابات وحسابات الخزينة (بأرصدة 0)، مستخدم admin، إعدادات ملصقات الباركود، وبيانات التفعيل.
-  /// يُرجع مسار النسخة الاحتياطية التي أُنشئت قبل التصفير (أو null إن تعطّلت/تعذّرت).
   Future<String?> resetSystemForPurchase({
     bool createBackupFirst = true,
     bool setYemeniCurrencyDefault = true,
@@ -1008,7 +1281,6 @@ class DbHelper {
 
     final db = await database;
 
-    // ترتيب الحذف: الجداول الفرعية أولاً ثم الرئيسية لتجنب أي قيود Foreign Keys
     const List<String> tablesToClear = [
       'invoice_items',
       'sale_items',
@@ -1102,8 +1374,10 @@ class DbHelper {
               'role': 'مدير نظام',
               'active': 1,
               'last_login': 'اليوم',
+              'p_customers': 1,
               'p_sales': 1,
               'p_purchases': 1,
+              'p_suppliers': 1,
               'p_inventory': 1,
               'p_reports': 1,
               'p_settings': 1,
@@ -1142,7 +1416,6 @@ class DbHelper {
       }
     });
 
-    // تحرير المساحة الفارغة خارج الـ transaction
     try {
       await db.execute('VACUUM');
     } catch (_) {
@@ -1186,18 +1459,30 @@ class DbHelper {
 
   Future<void> insertUser(Map data) async {
     final db = await database;
+    final cols = await _getTableColumns(db, 'users');
+    final _SqlRow row = {};
+    for (final entry in data.entries) {
+      final key = '${entry.key}'.trim();
+      if (cols.isEmpty || cols.contains(key)) row[key] = entry.value;
+    }
     await db.insert(
       'users',
-      _SqlRow.from(data),
+      row,
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
   }
 
   Future<void> updateUser(int id, Map data) async {
     final db = await database;
+    final cols = await _getTableColumns(db, 'users');
+    final _SqlRow row = {};
+    for (final entry in data.entries) {
+      final key = '${entry.key}'.trim();
+      if (cols.isEmpty || cols.contains(key)) row[key] = entry.value;
+    }
     await db.update(
       'users',
-      _SqlRow.from(data),
+      row,
       where: 'id = ?',
       whereArgs: [id],
     );
@@ -1228,6 +1513,853 @@ class DbHelper {
       orderBy: 'id ASC',
     );
     return _toJsonList(rows);
+  }
+
+  // ---- أدوات داخلية لتوليد أكواد العملاء والموردين وحساب أرصدتهم ----
+  Future<String> _generateNextEntityCode({
+    required String table,
+    required String prefix,
+    DatabaseExecutor? executor,
+  }) async {
+    final db = executor ?? await database;
+    final rows = await db.query(table, columns: ['code']);
+    final head = '$prefix-'.toUpperCase();
+    int maxNum = 0;
+    final Set<String> takenLower = {};
+
+    for (final r in rows) {
+      final raw = '${r['code'] ?? ''}'.trim();
+      if (raw.isEmpty) continue;
+      takenLower.add(raw.toLowerCase());
+      final upper = raw.toUpperCase();
+      if (upper.startsWith(head)) {
+        final tail = upper.substring(head.length);
+        final parsed = int.tryParse(tail);
+        if (parsed != null && parsed > maxNum) maxNum = parsed;
+      }
+    }
+
+    int next = maxNum + 1;
+    String candidate = '$prefix-${next.toString().padLeft(4, '0')}';
+    while (takenLower.contains(candidate.toLowerCase())) {
+      next++;
+      candidate = '$prefix-${next.toString().padLeft(4, '0')}';
+    }
+    return candidate;
+  }
+
+  Future<int?> _findPartyIdByName(
+    DatabaseExecutor db, {
+    required String table,
+    required String name,
+  }) async {
+    final clean = name.trim();
+    if (clean.isEmpty) return null;
+    final rows = await db.query(
+      table,
+      columns: ['id'],
+      where: 'LOWER(TRIM(name)) = LOWER(?)',
+      whereArgs: [clean],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return _toNullableInt(rows.first['id']);
+  }
+
+  Future<double> _recalculateCustomerBalanceInternal(
+    DatabaseExecutor db,
+    int customerId,
+  ) async {
+    final cRows = await db.query(
+      'customers',
+      columns: ['id', 'name', 'opening_balance'],
+      where: 'id = ?',
+      whereArgs: [customerId],
+      limit: 1,
+    );
+    if (cRows.isEmpty) return 0.0;
+
+    final name = '${cRows.first['name'] ?? ''}'.trim();
+    final opening = _toDouble(cRows.first['opening_balance']);
+
+    final invRows = await db.query(
+      'invoices',
+      columns: ['kind', 'payment_method', 'total'],
+      where:
+          "(kind IN ('sale', 'sale_return')) AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+      whereArgs: [customerId, name],
+    );
+
+    double balance = opening;
+    for (final inv in invRows) {
+      final pm = '${inv['payment_method'] ?? 'نقدي'}'.trim();
+      if (pm != 'آجل') continue;
+      final total = _toDouble(inv['total']);
+      final kind = '${inv['kind'] ?? 'sale'}'.trim();
+      if (kind == 'sale_return') {
+        balance -= total;
+      } else {
+        balance += total;
+      }
+    }
+
+    final vRows = await db.query(
+      'vouchers',
+      columns: ['type', 'amount'],
+      where:
+          "((party_type = 'customer' AND party_id = ?) OR (party_type = 'customer' AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)) OR ((party_type IS NULL OR party_type = '') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+      whereArgs: [customerId, name, name],
+    );
+    for (final v in vRows) {
+      final amt = _toDouble(v['amount']);
+      if ('${v['type'] ?? ''}'.trim() == 'سند قبض') {
+        balance -= amt;
+      } else {
+        balance += amt;
+      }
+    }
+
+    await db.update(
+      'customers',
+      {'balance': balance},
+      where: 'id = ?',
+      whereArgs: [customerId],
+    );
+    return balance;
+  }
+
+  Future<double> _recalculateSupplierBalanceInternal(
+    DatabaseExecutor db,
+    int supplierId,
+  ) async {
+    final sRows = await db.query(
+      'suppliers',
+      columns: ['id', 'name', 'opening_balance'],
+      where: 'id = ?',
+      whereArgs: [supplierId],
+      limit: 1,
+    );
+    if (sRows.isEmpty) return 0.0;
+
+    final name = '${sRows.first['name'] ?? ''}'.trim();
+    final opening = _toDouble(sRows.first['opening_balance']);
+
+    final invRows = await db.query(
+      'invoices',
+      columns: ['kind', 'payment_method', 'total'],
+      where:
+          "(kind IN ('purchase', 'purchase_return')) AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+      whereArgs: [supplierId, name],
+    );
+
+    double balance = opening;
+    for (final inv in invRows) {
+      final pm = '${inv['payment_method'] ?? 'نقدي'}'.trim();
+      if (pm != 'آجل') continue;
+      final total = _toDouble(inv['total']);
+      final kind = '${inv['kind'] ?? 'purchase'}'.trim();
+      if (kind == 'purchase_return') {
+        balance -= total;
+      } else {
+        balance += total;
+      }
+    }
+
+    final vRows = await db.query(
+      'vouchers',
+      columns: ['type', 'amount'],
+      where:
+          "((party_type = 'supplier' AND party_id = ?) OR (party_type = 'supplier' AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)) OR ((party_type IS NULL OR party_type = '') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+      whereArgs: [supplierId, name, name],
+    );
+    for (final v in vRows) {
+      final amt = _toDouble(v['amount']);
+      if ('${v['type'] ?? ''}'.trim() == 'سند قبض') {
+        balance += amt;
+      } else {
+        balance -= amt;
+      }
+    }
+
+    await db.update(
+      'suppliers',
+      {'balance': balance},
+      where: 'id = ?',
+      whereArgs: [supplierId],
+    );
+    return balance;
+  }
+
+  // ---- إدارة العملاء (customers) ----
+  Future<String> generateNextCustomerCode({DatabaseExecutor? executor}) {
+    return _generateNextEntityCode(
+      table: 'customers',
+      prefix: 'CUS',
+      executor: executor,
+    );
+  }
+
+  Future<_JsonList> getCustomers({
+    bool activeOnly = false,
+    String? query,
+  }) async {
+    final db = await database;
+    final List<String> whereParts = [];
+    final List<Object?> whereArgs = [];
+
+    if (activeOnly) {
+      whereParts.add('active = 1');
+    }
+    final cleanQ = (query ?? '').trim();
+    if (cleanQ.isNotEmpty) {
+      whereParts.add(
+        '(LOWER(name) LIKE LOWER(?) OR LOWER(COALESCE(code, \'\')) LIKE LOWER(?) OR LOWER(COALESCE(phone, \'\')) LIKE LOWER(?))',
+      );
+      final pattern = '%$cleanQ%';
+      whereArgs.addAll([pattern, pattern, pattern]);
+    }
+
+    final rows = await db.query(
+      'customers',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereParts.isEmpty ? null : whereArgs,
+      orderBy: 'id DESC',
+    );
+    return _toJsonList(rows);
+  }
+
+  Future<_JsonMap?> getCustomerById(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'customers',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return _JsonMap.from(rows.first);
+  }
+
+  Future<int> insertCustomer(Map data) async {
+    final db = await database;
+    final name = '${data['name'] ?? ''}'.trim();
+    if (name.isEmpty) {
+      throw StateError('يرجى إدخال اسم العميل.');
+    }
+
+    return await db.transaction((txn) async {
+      final dup = await _findPartyIdByName(
+        txn,
+        table: 'customers',
+        name: name,
+      );
+      if (dup != null) {
+        throw StateError('العميل "$name" مسجل مسبقاً.');
+      }
+
+      final rawCode = '${data['code'] ?? ''}'.trim();
+      final code = rawCode.isEmpty
+          ? await generateNextCustomerCode(executor: txn)
+          : rawCode;
+      final opening = _toDouble(data['opening_balance']);
+      final initialBalance = data.containsKey('balance')
+          ? _toDouble(data['balance'])
+          : opening;
+
+      final _SqlRow row = {
+        'code': code,
+        'name': name,
+        'phone': '${data['phone'] ?? ''}'.trim(),
+        'address': '${data['address'] ?? ''}'.trim(),
+        'email': '${data['email'] ?? ''}'.trim(),
+        'tax_no': '${data['tax_no'] ?? ''}'.trim(),
+        'opening_balance': opening,
+        'balance': initialBalance,
+        'credit_limit': _toDouble(data['credit_limit']),
+        'notes': '${data['notes'] ?? ''}'.trim(),
+        'active': data['active'] == false || '${data['active']}' == '0' ? 0 : 1,
+        'created_at': _formatDateTimeNow(),
+      };
+
+      final id = await txn.insert('customers', row);
+      await _recalculateCustomerBalanceInternal(txn, id);
+      return id;
+    });
+  }
+
+  Future<void> updateCustomer(int id, Map data) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'customers',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError('لم يتم العثور على بيانات العميل.');
+      }
+      final oldName = '${existingRows.first['name'] ?? ''}'.trim();
+      final newName = data.containsKey('name')
+          ? '${data['name'] ?? ''}'.trim()
+          : oldName;
+      if (newName.isEmpty) {
+        throw StateError('اسم العميل لا يمكن أن يكون فارغاً.');
+      }
+
+      if (newName.toLowerCase() != oldName.toLowerCase()) {
+        final dup = await _findPartyIdByName(
+          txn,
+          table: 'customers',
+          name: newName,
+        );
+        if (dup != null && dup != id) {
+          throw StateError('يوجد عميل آخر بنفس الاسم "$newName".');
+        }
+      }
+
+      final _SqlRow updates = {'name': newName};
+      if (data.containsKey('code')) {
+        final c = '${data['code'] ?? ''}'.trim();
+        if (c.isNotEmpty) updates['code'] = c;
+      }
+      for (final textCol in ['phone', 'address', 'email', 'tax_no', 'notes']) {
+        if (data.containsKey(textCol)) {
+          updates[textCol] = '${data[textCol] ?? ''}'.trim();
+        }
+      }
+      if (data.containsKey('opening_balance')) {
+        updates['opening_balance'] = _toDouble(data['opening_balance']);
+      }
+      if (data.containsKey('credit_limit')) {
+        updates['credit_limit'] = _toDouble(data['credit_limit']);
+      }
+      if (data.containsKey('active')) {
+        updates['active'] =
+            data['active'] == false || '${data['active']}' == '0' ? 0 : 1;
+      }
+
+      await txn.update('customers', updates, where: 'id = ?', whereArgs: [id]);
+
+      if (newName != oldName && oldName.isNotEmpty) {
+        await txn.update(
+          'invoices',
+          {'party_name': newName, 'party_id': id},
+          where:
+              "kind IN ('sale', 'sale_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          whereArgs: [id, oldName],
+        );
+        await txn.update(
+          'vouchers',
+          {'party_name': newName, 'party_id': id, 'party_type': 'customer'},
+          where:
+              "((party_type = 'customer' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'customer') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          whereArgs: [id, oldName],
+        );
+      }
+
+      await _recalculateCustomerBalanceInternal(txn, id);
+    });
+  }
+
+  Future<void> deleteCustomer(int id, {bool force = false}) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'customers',
+        columns: ['name'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final name = '${rows.first['name'] ?? ''}'.trim();
+
+      if (!force) {
+        final invCnt = await txn.rawQuery(
+          "SELECT COUNT(*) AS c FROM invoices WHERE kind IN ('sale', 'sale_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          [id, name],
+        );
+        final vCnt = await txn.rawQuery(
+          "SELECT COUNT(*) AS c FROM vouchers WHERE (party_type = 'customer' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'customer') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?))",
+          [id, name],
+        );
+        final totalLinks =
+            (invCnt.isEmpty ? 0 : _toInt(invCnt.first['c'])) +
+                (vCnt.isEmpty ? 0 : _toInt(vCnt.first['c']));
+        if (totalLinks > 0) {
+          throw StateError(
+            'لا يمكن حذف العميل "$name" لوجود $totalLinks حركة مالية مرتبطة به. يمكنك تعطيل الحساب بدلاً من الحذف.',
+          );
+        }
+      }
+
+      await txn.delete('customers', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  Future<double> recalculateCustomerBalance(int customerId) async {
+    final db = await database;
+    return _recalculateCustomerBalanceInternal(db, customerId);
+  }
+
+  Future<void> syncAllCustomerBalances() async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('customers', columns: ['id']);
+      for (final r in rows) {
+        final id = _toNullableInt(r['id']);
+        if (id != null) await _recalculateCustomerBalanceInternal(txn, id);
+      }
+    });
+  }
+
+  Future<_JsonList> getCustomerStatement({
+    int? customerId,
+    required String customerName,
+  }) async {
+    final db = await database;
+    final cleanName = customerName.trim();
+    double opening = 0.0;
+    String createdAt = '';
+
+    if (customerId != null && customerId > 0) {
+      final cRows = await db.query(
+        'customers',
+        columns: ['opening_balance', 'created_at'],
+        where: 'id = ?',
+        whereArgs: [customerId],
+        limit: 1,
+      );
+      if (cRows.isNotEmpty) {
+        opening = _toDouble(cRows.first['opening_balance']);
+        createdAt = '${cRows.first['created_at'] ?? ''}';
+      }
+    }
+
+    final List<_JsonMap> events = [];
+    final invRows = await db.query(
+      'invoices',
+      where: customerId != null && customerId > 0
+          ? "kind IN ('sale', 'sale_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))"
+          : "kind IN ('sale', 'sale_return') AND LOWER(TRIM(party_name)) = LOWER(?)",
+      whereArgs:
+          customerId != null && customerId > 0 ? [customerId, cleanName] : [cleanName],
+      orderBy: 'date ASC, rowid ASC',
+    );
+    for (final inv in invRows) {
+      final total = _toDouble(inv['total']);
+      final pm = '${inv['payment_method'] ?? 'نقدي'}'.trim();
+      final isReturn = '${inv['kind'] ?? ''}'.trim() == 'sale_return';
+      final isCredit = pm == 'آجل';
+      events.add({
+        'date': '${inv['date'] ?? ''}',
+        'ref_no': '${inv['invoice_no'] ?? ''}',
+        'doc_type': isReturn ? 'مرتجع مبيعات' : 'فاتورة مبيعات',
+        'payment_method': pm,
+        'debit': isReturn ? (isCredit ? 0.0 : total) : total,
+        'credit': isReturn ? total : (isCredit ? 0.0 : total),
+        'note': '${inv['status'] ?? ''}',
+        'sort_order': 1,
+      });
+    }
+
+    final vRows = await db.query(
+      'vouchers',
+      where: customerId != null && customerId > 0
+          ? "((party_type = 'customer' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'customer') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))"
+          : "(party_type IS NULL OR party_type = '' OR party_type = 'customer') AND LOWER(TRIM(party_name)) = LOWER(?)",
+      whereArgs:
+          customerId != null && customerId > 0 ? [customerId, cleanName] : [cleanName],
+      orderBy: 'date ASC, rowid ASC',
+    );
+    for (final v in vRows) {
+      final amt = _toDouble(v['amount']);
+      final isReceipt = '${v['type'] ?? ''}'.trim() == 'سند قبض';
+      events.add({
+        'date': '${v['date'] ?? ''}',
+        'ref_no': '${v['voucher_no'] ?? ''}',
+        'doc_type': isReceipt ? 'سند قبض' : 'سند صرف',
+        'payment_method': '${v['payment_method'] ?? 'نقدي'}',
+        'debit': isReceipt ? 0.0 : amt,
+        'credit': isReceipt ? amt : 0.0,
+        'note': '${v['note'] ?? ''}',
+        'sort_order': 2,
+      });
+    }
+
+    events.sort((a, b) {
+      final cmp = '${a['date']}'.compareTo('${b['date']}');
+      if (cmp != 0) return cmp;
+      return _toInt(a['sort_order']).compareTo(_toInt(b['sort_order']));
+    });
+
+    final _JsonList statement = [];
+    double running = opening;
+    if (opening != 0) {
+      statement.add({
+        'date': createdAt,
+        'ref_no': 'OPEN',
+        'doc_type': 'رصيد افتتاحي',
+        'payment_method': '-',
+        'debit': opening > 0 ? opening : 0.0,
+        'credit': opening < 0 ? opening.abs() : 0.0,
+        'running_balance': running,
+        'note': 'الرصيد الافتتاحي للعميل',
+      });
+    }
+
+    for (final e in events) {
+      final debit = _toDouble(e['debit']);
+      final credit = _toDouble(e['credit']);
+      running += debit - credit;
+      statement.add({
+        'date': e['date'],
+        'ref_no': e['ref_no'],
+        'doc_type': e['doc_type'],
+        'payment_method': e['payment_method'],
+        'debit': debit,
+        'credit': credit,
+        'running_balance': running,
+        'note': e['note'],
+      });
+    }
+
+    return statement;
+  }
+
+  // ---- إدارة الموردين (suppliers) ----
+  Future<String> generateNextSupplierCode({DatabaseExecutor? executor}) {
+    return _generateNextEntityCode(
+      table: 'suppliers',
+      prefix: 'SUP',
+      executor: executor,
+    );
+  }
+
+  Future<_JsonList> getSuppliers({
+    bool activeOnly = false,
+    String? query,
+  }) async {
+    final db = await database;
+    final List<String> whereParts = [];
+    final List<Object?> whereArgs = [];
+
+    if (activeOnly) {
+      whereParts.add('active = 1');
+    }
+    final cleanQ = (query ?? '').trim();
+    if (cleanQ.isNotEmpty) {
+      whereParts.add(
+        '(LOWER(name) LIKE LOWER(?) OR LOWER(COALESCE(code, \'\')) LIKE LOWER(?) OR LOWER(COALESCE(phone, \'\')) LIKE LOWER(?))',
+      );
+      final pattern = '%$cleanQ%';
+      whereArgs.addAll([pattern, pattern, pattern]);
+    }
+
+    final rows = await db.query(
+      'suppliers',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereParts.isEmpty ? null : whereArgs,
+      orderBy: 'id DESC',
+    );
+    return _toJsonList(rows);
+  }
+
+  Future<_JsonMap?> getSupplierById(int id) async {
+    final db = await database;
+    final rows = await db.query(
+      'suppliers',
+      where: 'id = ?',
+      whereArgs: [id],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return _JsonMap.from(rows.first);
+  }
+
+  Future<int> insertSupplier(Map data) async {
+    final db = await database;
+    final name = '${data['name'] ?? ''}'.trim();
+    if (name.isEmpty) {
+      throw StateError('يرجى إدخال اسم المورد.');
+    }
+
+    return await db.transaction((txn) async {
+      final dup = await _findPartyIdByName(
+        txn,
+        table: 'suppliers',
+        name: name,
+      );
+      if (dup != null) {
+        throw StateError('المورد "$name" مسجل مسبقاً.');
+      }
+
+      final rawCode = '${data['code'] ?? ''}'.trim();
+      final code = rawCode.isEmpty
+          ? await generateNextSupplierCode(executor: txn)
+          : rawCode;
+      final opening = _toDouble(data['opening_balance']);
+      final initialBalance = data.containsKey('balance')
+          ? _toDouble(data['balance'])
+          : opening;
+
+      final _SqlRow row = {
+        'code': code,
+        'name': name,
+        'phone': '${data['phone'] ?? ''}'.trim(),
+        'address': '${data['address'] ?? ''}'.trim(),
+        'email': '${data['email'] ?? ''}'.trim(),
+        'tax_no': '${data['tax_no'] ?? ''}'.trim(),
+        'opening_balance': opening,
+        'balance': initialBalance,
+        'notes': '${data['notes'] ?? ''}'.trim(),
+        'active': data['active'] == false || '${data['active']}' == '0' ? 0 : 1,
+        'created_at': _formatDateTimeNow(),
+      };
+
+      final id = await txn.insert('suppliers', row);
+      await _recalculateSupplierBalanceInternal(txn, id);
+      return id;
+    });
+  }
+
+  Future<void> updateSupplier(int id, Map data) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final existingRows = await txn.query(
+        'suppliers',
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (existingRows.isEmpty) {
+        throw StateError('لم يتم العثور على بيانات المورد.');
+      }
+      final oldName = '${existingRows.first['name'] ?? ''}'.trim();
+      final newName = data.containsKey('name')
+          ? '${data['name'] ?? ''}'.trim()
+          : oldName;
+      if (newName.isEmpty) {
+        throw StateError('اسم المورد لا يمكن أن يكون فارغاً.');
+      }
+
+      if (newName.toLowerCase() != oldName.toLowerCase()) {
+        final dup = await _findPartyIdByName(
+          txn,
+          table: 'suppliers',
+          name: newName,
+        );
+        if (dup != null && dup != id) {
+          throw StateError('يوجد مورد آخر بنفس الاسم "$newName".');
+        }
+      }
+
+      final _SqlRow updates = {'name': newName};
+      if (data.containsKey('code')) {
+        final c = '${data['code'] ?? ''}'.trim();
+        if (c.isNotEmpty) updates['code'] = c;
+      }
+      for (final textCol in ['phone', 'address', 'email', 'tax_no', 'notes']) {
+        if (data.containsKey(textCol)) {
+          updates[textCol] = '${data[textCol] ?? ''}'.trim();
+        }
+      }
+      if (data.containsKey('opening_balance')) {
+        updates['opening_balance'] = _toDouble(data['opening_balance']);
+      }
+      if (data.containsKey('active')) {
+        updates['active'] =
+            data['active'] == false || '${data['active']}' == '0' ? 0 : 1;
+      }
+
+      await txn.update('suppliers', updates, where: 'id = ?', whereArgs: [id]);
+
+      if (newName != oldName && oldName.isNotEmpty) {
+        await txn.update(
+          'invoices',
+          {'party_name': newName, 'party_id': id},
+          where:
+              "kind IN ('purchase', 'purchase_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          whereArgs: [id, oldName],
+        );
+        await txn.update(
+          'vouchers',
+          {'party_name': newName, 'party_id': id, 'party_type': 'supplier'},
+          where:
+              "((party_type = 'supplier' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'supplier') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          whereArgs: [id, oldName],
+        );
+      }
+
+      await _recalculateSupplierBalanceInternal(txn, id);
+    });
+  }
+
+  Future<void> deleteSupplier(int id, {bool force = false}) async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'suppliers',
+        columns: ['name'],
+        where: 'id = ?',
+        whereArgs: [id],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+      final name = '${rows.first['name'] ?? ''}'.trim();
+
+      if (!force) {
+        final invCnt = await txn.rawQuery(
+          "SELECT COUNT(*) AS c FROM invoices WHERE kind IN ('purchase', 'purchase_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))",
+          [id, name],
+        );
+        final vCnt = await txn.rawQuery(
+          "SELECT COUNT(*) AS c FROM vouchers WHERE (party_type = 'supplier' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'supplier') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?))",
+          [id, name],
+        );
+        final totalLinks =
+            (invCnt.isEmpty ? 0 : _toInt(invCnt.first['c'])) +
+                (vCnt.isEmpty ? 0 : _toInt(vCnt.first['c']));
+        if (totalLinks > 0) {
+          throw StateError(
+            'لا يمكن حذف المورد "$name" لوجود $totalLinks حركة مالية مرتبطة به. يمكنك تعطيل الحساب بدلاً من الحذف.',
+          );
+        }
+      }
+
+      await txn.delete('suppliers', where: 'id = ?', whereArgs: [id]);
+    });
+  }
+
+  Future<double> recalculateSupplierBalance(int supplierId) async {
+    final db = await database;
+    return _recalculateSupplierBalanceInternal(db, supplierId);
+  }
+
+  Future<void> syncAllSupplierBalances() async {
+    final db = await database;
+    await db.transaction((txn) async {
+      final rows = await txn.query('suppliers', columns: ['id']);
+      for (final r in rows) {
+        final id = _toNullableInt(r['id']);
+        if (id != null) await _recalculateSupplierBalanceInternal(txn, id);
+      }
+    });
+  }
+
+  Future<_JsonList> getSupplierStatement({
+    int? supplierId,
+    required String supplierName,
+  }) async {
+    final db = await database;
+    final cleanName = supplierName.trim();
+    double opening = 0.0;
+    String createdAt = '';
+
+    if (supplierId != null && supplierId > 0) {
+      final sRows = await db.query(
+        'suppliers',
+        columns: ['opening_balance', 'created_at'],
+        where: 'id = ?',
+        whereArgs: [supplierId],
+        limit: 1,
+      );
+      if (sRows.isNotEmpty) {
+        opening = _toDouble(sRows.first['opening_balance']);
+        createdAt = '${sRows.first['created_at'] ?? ''}';
+      }
+    }
+
+    final List<_JsonMap> events = [];
+    final invRows = await db.query(
+      'invoices',
+      where: supplierId != null && supplierId > 0
+          ? "kind IN ('purchase', 'purchase_return') AND (party_id = ? OR (party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))"
+          : "kind IN ('purchase', 'purchase_return') AND LOWER(TRIM(party_name)) = LOWER(?)",
+      whereArgs:
+          supplierId != null && supplierId > 0 ? [supplierId, cleanName] : [cleanName],
+      orderBy: 'date ASC, rowid ASC',
+    );
+    for (final inv in invRows) {
+      final total = _toDouble(inv['total']);
+      final pm = '${inv['payment_method'] ?? 'نقدي'}'.trim();
+      final isReturn = '${inv['kind'] ?? ''}'.trim() == 'purchase_return';
+      final isCredit = pm == 'آجل';
+      events.add({
+        'date': '${inv['date'] ?? ''}',
+        'ref_no': '${inv['invoice_no'] ?? ''}',
+        'doc_type': isReturn ? 'مرتجع مشتريات' : 'فاتورة مشتريات',
+        'payment_method': pm,
+        'debit': isReturn ? total : (isCredit ? 0.0 : total),
+        'credit': isReturn ? (isCredit ? 0.0 : total) : total,
+        'note': '${inv['status'] ?? ''}',
+        'sort_order': 1,
+      });
+    }
+
+    final vRows = await db.query(
+      'vouchers',
+      where: supplierId != null && supplierId > 0
+          ? "((party_type = 'supplier' AND party_id = ?) OR ((party_type IS NULL OR party_type = '' OR party_type = 'supplier') AND party_id IS NULL AND LOWER(TRIM(party_name)) = LOWER(?)))"
+          : "(party_type IS NULL OR party_type = '' OR party_type = 'supplier') AND LOWER(TRIM(party_name)) = LOWER(?)",
+      whereArgs:
+          supplierId != null && supplierId > 0 ? [supplierId, cleanName] : [cleanName],
+      orderBy: 'date ASC, rowid ASC',
+    );
+    for (final v in vRows) {
+      final amt = _toDouble(v['amount']);
+      final isReceipt = '${v['type'] ?? ''}'.trim() == 'سند قبض';
+      events.add({
+        'date': '${v['date'] ?? ''}',
+        'ref_no': '${v['voucher_no'] ?? ''}',
+        'doc_type': isReceipt ? 'سند قبض من مورد' : 'سند صرف',
+        'payment_method': '${v['payment_method'] ?? 'نقدي'}',
+        'debit': isReceipt ? 0.0 : amt,
+        'credit': isReceipt ? amt : 0.0,
+        'note': '${v['note'] ?? ''}',
+        'sort_order': 2,
+      });
+    }
+
+    events.sort((a, b) {
+      final cmp = '${a['date']}'.compareTo('${b['date']}');
+      if (cmp != 0) return cmp;
+      return _toInt(a['sort_order']).compareTo(_toInt(b['sort_order']));
+    });
+
+    final _JsonList statement = [];
+    double running = opening;
+    if (opening != 0) {
+      statement.add({
+        'date': createdAt,
+        'ref_no': 'OPEN',
+        'doc_type': 'رصيد افتتاحي',
+        'payment_method': '-',
+        'debit': opening < 0 ? opening.abs() : 0.0,
+        'credit': opening > 0 ? opening : 0.0,
+        'running_balance': running,
+        'note': 'الرصيد الافتتاحي للمورد',
+      });
+    }
+
+    for (final e in events) {
+      final debit = _toDouble(e['debit']);
+      final credit = _toDouble(e['credit']);
+      running += credit - debit;
+      statement.add({
+        'date': e['date'],
+        'ref_no': e['ref_no'],
+        'doc_type': e['doc_type'],
+        'payment_method': e['payment_method'],
+        'debit': debit,
+        'credit': credit,
+        'running_balance': running,
+        'note': e['note'],
+      });
+    }
+
+    return statement;
   }
 
   // ---- الأصناف والمخازن ----
@@ -1501,12 +2633,27 @@ class DbHelper {
   }
 
   // ---- الفواتير ----
-  Future<_JsonList> getInvoices(String kind) async {
+  Future<_JsonList> getInvoices(
+    String kind, {
+    int? partyId,
+    String? partyName,
+  }) async {
     final db = await database;
+    final List<String> whereParts = ['kind = ?'];
+    final List<Object?> whereArgs = [kind];
+
+    if (partyId != null && partyId > 0) {
+      whereParts.add('party_id = ?');
+      whereArgs.add(partyId);
+    } else if (partyName != null && partyName.trim().isNotEmpty) {
+      whereParts.add('LOWER(TRIM(party_name)) = LOWER(?)');
+      whereArgs.add(partyName.trim());
+    }
+
     final rows = await db.query(
       'invoices',
-      where: 'kind = ?',
-      whereArgs: [kind],
+      where: whereParts.join(' AND '),
+      whereArgs: whereArgs,
       orderBy: 'rowid DESC',
     );
     return _toJsonList(rows);
@@ -1524,17 +2671,41 @@ class DbHelper {
 
   Future<void> insertDetailedInvoice(Map invoice, List lines) async {
     final db = await database;
-    final kind = '${invoice['kind'] ?? 'sale'}';
-    final invoiceNo = '${invoice['invoice_no'] ?? ''}';
+    final kind = '${invoice['kind'] ?? 'sale'}'.trim();
+    final isSaleLike = kind == 'sale' || kind == 'sale_return';
+    final isReturn = kind == 'sale_return' || kind == 'purchase_return';
+    final invoiceNo = '${invoice['invoice_no'] ?? ''}'.trim();
     final total = _toDouble(invoice['total']);
-    final date = '${invoice['date'] ?? ''}';
-    final payment = '${invoice['payment_method'] ?? 'نقدي'}';
-    final party = '${invoice['party_name'] ?? 'عميل نقدي'}';
+    final date = '${invoice['date'] ?? ''}'.trim();
+    final payment = '${invoice['payment_method'] ?? 'نقدي'}'.trim();
+    final party =
+        '${invoice['party_name'] ?? (isSaleLike ? 'عميل نقدي' : 'مورد نقدي')}'
+            .trim();
 
     await db.transaction((txn) async {
-      final invoiceRow = _SqlRow.from(invoice);
+      final invCols = await _getTableColumns(txn, 'invoices');
+      final _SqlRow invoiceRow = {};
+      for (final entry in invoice.entries) {
+        final key = '${entry.key}'.trim();
+        if (invCols.isEmpty || invCols.contains(key)) {
+          invoiceRow[key] = entry.value;
+        }
+      }
+
       if ('${invoiceRow['currency'] ?? ''}'.trim().isEmpty) {
         invoiceRow['currency'] = await _resolveActiveCurrencyCode(txn);
+      }
+
+      int? partyId = _toNullableInt(invoiceRow['party_id']);
+      if (partyId == null && party.isNotEmpty) {
+        partyId = await _findPartyIdByName(
+          txn,
+          table: isSaleLike ? 'customers' : 'suppliers',
+          name: party,
+        );
+      }
+      if (invCols.contains('party_id')) {
+        invoiceRow['party_id'] = partyId;
       }
 
       await txn.insert(
@@ -1581,6 +2752,28 @@ class DbHelper {
           for (final sn in lineSerials) {
             await txn.rawUpdate(
               "UPDATE item_serials SET status = 'مباع' WHERE LOWER(serial_no) = LOWER(?)",
+              [sn],
+            );
+          }
+        } else if (kind == 'sale_return') {
+          await txn.rawUpdate(
+            'UPDATE items SET qty = qty + ? WHERE barcode = ?',
+            [qty, barcode],
+          );
+          for (final sn in lineSerials) {
+            await txn.rawUpdate(
+              "UPDATE item_serials SET status = 'مرتجع' WHERE LOWER(serial_no) = LOWER(?)",
+              [sn],
+            );
+          }
+        } else if (kind == 'purchase_return') {
+          await txn.rawUpdate(
+            'UPDATE items SET qty = qty - ? WHERE barcode = ?',
+            [qty, barcode],
+          );
+          for (final sn in lineSerials) {
+            await txn.rawUpdate(
+              "UPDATE item_serials SET status = 'مرتجع' WHERE LOWER(serial_no) = LOWER(?)",
               [sn],
             );
           }
@@ -1634,6 +2827,73 @@ class DbHelper {
           'UPDATE accounts SET balance = balance + ? WHERE code = ?',
           [total, '4101'],
         );
+      } else if (kind == 'sale_return') {
+        final creditAcc = payment == 'آجل'
+            ? '1201'
+            : (payment == 'تحويل بنكي' ? '1102' : '1101');
+        await txn.insert('journal_entries', {
+          'entry_no': entryNo,
+          'date': date,
+          'ref_no': invoiceNo,
+          'account_code': '4101',
+          'debit': total,
+          'credit': 0.0,
+          'note': 'مرتجع مبيعات ($payment) - $party',
+        });
+        await txn.insert('journal_entries', {
+          'entry_no': entryNo,
+          'date': date,
+          'ref_no': invoiceNo,
+          'account_code': creditAcc,
+          'debit': 0.0,
+          'credit': total,
+          'note': 'عكس فاتورة مرتجع $invoiceNo',
+        });
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [total, creditAcc],
+        );
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [total, '4101'],
+        );
+      } else if (kind == 'purchase_return') {
+        final debitAcc = payment == 'آجل'
+            ? '2101'
+            : (payment == 'تحويل بنكي' ? '1102' : '1101');
+        await txn.insert('journal_entries', {
+          'entry_no': entryNo,
+          'date': date,
+          'ref_no': invoiceNo,
+          'account_code': debitAcc,
+          'debit': total,
+          'credit': 0.0,
+          'note': 'مرتجع مشتريات ($payment) - $party',
+        });
+        await txn.insert('journal_entries', {
+          'entry_no': entryNo,
+          'date': date,
+          'ref_no': invoiceNo,
+          'account_code': '5101',
+          'debit': 0.0,
+          'credit': total,
+          'note': 'تخفيض تكلفة مرتجع $invoiceNo',
+        });
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [total, '5101'],
+        );
+        if (debitAcc == '2101') {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+            [total, debitAcc],
+          );
+        } else {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+            [total, debitAcc],
+          );
+        }
       } else {
         final creditAcc = payment == 'آجل'
             ? '2101'
@@ -1672,41 +2932,361 @@ class DbHelper {
           );
         }
       }
+
+      if (payment == 'آجل' && partyId != null) {
+        if (isSaleLike) {
+          await _recalculateCustomerBalanceInternal(txn, partyId);
+        } else {
+          await _recalculateSupplierBalanceInternal(txn, partyId);
+        }
+      } else if (isReturn && payment == 'آجل' && partyId != null) {
+        if (isSaleLike) {
+          await _recalculateCustomerBalanceInternal(txn, partyId);
+        } else {
+          await _recalculateSupplierBalanceInternal(txn, partyId);
+        }
+      }
     });
   }
 
   // ---- السندات ----
-  Future<_JsonList> getVouchers() async {
+  Future<_JsonList> getVouchers({
+    String? partyType,
+    String? type,
+  }) async {
     final db = await database;
-    final rows = await db.query('vouchers', orderBy: 'rowid DESC');
+    final List<String> whereParts = [];
+    final List<Object?> whereArgs = [];
+
+    if (partyType != null && partyType.trim().isNotEmpty) {
+      whereParts.add('party_type = ?');
+      whereArgs.add(partyType.trim());
+    }
+    if (type != null && type.trim().isNotEmpty) {
+      whereParts.add('type = ?');
+      whereArgs.add(type.trim());
+    }
+
+    final rows = await db.query(
+      'vouchers',
+      where: whereParts.isEmpty ? null : whereParts.join(' AND '),
+      whereArgs: whereParts.isEmpty ? null : whereArgs,
+      orderBy: 'rowid DESC',
+    );
     return _toJsonList(rows);
+  }
+
+  Future<void> _reverseVoucherEffectInternal(
+    DatabaseExecutor txn,
+    _SqlRow oldVoucher,
+  ) async {
+    final voucherNo = '${oldVoucher['voucher_no'] ?? ''}'.trim();
+    final oldAmount = _toDouble(oldVoucher['amount']);
+    final oldIsReceipt = '${oldVoucher['type'] ?? ''}'.trim() == 'سند قبض';
+    final oldPm = '${oldVoucher['payment_method'] ?? 'نقدي'}'.trim();
+    final oldCashAcc = oldPm == 'تحويل بنكي' ? '1102' : '1101';
+    final oldPartyType = '${oldVoucher['party_type'] ?? ''}'.trim();
+
+    if (oldIsReceipt) {
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+        [oldAmount, oldCashAcc],
+      );
+      if (oldPartyType == 'customer') {
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [oldAmount, '1201'],
+        );
+      } else if (oldPartyType == 'supplier') {
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [oldAmount, '2101'],
+        );
+      }
+    } else {
+      await txn.rawUpdate(
+        'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+        [oldAmount, oldCashAcc],
+      );
+      if (oldPartyType == 'supplier') {
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+          [oldAmount, '2101'],
+        );
+      } else if (oldPartyType == 'customer') {
+        await txn.rawUpdate(
+          'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+          [oldAmount, '1201'],
+        );
+      }
+    }
+
+    if (voucherNo.isNotEmpty) {
+      await txn.delete(
+        'journal_entries',
+        where: 'ref_no = ?',
+        whereArgs: [voucherNo],
+      );
+    }
   }
 
   Future<void> insertVoucher(Map data) async {
     final db = await database;
+    final voucherNo = '${data['voucher_no'] ?? ''}'.trim();
     final amount = _toDouble(data['amount']);
-    final isReceipt = data['type'] == 'سند قبض';
+    final typeStr = '${data['type'] ?? 'سند قبض'}'.trim();
+    final isReceipt = typeStr == 'سند قبض';
+    final partyName = '${data['party_name'] ?? ''}'.trim();
+    final paymentMethod = '${data['payment_method'] ?? 'نقدي'}'.trim();
+    final cashAcc = paymentMethod == 'تحويل بنكي' ? '1102' : '1101';
+    final date = '${data['date'] ?? _formatDateTimeNow()}'.trim();
+    final note = '${data['note'] ?? ''}'.trim();
+
     await db.transaction((txn) async {
-      final voucherRow = _SqlRow.from(data);
+      final vCols = await _getTableColumns(txn, 'vouchers');
+      int? oldCustomerId;
+      int? oldSupplierId;
+
+      if (voucherNo.isNotEmpty) {
+        final existingRows = await txn.query(
+          'vouchers',
+          where: 'voucher_no = ?',
+          whereArgs: [voucherNo],
+          limit: 1,
+        );
+        if (existingRows.isNotEmpty) {
+          final oldRow = existingRows.first;
+          final oldPartyType = '${oldRow['party_type'] ?? ''}'.trim();
+          if (oldPartyType == 'customer') {
+            oldCustomerId = _toNullableInt(oldRow['party_id']);
+          } else if (oldPartyType == 'supplier') {
+            oldSupplierId = _toNullableInt(oldRow['party_id']);
+          }
+          await _reverseVoucherEffectInternal(txn, oldRow);
+        }
+      }
+
+      String partyType = '${data['party_type'] ?? ''}'.trim().toLowerCase();
+      int? partyId = _toNullableInt(data['party_id']);
+
+      if (partyType == 'customer') {
+        partyId ??= await _findPartyIdByName(
+          txn,
+          table: 'customers',
+          name: partyName,
+        );
+      } else if (partyType == 'supplier') {
+        partyId ??= await _findPartyIdByName(
+          txn,
+          table: 'suppliers',
+          name: partyName,
+        );
+      } else if (partyName.isNotEmpty) {
+        if (isReceipt) {
+          final cId = await _findPartyIdByName(
+            txn,
+            table: 'customers',
+            name: partyName,
+          );
+          if (cId != null) {
+            partyType = 'customer';
+            partyId = cId;
+          }
+        } else {
+          final sId = await _findPartyIdByName(
+            txn,
+            table: 'suppliers',
+            name: partyName,
+          );
+          if (sId != null) {
+            partyType = 'supplier';
+            partyId = sId;
+          }
+        }
+      }
+
+      final _SqlRow voucherRow = {};
+      for (final entry in data.entries) {
+        final key = '${entry.key}'.trim();
+        if (vCols.isEmpty || vCols.contains(key)) {
+          voucherRow[key] = entry.value;
+        }
+      }
       if ('${voucherRow['currency'] ?? ''}'.trim().isEmpty) {
         voucherRow['currency'] = await _resolveActiveCurrencyCode(txn);
       }
+      if (vCols.contains('party_id')) voucherRow['party_id'] = partyId;
+      if (vCols.contains('party_type')) voucherRow['party_type'] = partyType;
+      if (vCols.contains('payment_method')) {
+        voucherRow['payment_method'] = paymentMethod;
+      }
+      if (vCols.contains('note')) voucherRow['note'] = note;
 
       await txn.insert(
         'vouchers',
         voucherRow,
         conflictAlgorithm: ConflictAlgorithm.replace,
       );
+
       if (isReceipt) {
         await txn.rawUpdate(
           'UPDATE accounts SET balance = balance + ? WHERE code = ?',
-          [amount, '1101'],
+          [amount, cashAcc],
         );
       } else {
         await txn.rawUpdate(
           'UPDATE accounts SET balance = balance - ? WHERE code = ?',
-          [amount, '1101'],
+          [amount, cashAcc],
         );
+      }
+
+      final entryNo = 'JE-${DateTime.now().microsecondsSinceEpoch}';
+      final entryNote = note.isNotEmpty
+          ? '$typeStr - $partyName ($note)'
+          : '$typeStr - $partyName';
+
+      if (partyType == 'customer') {
+        if (isReceipt) {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+            [amount, '1201'],
+          );
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': cashAcc,
+            'debit': amount,
+            'credit': 0.0,
+            'note': entryNote,
+          });
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': '1201',
+            'debit': 0.0,
+            'credit': amount,
+            'note': entryNote,
+          });
+        } else {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+            [amount, '1201'],
+          );
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': '1201',
+            'debit': amount,
+            'credit': 0.0,
+            'note': entryNote,
+          });
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': cashAcc,
+            'debit': 0.0,
+            'credit': amount,
+            'note': entryNote,
+          });
+        }
+        if (partyId != null) {
+          await _recalculateCustomerBalanceInternal(txn, partyId);
+        }
+      } else if (partyType == 'supplier') {
+        if (!isReceipt) {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance - ? WHERE code = ?',
+            [amount, '2101'],
+          );
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': '2101',
+            'debit': amount,
+            'credit': 0.0,
+            'note': entryNote,
+          });
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': cashAcc,
+            'debit': 0.0,
+            'credit': amount,
+            'note': entryNote,
+          });
+        } else {
+          await txn.rawUpdate(
+            'UPDATE accounts SET balance = balance + ? WHERE code = ?',
+            [amount, '2101'],
+          );
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': cashAcc,
+            'debit': amount,
+            'credit': 0.0,
+            'note': entryNote,
+          });
+          await txn.insert('journal_entries', {
+            'entry_no': entryNo,
+            'date': date,
+            'ref_no': voucherNo,
+            'account_code': '2101',
+            'debit': 0.0,
+            'credit': amount,
+            'note': entryNote,
+          });
+        }
+        if (partyId != null) {
+          await _recalculateSupplierBalanceInternal(txn, partyId);
+        }
+      }
+
+      if (oldCustomerId != null &&
+          !(partyType == 'customer' && oldCustomerId == partyId)) {
+        await _recalculateCustomerBalanceInternal(txn, oldCustomerId);
+      }
+      if (oldSupplierId != null &&
+          !(partyType == 'supplier' && oldSupplierId == partyId)) {
+        await _recalculateSupplierBalanceInternal(txn, oldSupplierId);
+      }
+    });
+  }
+
+  Future<void> deleteVoucher(String voucherNo) async {
+    final db = await database;
+    final cleanNo = voucherNo.trim();
+    if (cleanNo.isEmpty) return;
+
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'vouchers',
+        where: 'voucher_no = ?',
+        whereArgs: [cleanNo],
+        limit: 1,
+      );
+      if (rows.isEmpty) return;
+
+      final oldRow = rows.first;
+      final partyType = '${oldRow['party_type'] ?? ''}'.trim();
+      final partyId = _toNullableInt(oldRow['party_id']);
+
+      await _reverseVoucherEffectInternal(txn, oldRow);
+      await txn.delete('vouchers', where: 'voucher_no = ?', whereArgs: [cleanNo]);
+
+      if (partyId != null) {
+        if (partyType == 'customer') {
+          await _recalculateCustomerBalanceInternal(txn, partyId);
+        } else if (partyType == 'supplier') {
+          await _recalculateSupplierBalanceInternal(txn, partyId);
+        }
       }
     });
   }
