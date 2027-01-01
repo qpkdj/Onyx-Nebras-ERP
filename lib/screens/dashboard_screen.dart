@@ -4,8 +4,10 @@ import '../database/db_helper.dart';
 import '../services/in_app_updater.dart';
 import '../widgets/financial_analytics_dashboard.dart';
 import 'accounts_screen.dart';
+import 'customers_screen.dart';
 import 'sales_screen.dart';
 import 'purchases_screen.dart';
+import 'suppliers_screen.dart';
 import 'inventory_screen.dart';
 import 'treasury_screen.dart';
 import 'reports_screen.dart';
@@ -20,12 +22,26 @@ Color _tint(Color color, double opacity) {
   return color.withAlpha(alpha);
 }
 
+enum _DashboardSection {
+  dashboard,
+  accounts,
+  customers,
+  sales,
+  purchases,
+  suppliers,
+  inventory,
+  treasury,
+  reports,
+  users,
+  settings,
+}
+
 class _NavItem {
-  final int index;
+  final _DashboardSection section;
   final String title;
   final IconData icon;
 
-  const _NavItem(this.index, this.title, this.icon);
+  const _NavItem(this.section, this.title, this.icon);
 }
 
 class DashboardScreen extends StatefulWidget {
@@ -52,34 +68,86 @@ class _DashboardScreenState extends State<DashboardScreen> {
     'SUPABASE_ANON_KEY',
   );
 
-  int _selectedIndex = 0;
+  _DashboardSection _selectedSection = _DashboardSection.dashboard;
   int _analyticsRefreshTick = 0;
   bool _checkingUpdate = false;
 
-  static const List<String> _sectionTitles = [
-    'الرئيسية › النظام المحاسبي',
-    'الحسابات العامة',
-    'المبيعات والفواتير',
-    'المشتريات والموردين',
-    'المخازن والمستودعات',
-    'الخزينة والبنوك',
-    'القوائم والتقارير المالية',
-    'إدارة المستخدمين',
-    'الإعدادات والنسخ الاحتياطي',
-  ];
+  static const Map<_DashboardSection, String> _sectionTitles = {
+    _DashboardSection.dashboard: 'الرئيسية › النظام المحاسبي',
+    _DashboardSection.accounts: 'الحسابات العامة',
+    _DashboardSection.customers: 'إدارة العملاء',
+    _DashboardSection.sales: 'المبيعات والفواتير',
+    _DashboardSection.purchases: 'المشتريات',
+    _DashboardSection.suppliers: 'إدارة الموردين',
+    _DashboardSection.inventory: 'المخازن والمستودعات',
+    _DashboardSection.treasury: 'الخزينة والبنوك',
+    _DashboardSection.reports: 'القوائم والتقارير المالية',
+    _DashboardSection.users: 'إدارة المستخدمين',
+    _DashboardSection.settings: 'الإعدادات والنسخ الاحتياطي',
+  };
 
   /// مفاتيح الصلاحيات المقابلة لكل تبويبة في جدول role_permissions
-  static const Map<int, String> _permissionKeys = {
-    0: 'dashboard',
-    1: 'accounts',
-    2: 'sales',
-    3: 'purchases',
-    4: 'inventory',
-    5: 'treasury',
-    6: 'reports',
-    7: 'users',
-    8: 'settings',
+  static const Map<_DashboardSection, String> _permissionKeys = {
+    _DashboardSection.dashboard: 'dashboard',
+    _DashboardSection.accounts: 'accounts',
+    _DashboardSection.customers: 'customers',
+    _DashboardSection.sales: 'sales',
+    _DashboardSection.purchases: 'purchases',
+    _DashboardSection.suppliers: 'suppliers',
+    _DashboardSection.inventory: 'inventory',
+    _DashboardSection.treasury: 'treasury',
+    _DashboardSection.reports: 'reports',
+    _DashboardSection.users: 'users',
+    _DashboardSection.settings: 'settings',
   };
+
+  /// مفاتيح بديلة مؤقتة لتوافق قواعد البيانات القديمة قبل حفظ صلاحيتي العملاء والموردين
+  static const Map<_DashboardSection, String> _legacyPermissionFallbacks = {
+    _DashboardSection.customers: 'sales',
+    _DashboardSection.suppliers: 'purchases',
+  };
+
+  static const List<_NavItem> _allNavItems = [
+    _NavItem(_DashboardSection.dashboard, 'الرئيسية', Icons.home_outlined),
+    _NavItem(
+      _DashboardSection.accounts,
+      'الحسابات العامة',
+      Icons.account_balance_wallet_outlined,
+    ),
+    _NavItem(_DashboardSection.customers, 'العملاء', Icons.groups_outlined),
+    _NavItem(_DashboardSection.sales, 'المبيعات', Icons.receipt_long_outlined),
+    _NavItem(
+      _DashboardSection.purchases,
+      'المشتريات',
+      Icons.shopping_cart_outlined,
+    ),
+    _NavItem(
+      _DashboardSection.suppliers,
+      'الموردين',
+      Icons.local_shipping_outlined,
+    ),
+    _NavItem(
+      _DashboardSection.inventory,
+      'المخازن والمستودعات',
+      Icons.inventory_2_outlined,
+    ),
+    _NavItem(
+      _DashboardSection.treasury,
+      'الخزينة والبنوك',
+      Icons.account_balance_outlined,
+    ),
+    _NavItem(
+      _DashboardSection.reports,
+      'القوائم والتقارير المالية',
+      Icons.analytics_outlined,
+    ),
+    _NavItem(
+      _DashboardSection.users,
+      'إدارة المستخدمين',
+      Icons.people_outline_rounded,
+    ),
+    _NavItem(_DashboardSection.settings, 'الإعدادات', Icons.settings_outlined),
+  ];
 
   @override
   void initState() {
@@ -132,9 +200,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
     }
   }
 
+  bool _isTruthyPermission(Object? val) {
+    return val == true || '$val' == '1' || '$val'.toLowerCase() == 'true';
+  }
+
   /// التحقق الصارم من صلاحية المستخدم للقسم (الافتراضي: منع لغير المدير العام)
-  bool _hasPermission(int index) {
-    if (index == 0) return true; // الرئيسية متاحة دائماً
+  bool _hasPermission(_DashboardSection section) {
+    if (section == _DashboardSection.dashboard) return true;
 
     final role = '${widget.currentUser['role'] ?? ''}'.trim().toLowerCase();
     final uname = '${widget.currentUser['username'] ?? ''}'.trim().toLowerCase();
@@ -148,13 +220,19 @@ class _DashboardScreenState extends State<DashboardScreen> {
       return false;
     }
 
-    final key = _permissionKeys[index];
-    if (key == null || !rawPerms.containsKey(key)) return false;
+    final key = _permissionKeys[section];
+    if (key == null) return false;
 
-    final val = rawPerms[key];
-    return val == true ||
-        '$val' == '1' ||
-        '$val'.toLowerCase() == 'true';
+    if (rawPerms.containsKey(key)) {
+      return _isTruthyPermission(rawPerms[key]);
+    }
+
+    final fallbackKey = _legacyPermissionFallbacks[section];
+    if (fallbackKey != null && rawPerms.containsKey(fallbackKey)) {
+      return _isTruthyPermission(rawPerms[fallbackKey]);
+    }
+
+    return false;
   }
 
   Future<void> _toggleThemeMode() async {
@@ -178,10 +256,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   String _currentSectionTitle() {
-    if (_selectedIndex >= 0 && _selectedIndex < _sectionTitles.length) {
-      return _sectionTitles[_selectedIndex];
-    }
-    return _sectionTitles.first;
+    return _sectionTitles[_selectedSection] ??
+        _sectionTitles[_DashboardSection.dashboard]!;
   }
 
   @override
@@ -190,6 +266,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final width = MediaQuery.sizeOf(context).width;
     final isWide = width >= 950;
     final bgColor = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final isFullHeightView = _selectedSection == _DashboardSection.inventory &&
+        _hasPermission(_selectedSection);
 
     return Directionality(
       textDirection: TextDirection.rtl,
@@ -211,10 +289,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   children: [
                     _buildTopBar(isDark, isWide, width),
                     Expanded(
-                      child: SingleChildScrollView(
-                        padding: EdgeInsets.all(isWide ? 20 : 12),
-                        child: _buildCurrentView(isDark, isWide),
-                      ),
+                      child: isFullHeightView
+                          ? _buildCurrentView(isDark, isWide)
+                          : SingleChildScrollView(
+                              padding: EdgeInsets.all(isWide ? 20 : 12),
+                              child: _buildCurrentView(isDark, isWide),
+                            ),
                     ),
                   ],
                 ),
@@ -230,20 +310,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final userName = '${widget.currentUser['username'] ?? 'admin'}';
     final userRole = '${widget.currentUser['role'] ?? 'المدير المالي'}';
 
-    const allNavItems = [
-      _NavItem(0, 'الرئيسية', Icons.home_outlined),
-      _NavItem(1, 'الحسابات العامة', Icons.account_balance_wallet_outlined),
-      _NavItem(2, 'المبيعات والفواتير', Icons.receipt_long_outlined),
-      _NavItem(3, 'المشتريات والموردين', Icons.shopping_cart_outlined),
-      _NavItem(4, 'المخازن والمستودعات', Icons.inventory_2_outlined),
-      _NavItem(5, 'الخزينة والبنوك', Icons.account_balance_outlined),
-      _NavItem(6, 'القوائم والتقارير المالية', Icons.analytics_outlined),
-      _NavItem(7, 'إدارة المستخدمين', Icons.people_outline_rounded),
-      _NavItem(8, 'الإعدادات', Icons.settings_outlined),
-    ];
-
     final navItems =
-        allNavItems.where((item) => _hasPermission(item.index)).toList();
+        _allNavItems.where((item) => _hasPermission(item.section)).toList();
 
     return Container(
       decoration: const BoxDecoration(gradient: _sidebarGradient),
@@ -302,7 +370,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 children: navItems
                     .map(
                       (item) => _navTile(
-                        item.index,
+                        item.section,
                         item.title,
                         item.icon,
                         isWide,
@@ -377,16 +445,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _navTile(int index, String title, IconData icon, bool isWide) {
-    final active = _selectedIndex == index;
+  Widget _navTile(
+    _DashboardSection section,
+    String title,
+    IconData icon,
+    bool isWide,
+  ) {
+    final active = _selectedSection == section;
     return Container(
       margin: const EdgeInsets.only(bottom: 4),
       child: InkWell(
         borderRadius: BorderRadius.circular(12),
         onTap: () {
           setState(() {
-            _selectedIndex = index;
-            if (index == 0) _analyticsRefreshTick++;
+            _selectedSection = section;
+            if (section == _DashboardSection.dashboard) {
+              _analyticsRefreshTick++;
+            }
           });
           if (!isWide && Navigator.of(context).canPop()) {
             Navigator.of(context).pop();
@@ -475,7 +550,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ],
             ),
           ),
-          if (_selectedIndex == 0)
+          if (_selectedSection == _DashboardSection.dashboard)
             IconButton(
               tooltip: 'تحديث الإحصائيات',
               onPressed: _refreshAnalytics,
@@ -487,9 +562,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
             ),
           IconButton(
             tooltip: 'فحص التحديثات',
-            visualDensity: isWide
-                ? VisualDensity.standard
-                : VisualDensity.compact,
+            visualDensity:
+                isWide ? VisualDensity.standard : VisualDensity.compact,
             onPressed: _checkingUpdate
                 ? null
                 : () => _checkForUpdates(manual: true),
@@ -542,7 +616,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   Widget _buildCurrentView(bool isDark, bool isWide) {
     final currentTitle = _currentSectionTitle();
 
-    if (!_hasPermission(_selectedIndex)) {
+    if (!_hasPermission(_selectedSection)) {
       return Container(
         width: double.infinity,
         padding: EdgeInsets.all(isWide ? 40 : 28),
@@ -579,80 +653,61 @@ class _DashboardScreenState extends State<DashboardScreen> {
       );
     }
 
-    switch (_selectedIndex) {
-      case 0:
+    switch (_selectedSection) {
+      case _DashboardSection.dashboard:
         return FinancialAnalyticsDashboard(
           key: ValueKey<int>(_analyticsRefreshTick),
-          onNewInvoice: _hasPermission(2)
-              ? () => setState(() => _selectedIndex = 2)
+          onNewInvoice: _hasPermission(_DashboardSection.sales)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.sales,
+                  )
               : null,
-          onNewReceiptVoucher: _hasPermission(5)
-              ? () => setState(() => _selectedIndex = 5)
+          onNewReceiptVoucher: _hasPermission(_DashboardSection.treasury)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.treasury,
+                  )
               : null,
-          onNewPaymentVoucher: _hasPermission(5)
-              ? () => setState(() => _selectedIndex = 5)
+          onNewPaymentVoucher: _hasPermission(_DashboardSection.treasury)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.treasury,
+                  )
               : null,
-          onOpenBalanceSheet: _hasPermission(6)
-              ? () => setState(() => _selectedIndex = 6)
+          onOpenBalanceSheet: _hasPermission(_DashboardSection.reports)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.reports,
+                  )
               : null,
-          onOpenProfitLoss: _hasPermission(6)
-              ? () => setState(() => _selectedIndex = 6)
+          onOpenProfitLoss: _hasPermission(_DashboardSection.reports)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.reports,
+                  )
               : null,
-          onOpenCashFlow: _hasPermission(5)
-              ? () => setState(() => _selectedIndex = 5)
+          onOpenCashFlow: _hasPermission(_DashboardSection.treasury)
+              ? () => setState(
+                    () => _selectedSection = _DashboardSection.treasury,
+                  )
               : null,
         );
-      case 1:
+      case _DashboardSection.accounts:
         return const AccountsScreen();
-      case 2:
+      case _DashboardSection.customers:
+        return const CustomersScreen();
+      case _DashboardSection.sales:
         return const SalesScreen();
-      case 3:
+      case _DashboardSection.purchases:
         return const PurchasesScreen();
-      case 4:
+      case _DashboardSection.suppliers:
+        return const SuppliersScreen();
+      case _DashboardSection.inventory:
         return const InventoryScreen();
-      case 5:
+      case _DashboardSection.treasury:
         return const TreasuryScreen();
-      case 6:
+      case _DashboardSection.reports:
         return const ReportsScreen();
-      case 7:
+      case _DashboardSection.users:
         return UsersScreen(currentUser: widget.currentUser);
-      case 8:
+      case _DashboardSection.settings:
         return SettingsScreen();
-      default:
-        return Container(
-          width: double.infinity,
-          padding: EdgeInsets.all(isWide ? 40 : 28),
-          decoration: AppTheme.cardDecoration(dark: isDark),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                Icons.construction_rounded,
-                size: 44,
-                color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
-              ),
-              const SizedBox(height: 12),
-              Text(
-                'قسم $currentTitle',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 16.5,
-                  fontWeight: FontWeight.bold,
-                  color: isDark ? AppTheme.darkTextPrimary : AppTheme.textDark,
-                ),
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'جاهز للبرمجة والربط بقاعدة البيانات SQLite',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  color: isDark ? AppTheme.darkTextMuted : AppTheme.textMuted,
-                ),
-              ),
-            ],
-          ),
-        );
     }
   }
 }
