@@ -257,9 +257,11 @@ jobs:
 
           text = manifest.read_text(encoding="utf-8")
 
-          # 1) إضافة الأذونات المطلوبة (التحديث التلقائي + الكاميرا + الفلاش + الاهتزاز + التخزين)
+          # 1) إضافة الأذونات المطلوبة (التحديث التلقائي + الشبكة + الكاميرا + الفلاش + الاهتزاز + التخزين)
           permissions = [
               "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
+              "android.permission.ACCESS_WIFI_STATE",
               "android.permission.REQUEST_INSTALL_PACKAGES",
               "android.permission.CAMERA",
               "android.permission.FLASHLIGHT",
@@ -1059,7 +1061,7 @@ jobs:
           grep -niE "scanner|barcode|qr|camera|mlkit|permission" pubspec.yaml || true
           if [ -f "pubspec.lock" ]; then
             echo "=== pubspec.lock (resolved versions) ==="
-            grep -niEA 4 "^  (mobile_scanner|qr_code_scanner|simple_barcode_scanner|flutter_barcode_scanner|google_mlkit_barcode_scanning|camera|permission_handler):" pubspec.lock || true
+            grep -niEA 4 "^  (mobile_scanner|qr_flutter|qr_code_scanner|simple_barcode_scanner|flutter_barcode_scanner|google_mlkit_barcode_scanning|camera|permission_handler):" pubspec.lock || true
           fi
 
       - name: Flutter analyze (report only)
