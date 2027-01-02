@@ -12,6 +12,7 @@ import 'package:sqflite/sqflite.dart' show DatabaseExecutor;
 import '../database/db_helper.dart';
 import '../services/currency_service.dart';
 import '../theme/app_theme.dart';
+import '../widgets/device_pairing_card.dart';
 
 typedef _JsonMap = Map<String, dynamic>;
 typedef _StringMap = Map<String, String>;
@@ -25,7 +26,14 @@ Color _tint(Color color, double opacity) {
 }
 
 class SettingsScreen extends StatefulWidget {
-  const SettingsScreen({super.key});
+  final String? supabaseUrl;
+  final String? supabaseAnonKey;
+
+  const SettingsScreen({
+    super.key,
+    this.supabaseUrl,
+    this.supabaseAnonKey,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -42,15 +50,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _printCopiesCtrl = TextEditingController(text: '1');
   final _backupNoteCtrl = TextEditingController();
 
+  static const String _appVersion = String.fromEnvironment(
+    'APP_VERSION',
+    defaultValue: '1.0.0',
+  );
+  static const String _appBuildNumber = String.fromEnvironment(
+    'APP_BUILD_NUMBER',
+    defaultValue: '',
+  );
+
   static pw.Font? _pdfRegularFont;
   static pw.Font? _pdfBoldFont;
   static bool _pdfFontsChecked = false;
   static final RegExp _arabicRegex = RegExp(r'[\u0600-\u06FF]');
 
-  int _activeTab = 0; // 0: المنشأة، 1: المظهر والطباعة، 2: النسخ الاحتياطي، 3: قاعدة البيانات
+  int _activeTab = 0; // 0: المنشأة، 1: المظهر والطباعة، 2: النسخ الاحتياطي، 3: قاعدة البيانات، 4: الربط الخارجي
   bool _loading = true;
   bool _saving = false;
   bool _busyDb = false;
+  bool _restoredPendingRestart = false;
 
   String _currency = 'YER';
   String _paperSize = '80mm';
@@ -76,6 +94,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'items',
     'invoices',
     'invoice_items',
+    'purchase_invoices',
+    'purchase_items',
+    'customers',
+    'suppliers',
     'erp_users',
     'warehouses',
     'stock_adjustments',
@@ -84,7 +106,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
     'treasury_vouchers',
     'treasury_checks',
     'treasury_closures',
+    'app_settings',
+    'backup_history',
+    'paired_devices',
   ];
+
+  String get _versionDisplay {
+    final build = _appBuildNumber.trim();
+    return build.isEmpty ? _appVersion : '$_appVersion+$build';
+  }
 
   @override
   void initState() {
@@ -186,6 +216,22 @@ class _SettingsScreenState extends State<SettingsScreen> {
     return bytes[15] == 0;
   }
 
+  void _closeAppForRestart() {
+    if (Platform.isAndroid) {
+      SystemNavigator.pop();
+    } else if (Platform.isIOS) {
+      _showSnack('أغلق التطبيق من مبدّل التطبيقات وأعد فتحه الآن.');
+    } else {
+      exit(0);
+    }
+  }
+
+  bool _guardNotRestored() {
+    if (!_restoredPendingRestart) return true;
+    _showSnack('تم استبدال قاعدة البيانات — أغلق التطبيق وأعد فتحه أولاً.', isError: true);
+    return false;
+  }
+
   String _tableLabel(String tableName) {
     switch (tableName) {
       case 'items':
@@ -194,6 +240,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return 'الفواتير';
       case 'invoice_items':
         return 'بنود الفواتير';
+      case 'purchase_invoices':
+        return 'فواتير المشتريات';
+      case 'purchase_items':
+        return 'بنود المشتريات';
+      case 'customers':
+        return 'العملاء';
+      case 'suppliers':
+        return 'الموردون';
       case 'erp_users':
         return 'المستخدمون';
       case 'warehouses':
@@ -210,6 +264,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return 'الشيكات';
       case 'treasury_closures':
         return 'إقفالات الصندوق';
+      case 'app_settings':
+        return 'إعدادات النظام';
+      case 'backup_history':
+        return 'سجل النسخ الاحتياطي';
+      case 'paired_devices':
+        return 'الأجهزة المقترنة';
       default:
         return tableName;
     }
@@ -367,6 +427,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _loadAll() async {
+    if (_restoredPendingRestart) return;
     try {
       final db = await DbHelper.instance.database;
       await _ensureSettingsTables(db);
@@ -432,6 +493,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _saveSettings() async {
+    if (!_guardNotRestored()) return;
+
     final taxRate = double.tryParse(_taxRateCtrl.text.trim());
     if (taxRate == null || taxRate < 0 || taxRate > 100) {
       _showSnack('أدخل نسبة ضريبة صحيحة بين 0 و 100', isError: true);
@@ -512,6 +575,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   /// تحديث وحفظ العملة فوراً مثل الوضع الداكن بمجرد تغيير القائمة
   Future<void> _changeCurrencyImmediate(String nextCurrency) async {
+    if (!_guardNotRestored()) return;
     final normalized = CurrencyService.normalizeCode(nextCurrency);
     setState(() => _currency = normalized);
     await CurrencyService.instance.setCurrency(normalized);
@@ -521,11 +585,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     setState(() => _isDarkMode = nextDark);
     AppTheme.themeModeNotifier.value = nextDark ? ThemeMode.dark : ThemeMode.light;
     try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('${_prefPrefix}dark_mode', nextDark ? '1' : '0');
+    } catch (_) {}
+    if (_restoredPendingRestart) return;
+    try {
       await DbHelper.instance.saveSettingsMap({'dark_mode': nextDark ? '1' : '0'});
     } catch (_) {}
     try {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setString('${_prefPrefix}dark_mode', nextDark ? '1' : '0');
       final db = await DbHelper.instance.database;
       await _ensureSettingsTables(db);
       await db.rawInsert(
@@ -565,6 +632,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _createBackup() async {
+    if (!_guardNotRestored()) return;
     setState(() => _busyDb = true);
     try {
       final path = await _createBackupInternal(note: _backupNoteCtrl.text);
@@ -609,6 +677,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _restoreFromPath(String backupPath, String label) async {
+    if (!_guardNotRestored()) return;
     final srcFile = File(backupPath);
     if (!await srcFile.exists()) {
       _showSnack('ملف النسخة المحددة غير موجود', isError: true);
@@ -677,31 +746,38 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await srcFile.copy(targetPath);
 
       if (!mounted) return;
-      setState(() => _busyDb = false);
+      setState(() {
+        _busyDb = false;
+        _restoredPendingRestart = true;
+      });
       await showDialog<void>(
         context: context,
         barrierDismissible: false,
-        builder: (ctx) => Directionality(
-          textDirection: TextDirection.rtl,
-          child: AlertDialog(
-            title: const Text('تمت الاستعادة بنجاح'),
-            content: const Text(
-              'تم استبدال قاعدة البيانات بالنسخة المحددة بنجاح. أغلق التطبيق وأعد فتحه الآن لتحميل البيانات المستعادة بأمان.',
-            ),
-            actions: [
-              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: const Text('لاحقاً')),
-              ElevatedButton(
-                style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-                onPressed: () {
-                  if (Platform.isAndroid) {
-                    SystemNavigator.pop();
-                  } else {
-                    exit(0);
-                  }
-                },
-                child: const Text('إغلاق التطبيق الآن'),
+        builder: (ctx) => PopScope(
+          canPop: false,
+          child: Directionality(
+            textDirection: TextDirection.rtl,
+            child: AlertDialog(
+              title: const Text('تمت الاستعادة بنجاح'),
+              content: const Text(
+                'تم استبدال قاعدة البيانات بالنسخة المحددة وإغلاق الاتصال السابق لحماية البيانات. يجب إغلاق التطبيق وإعادة فتحه الآن لتحميل البيانات المستعادة بأمان.',
               ),
-            ],
+              actions: [
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
+                  onPressed: () {
+                    if (Platform.isIOS) {
+                      Navigator.of(ctx).pop();
+                    } else {
+                      _closeAppForRestart();
+                    }
+                  },
+                  child: Text(
+                    Platform.isIOS ? 'حسناً (أغلق التطبيق يدوياً)' : 'إغلاق التطبيق الآن',
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       );
@@ -714,6 +790,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _pickAndRestoreBackup() async {
+    if (!_guardNotRestored()) return;
     try {
       final result = await FilePicker.platform.pickFiles(type: FileType.any);
       if (result == null || result.files.isEmpty) return;
@@ -729,6 +806,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _deleteBackup(_JsonMap backup) async {
+    if (!_guardNotRestored()) return;
     final name = '${backup['file_name'] ?? ''}';
     final pathStr = '${backup['file_path'] ?? ''}';
     final confirmed = await showDialog<bool>(
@@ -769,6 +847,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _checkDbIntegrity() async {
+    if (!_guardNotRestored()) return;
     setState(() => _busyDb = true);
     try {
       final db = await DbHelper.instance.database;
@@ -796,6 +875,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _optimizeDatabase() async {
+    if (!_guardNotRestored()) return;
     setState(() => _busyDb = true);
     try {
       final db = await DbHelper.instance.database;
@@ -850,7 +930,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
               pw.Text('Label Preset: $_labelSize   |   Copies: ${_printCopiesCtrl.text}', style: const pw.TextStyle(fontSize: 8)),
               if (_showBarcode) ...[
                 pw.SizedBox(height: 8),
-                pw.BarcodeWidget(barcode: pw.Barcode.code128(), data: 'ONYX-TEST-2026', width: _paperSize == '58mm' ? 110 : 145, height: 32, drawText: false),
+                pw.BarcodeWidget(
+                  barcode: pw.Barcode.code128(),
+                  data: 'ONYX-TEST-${DateTime.now().year}',
+                  width: _paperSize == '58mm' ? 110 : 145,
+                  height: 32,
+                  drawText: false,
+                ),
               ],
               pw.Divider(),
               pw.Text(footer, textDirection: _textDir(footer, hasArabicFont: hasArabicFont), style: const pw.TextStyle(fontSize: 8.5)),
@@ -891,7 +977,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           build: (pw.Context ctx) => [
             pw.Text('ONYX NEBRAS ERP - System Diagnostics Report', style: pw.TextStyle(fontSize: 15, fontWeight: pw.FontWeight.bold)),
             pw.SizedBox(height: 4),
-            pw.Text('Generated: ${_formatNow()}   |   DB Size: ${_formatBytes(_dbSizeBytes)}   |   Backups: ${_backups.length}', style: const pw.TextStyle(fontSize: 9.5)),
+            pw.Text('Version: $_versionDisplay   |   Generated: ${_formatNow()}   |   DB Size: ${_formatBytes(_dbSizeBytes)}   |   Backups: ${_backups.length}', style: const pw.TextStyle(fontSize: 9.5)),
             pw.SizedBox(height: 4),
             pw.Text('Integrity: $integrityText', textDirection: _textDir(integrityText, hasArabicFont: hasArabicFont), style: const pw.TextStyle(fontSize: 9.5)),
             pw.SizedBox(height: 4),
@@ -946,6 +1032,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
           children: [
+            if (_restoredPendingRestart)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 12),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: _tint(AppTheme.dangerRed, isDark ? 0.22 : 0.12),
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: AppTheme.dangerRed),
+                ),
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      'تم استبدال قاعدة البيانات بنجاح — أغلق التطبيق وأعد فتحه فوراً قبل أي عملية.',
+                      style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.bold, color: titleColor),
+                    ),
+                    ElevatedButton.icon(
+                      style: ElevatedButton.styleFrom(backgroundColor: AppTheme.dangerRed, foregroundColor: Colors.white),
+                      onPressed: _closeAppForRestart,
+                      icon: const Icon(Icons.power_settings_new_rounded, size: 17),
+                      label: const Text('إغلاق التطبيق الآن'),
+                    ),
+                  ],
+                ),
+              ),
             _buildHeader(isDark, isWide, titleColor, mutedColor),
             const SizedBox(height: 12),
             GridView.count(
@@ -971,8 +1086,25 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _buildAppearancePrintTab(isDark, isWide, titleColor, mutedColor, borderColor)
             else if (_activeTab == 2)
               _buildBackupTab(isDark, isWide, titleColor, mutedColor, borderColor)
+            else if (_activeTab == 3)
+              _buildDatabaseTab(isDark, isWide, titleColor, mutedColor, borderColor)
+            else if (_restoredPendingRestart)
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.all(24),
+                decoration: AppTheme.cardDecoration(dark: isDark),
+                child: Text(
+                  'أعد تشغيل التطبيق أولاً لتفعيل إعدادات الربط والمزامنة على قاعدة البيانات المستعادة.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: titleColor),
+                ),
+              )
             else
-              _buildDatabaseTab(isDark, isWide, titleColor, mutedColor, borderColor),
+              DevicePairingCard(
+                companyName: _companyNameCtrl.text.trim(),
+                supabaseUrl: widget.supabaseUrl,
+                supabaseAnonKey: widget.supabaseAnonKey,
+              ),
           ],
         );
       },
@@ -980,6 +1112,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _buildHeader(bool isDark, bool isWide, Color titleColor, Color mutedColor) {
+    final disabled = _busyDb || _restoredPendingRestart;
     return Container(
       width: double.infinity,
       padding: EdgeInsets.all(isWide ? 18 : 14),
@@ -995,17 +1128,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
             children: [
               Text('الإعدادات والنسخ الاحتياطي', style: TextStyle(fontSize: isWide ? 18 : 15.5, fontWeight: FontWeight.w800, color: titleColor)),
               const SizedBox(height: 2),
-              Text('بيانات المنشأة • الطباعة الحرارية • النسخ والاستعادة • صيانة SQLite', style: TextStyle(fontSize: 11.5, color: mutedColor)),
+              Text('بيانات المنشأة • الطباعة الحرارية • النسخ والاستعادة • صيانة SQLite • الربط الخارجي', style: TextStyle(fontSize: 11.5, color: mutedColor)),
             ],
           ),
           Wrap(
             spacing: 8,
             runSpacing: 8,
             children: [
-              OutlinedButton.icon(onPressed: _busyDb ? null : _loadAll, icon: const Icon(Icons.refresh_rounded, size: 17), label: const Text('تحديث')),
+              OutlinedButton.icon(onPressed: disabled ? null : _loadAll, icon: const Icon(Icons.refresh_rounded, size: 17), label: const Text('تحديث')),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white),
-                onPressed: _saving ? null : _saveSettings,
+                onPressed: (_saving || _restoredPendingRestart) ? null : _saveSettings,
                 icon: _saving
                     ? const SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
                     : const Icon(Icons.save_rounded, size: 18),
@@ -1031,6 +1164,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           _tabChip(1, 'المظهر والطباعة', Icons.print_outlined, mutedColor),
           _tabChip(2, 'النسخ الاحتياطي (${_backups.length})', Icons.backup_outlined, mutedColor),
           _tabChip(3, 'قاعدة البيانات والنظام', Icons.storage_outlined, mutedColor),
+          _tabChip(4, 'الربط الخارجي (QR / سحابي)', Icons.wifi_tethering_rounded, mutedColor),
         ],
       ),
     );
@@ -1246,6 +1380,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildBackupTab(bool isDark, bool isWide, Color titleColor, Color mutedColor, Color borderColor) {
     final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final disabled = _busyDb || _restoredPendingRestart;
     return Container(
       width: double.infinity,
       padding: EdgeInsets.all(isWide ? 20 : 14),
@@ -1265,14 +1400,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 const SizedBox(width: 10),
                 ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white, padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15)),
-                  onPressed: _busyDb ? null : _createBackup,
+                  onPressed: disabled ? null : _createBackup,
                   icon: const Icon(Icons.backup_rounded, size: 18),
                   label: Text(_busyDb ? 'جارٍ التنفيذ...' : 'إنشاء نسخة الآن', style: const TextStyle(fontWeight: FontWeight.bold)),
                 ),
                 const SizedBox(width: 8),
                 OutlinedButton.icon(
                   style: OutlinedButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 15)),
-                  onPressed: _busyDb ? null : _pickAndRestoreBackup,
+                  onPressed: disabled ? null : _pickAndRestoreBackup,
                   icon: const Icon(Icons.folder_open_rounded, size: 18),
                   label: const Text('استعادة من ملف'),
                 ),
@@ -1285,8 +1420,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
               spacing: 8,
               runSpacing: 8,
               children: [
-                ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white), onPressed: _busyDb ? null : _createBackup, icon: const Icon(Icons.backup_rounded, size: 18), label: Text(_busyDb ? 'جارٍ التنفيذ...' : 'إنشاء نسخة الآن')),
-                OutlinedButton.icon(onPressed: _busyDb ? null : _pickAndRestoreBackup, icon: const Icon(Icons.folder_open_rounded, size: 18), label: const Text('استعادة من ملف')),
+                ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white), onPressed: disabled ? null : _createBackup, icon: const Icon(Icons.backup_rounded, size: 18), label: Text(_busyDb ? 'جارٍ التنفيذ...' : 'إنشاء نسخة الآن')),
+                OutlinedButton.icon(onPressed: disabled ? null : _pickAndRestoreBackup, icon: const Icon(Icons.folder_open_rounded, size: 18), label: const Text('استعادة من ملف')),
               ],
             ),
           ],
@@ -1343,9 +1478,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                       if (exists) ...[
                         IconButton(tooltip: 'تصدير نسخة إلى ملف آخر', onPressed: _busyDb ? null : () => _exportBackupFile(bk), icon: Icon(Icons.download_rounded, size: 20, color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal)),
-                        IconButton(tooltip: 'استعادة هذه النسخة', onPressed: _busyDb ? null : () => _restoreFromPath(pathStr, name), icon: const Icon(Icons.restore_rounded, size: 20, color: AppTheme.successGreen)),
+                        IconButton(tooltip: 'استعادة هذه النسخة', onPressed: disabled ? null : () => _restoreFromPath(pathStr, name), icon: const Icon(Icons.restore_rounded, size: 20, color: AppTheme.successGreen)),
                       ],
-                      IconButton(tooltip: 'حذف النسخة', onPressed: _busyDb ? null : () => _deleteBackup(bk), icon: const Icon(Icons.delete_outline_rounded, size: 20, color: AppTheme.dangerRed)),
+                      IconButton(tooltip: 'حذف النسخة', onPressed: disabled ? null : () => _deleteBackup(bk), icon: const Icon(Icons.delete_outline_rounded, size: 20, color: AppTheme.dangerRed)),
                     ],
                   ),
                 );
@@ -1358,6 +1493,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Widget _buildDatabaseTab(bool isDark, bool isWide, Color titleColor, Color mutedColor, Color borderColor) {
     final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
+    final disabled = _busyDb || _restoredPendingRestart;
     final countEntries = _tableCounts.entries.toList();
     return Container(
       width: double.infinity,
@@ -1396,8 +1532,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
             spacing: 8,
             runSpacing: 8,
             children: [
-              ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white), onPressed: _busyDb ? null : _checkDbIntegrity, icon: const Icon(Icons.verified_outlined, size: 18), label: const Text('فحص سلامة SQLite')),
-              OutlinedButton.icon(onPressed: _busyDb ? null : _optimizeDatabase, icon: const Icon(Icons.cleaning_services_outlined, size: 18), label: const Text('ضغط وتحسين (VACUUM)')),
+              ElevatedButton.icon(style: ElevatedButton.styleFrom(backgroundColor: AppTheme.primaryTeal, foregroundColor: Colors.white), onPressed: disabled ? null : _checkDbIntegrity, icon: const Icon(Icons.verified_outlined, size: 18), label: const Text('فحص سلامة SQLite')),
+              OutlinedButton.icon(onPressed: disabled ? null : _optimizeDatabase, icon: const Icon(Icons.cleaning_services_outlined, size: 18), label: const Text('ضغط وتحسين (VACUUM)')),
               OutlinedButton.icon(onPressed: _exportDiagnosticsPdf, icon: const Icon(Icons.picture_as_pdf_rounded, size: 18), label: const Text('تقرير تشخيصي PDF')),
             ],
           ),
@@ -1437,7 +1573,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               children: [
                 const Icon(Icons.info_outline_rounded, color: AppTheme.primaryTeal),
                 const SizedBox(width: 10),
-                Expanded(child: Text('أونكس نبراس ERP  •  الإصدار 1.0.0  •  وضع العمل بدون إنترنت (Offline-First • SQLite)  •  تطوير نبراس SofT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: titleColor))),
+                Expanded(child: Text('أونكس نبراس ERP  •  الإصدار $_versionDisplay  •  وضع العمل بدون إنترنت (Offline-First • SQLite)  •  تطوير نبراس SofT', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: titleColor))),
               ],
             ),
           ),
