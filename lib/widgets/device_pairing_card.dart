@@ -1,163 +1,552 @@
-import 'dart:async';
-import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:mobile_scanner/mobile_scanner.dart';
-import 'package:qr_flutter/qr_flutter.dart';
-import '../screens/owner_monitor_screen.dart';
-import '../services/device_sync_service.dart';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
+
+import '../services/currency_service.dart';
+import '../services/owner_sync_service.dart';
 import '../theme/app_theme.dart';
 
+Color _tint(Color color, double opacity) {
+  final alpha = (opacity * 255).round().clamp(0, 255);
+  return color.withAlpha(alpha);
+}
+
 class DevicePairingCard extends StatefulWidget {
-  const DevicePairingCard({super.key});
+  final String companyName;
+  final String? supabaseUrl;
+  final String? supabaseAnonKey;
+
+  const DevicePairingCard({
+    super.key,
+    this.companyName = '',
+    this.supabaseUrl,
+    this.supabaseAnonKey,
+  });
 
   @override
   State<DevicePairingCard> createState() => _DevicePairingCardState();
 }
 
 class _DevicePairingCardState extends State<DevicePairingCard> {
-  DeviceSyncStatus? _status;
-  List> _devices = [];
+  static const List<int> _intervalOptions = [1, 3, 5, 10, 15, 30, 60];
+  static const String _envSupabaseUrl = String.fromEnvironment('SUPABASE_URL');
+  static const String _envSupabaseAnonKey = String.fromEnvironment(
+    'SUPABASE_ANON_KEY',
+  );
+
+  final _viewerPayloadCtrl = TextEditingController();
+  final _deviceLabelCtrl = TextEditingController();
+
+  OwnerSyncConfig _config = const OwnerSyncConfig();
+  OwnerJsonList _pairedDevices = [];
   bool _loading = true;
   bool _busy = false;
-  String? _message;
+  bool _showFullToken = false;
+
+  String _lastQrPayload = '';
+  Uint8List? _qrPngBytes;
+  bool _renderingQr = false;
+  String _qrError = '';
+
+  String get _cleanUrl {
+    final passed = (widget.supabaseUrl ?? '').trim();
+    return passed.isNotEmpty ? passed : _envSupabaseUrl.trim();
+  }
+
+  String get _cleanAnonKey {
+    final passed = (widget.supabaseAnonKey ?? '').trim();
+    return passed.isNotEmpty ? passed : _envSupabaseAnonKey.trim();
+  }
+
+  bool get _hasSupabaseConfig => _cleanUrl.isNotEmpty && _cleanAnonKey.isNotEmpty;
 
   @override
   void initState() {
     super.initState();
-    _reload();
+    _loadState();
   }
 
-  Future<void> _reload({bool fetchDevices = true}) async {
+  @override
+  void didUpdateWidget(covariant DevicePairingCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.companyName != widget.companyName &&
+        _config.isHost &&
+        _config.isConfigured) {
+      _refreshQrPreview(_config);
+    }
+  }
+
+  @override
+  void dispose() {
+    _viewerPayloadCtrl.dispose();
+    _deviceLabelCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _loadState() async {
     try {
-      final status = await DeviceSyncService.instance.getStatus();
-      List> devices = [];
-      if (fetchDevices && status.paired && status.configured) {
-        try {
-          devices = await DeviceSyncService.instance.listPairedDevices();
-        } catch (_) {}
-      }
+      final cfg = await OwnerSyncService.instance.loadConfig();
+      final devices = await OwnerSyncService.instance.listPairedDevices();
       if (!mounted) return;
       setState(() {
-        _status = status;
-        _devices = devices;
+        _config = cfg;
+        _pairedDevices = devices;
         _loading = false;
       });
+      if (cfg.isHost && cfg.isConfigured) {
+        await _refreshQrPreview(cfg);
+      } else {
+        setState(() {
+          _lastQrPayload = '';
+          _qrPngBytes = null;
+          _qrError = '';
+        });
+      }
     } catch (e) {
       if (!mounted) return;
+      setState(() => _loading = false);
+      _showSnack('تعذر تحميل إعدادات الربط الخارجي: $e', isError: true);
+    }
+  }
+
+  Future<void> _refreshQrPreview(OwnerSyncConfig cfg) async {
+    if (!cfg.isConfigured) return;
+    final payload = OwnerSyncService.instance.buildPairingPayload(
+      cfg,
+      companyNameOverride: widget.companyName.trim().isNotEmpty
+          ? widget.companyName.trim()
+          : cfg.companyName,
+    );
+    if (payload == _lastQrPayload && _qrPngBytes != null) return;
+
+    setState(() {
+      _renderingQr = true;
+      _qrError = '';
+      _lastQrPayload = payload;
+    });
+
+    try {
+      final doc = pw.Document();
+      doc.addPage(
+        pw.Page(
+          pageFormat: const PdfPageFormat(260, 260, marginAll: 16),
+          build: (pw.Context ctx) => pw.Center(
+            child: pw.BarcodeWidget(
+              barcode: pw.Barcode.qrCode(),
+              data: payload,
+              width: 228,
+              height: 228,
+              drawText: false,
+            ),
+          ),
+        ),
+      );
+      final pdfBytes = await doc.save();
+      Uint8List? pngBytes;
+      await for (final raster
+          in Printing.raster(pdfBytes, pages: const [0], dpi: 180)) {
+        pngBytes = await raster.toPng();
+        break;
+      }
+
+      if (!mounted) return;
       setState(() {
-        _loading = false;
-        _message = 'تعذر قراءة حالة المزامنة: $e';
+        _qrPngBytes = pngBytes;
+        _renderingQr = false;
+        _qrError = pngBytes == null ? 'تعذر تحويل رمز QR إلى صورة.' : '';
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _qrPngBytes = null;
+        _renderingQr = false;
+        _qrError = 'تعذر توليد صورة QR محلياً — يمكنك نسخ نص الربط مباشرةً.';
       });
     }
   }
 
-  void _toast(String text, {bool error = false}) {
+  Future<void> _enableHostMode() async {
+    setState(() => _busy = true);
+    try {
+      final cfg = await OwnerSyncService.instance.enableHostMode(
+        companyName: widget.companyName.trim().isNotEmpty
+            ? widget.companyName.trim()
+            : null,
+        currency: CurrencyService.instance.code,
+        autoPushEnabled: _config.autoPushEnabled,
+        intervalMinutes:
+            _config.intervalMinutes <= 0 ? 5 : _config.intervalMinutes,
+      );
+
+      if (_hasSupabaseConfig && cfg.autoPushEnabled) {
+        await OwnerSyncService.instance.startAutoPushIfEnabled(
+          supabaseUrl: _cleanUrl,
+          supabaseAnonKey: _cleanAnonKey,
+          pushImmediately: false,
+        );
+      }
+
+      final devices = await OwnerSyncService.instance.listPairedDevices();
+      if (!mounted) return;
+      setState(() {
+        _config = cfg;
+        _pairedDevices = devices;
+        _busy = false;
+      });
+      await _refreshQrPreview(cfg);
+      _showSnack('تم تفعيل هذا الجهاز كـ "جهاز المتجر المرسل".');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showSnack('تعذر تفعيل وضع المرسل: $e', isError: true);
+    }
+  }
+
+  Future<void> _regenerateCredentials() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => Directionality(
+        textDirection: TextDirection.rtl,
+        child: AlertDialog(
+          title: const Text('تجديد مفتاح الربط'),
+          content: const Text(
+            'سيتم إنشاء معرّف متجر ومفتاح أمان جديدَين، ولن تعمل أجهزة المراقبة السابقة حتى تقترن بالرمز الجديد. هل تريد المتابعة؟',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(ctx).pop(false),
+              child: const Text('إلغاء'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.dangerRed,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.of(ctx).pop(true),
+              child: const Text('تجديد الرمز'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _busy = true);
+    try {
+      final cfg = await OwnerSyncService.instance.regeneratePairingCredentials(
+        companyName: widget.companyName.trim().isNotEmpty
+            ? widget.companyName.trim()
+            : null,
+      );
+      if (_hasSupabaseConfig && cfg.autoPushEnabled) {
+        await OwnerSyncService.instance.startAutoPushIfEnabled(
+          supabaseUrl: _cleanUrl,
+          supabaseAnonKey: _cleanAnonKey,
+          pushImmediately: false,
+        );
+      }
+      final devices = await OwnerSyncService.instance.listPairedDevices();
+      if (!mounted) return;
+      setState(() {
+        _config = cfg;
+        _pairedDevices = devices;
+        _busy = false;
+      });
+      await _refreshQrPreview(cfg);
+      _showSnack('تم توليد رمز اقتران جديد بنجاح.');
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showSnack('تعذر تجديد الرمز: $e', isError: true);
+    }
+  }
+
+  Future<void> _updateAutoPushSettings({
+    bool? autoPushEnabled,
+    int? intervalMinutes,
+  }) async {
+    final next = _config.copyWith(
+      autoPushEnabled: autoPushEnabled ?? _config.autoPushEnabled,
+      intervalMinutes: intervalMinutes ?? _config.intervalMinutes,
+    );
+    setState(() => _config = next);
+    final saved = await OwnerSyncService.instance.saveConfig(next);
+    if (_hasSupabaseConfig &&
+        saved.enabled &&
+        saved.isHost &&
+        saved.autoPushEnabled) {
+      await OwnerSyncService.instance.startAutoPushIfEnabled(
+        supabaseUrl: _cleanUrl,
+        supabaseAnonKey: _cleanAnonKey,
+        pushImmediately: false,
+      );
+    } else {
+      OwnerSyncService.instance.stopAutoPushTimer();
+    }
+    if (!mounted) return;
+    setState(() => _config = saved);
+  }
+
+  Future<void> _pushNow() async {
+    if (!_hasSupabaseConfig) {
+      _showSnack(
+        'إعدادات سيرفر Supabase غير ممرّرة في هذه النسخة (تأكد من تمريرها في dashboard_screen.dart و--dart-define).',
+        isError: true,
+      );
+      return;
+    }
+
+    setState(() => _busy = true);
+    final res = await OwnerSyncService.instance.pushSnapshotNow(
+      supabaseUrl: _cleanUrl,
+      supabaseAnonKey: _cleanAnonKey,
+      companyNameOverride: widget.companyName.trim().isNotEmpty
+          ? widget.companyName.trim()
+          : null,
+    );
+    final cfg = await OwnerSyncService.instance.loadConfig();
+    final devices = await OwnerSyncService.instance.listPairedDevices();
+    if (!mounted) return;
+    setState(() {
+      _config = cfg;
+      _pairedDevices = devices;
+      _busy = false;
+    });
+    _showSnack(res.message, isError: !res.ok);
+  }
+
+  Future<void> _pairAsViewer() async {
+    final raw = _viewerPayloadCtrl.text.trim();
+    if (raw.isEmpty) {
+      _showSnack(
+        'الصق نص رمز الربط (JSON) المستخرج من رمز QR أولاً.',
+        isError: true,
+      );
+      return;
+    }
+
+    setState(() => _busy = true);
+    final res = await OwnerSyncService.instance.pairAsViewerFromQr(
+      raw,
+      deviceLabel: _deviceLabelCtrl.text.trim(),
+    );
+    if (!res.ok) {
+      if (!mounted) return;
+      setState(() => _busy = false);
+      _showSnack(res.message, isError: true);
+      return;
+    }
+
+    String finalMessage = res.message;
+    if (_hasSupabaseConfig) {
+      final pullRes = await OwnerSyncService.instance.pullSnapshotNow(
+        supabaseUrl: _cleanUrl,
+        supabaseAnonKey: _cleanAnonKey,
+      );
+      if (pullRes.ok) {
+        finalMessage = '${res.message} وتم جلب آخر لقطة بنجاح.';
+      } else {
+        finalMessage = '${res.message} (${pullRes.message})';
+      }
+    }
+
+    final cfg = await OwnerSyncService.instance.loadConfig();
+    final devices = await OwnerSyncService.instance.listPairedDevices();
+    if (!mounted) return;
+    _viewerPayloadCtrl.clear();
+    setState(() {
+      _config = cfg;
+      _pairedDevices = devices;
+      _busy = false;
+      _lastQrPayload = '';
+      _qrPngBytes = null;
+    });
+    _showSnack(finalMessage);
+  }
+
+  Future<void> _pasteFromClipboard() async {
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text?.trim() ?? '';
+    if (text.isEmpty) {
+      _showSnack('الحافظة فارغة حالياً.', isError: true);
+      return;
+    }
+    setState(() => _viewerPayloadCtrl.text = text);
+  }
+
+  Future<void> _disconnect({required bool clearCredentials}) async {
+    if (clearCredentials) {
+      final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => Directionality(
+          textDirection: TextDirection.rtl,
+          child: AlertDialog(
+            title: const Text('إلغاء الربط ومسح المفتاح'),
+            content: const Text(
+              'سيتم إيقاف المزامنة السحابية وحذف بيانات الربط والمفتاح المحفوظين على هذا الجهاز. هل تريد المتابعة؟',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(ctx).pop(false),
+                child: const Text('تراجع'),
+              ),
+              ElevatedButton(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.dangerRed,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: () => Navigator.of(ctx).pop(true),
+                child: const Text('إلغاء الربط'),
+              ),
+            ],
+          ),
+        ),
+      );
+      if (confirmed != true || !mounted) return;
+    }
+
+    setState(() => _busy = true);
+    final cfg = await OwnerSyncService.instance.disconnectSync(
+      clearCredentials: clearCredentials,
+    );
+    if (!mounted) return;
+    setState(() {
+      _config = cfg;
+      _busy = false;
+      if (clearCredentials) {
+        _lastQrPayload = '';
+        _qrPngBytes = null;
+        _qrError = '';
+      }
+    });
+    _showSnack(
+      clearCredentials
+          ? 'تم إلغاء الربط ومسح المفتاح.'
+          : 'تم إيقاف المزامنة مؤقتاً.',
+    );
+  }
+
+  Future<void> _resumeSync() async {
+    if (!_config.isConfigured) {
+      _showSnack('فعّل وضع المرسل أو اقترن بجهاز متجر أولاً.', isError: true);
+      return;
+    }
+    final next = _config.copyWith(
+      enabled: true,
+      lastStatus: 'تم استئناف المزامنة',
+      lastError: '',
+    );
+    final saved = await OwnerSyncService.instance.saveConfig(next);
+    if (_hasSupabaseConfig && saved.isHost && saved.autoPushEnabled) {
+      await OwnerSyncService.instance.startAutoPushIfEnabled(
+        supabaseUrl: _cleanUrl,
+        supabaseAnonKey: _cleanAnonKey,
+        pushImmediately: false,
+      );
+    }
+    if (!mounted) return;
+    setState(() => _config = saved);
+    _showSnack('تم تفعيل المزامنة السحابية.');
+  }
+
+  Future<void> _deletePairedDevice(OwnerJsonMap device) async {
+    final id = _toInt(device['id']);
+    if (id <= 0) return;
+    await OwnerSyncService.instance.removePairedDevice(id);
+    final devices = await OwnerSyncService.instance.listPairedDevices();
+    if (!mounted) return;
+    setState(() => _pairedDevices = devices);
+    _showSnack('تم حذف الجهاز من السجل المحلي.');
+  }
+
+  Future<void> _printQrPdf() async {
+    if (!_config.isConfigured) return;
+    final payload = _lastQrPayload.isNotEmpty
+        ? _lastQrPayload
+        : OwnerSyncService.instance.buildPairingPayload(
+            _config,
+            companyNameOverride: widget.companyName,
+          );
+    try {
+      final doc = pw.Document();
+      doc.addPage(
+        pw.Page(
+          pageFormat: PdfPageFormat.a4,
+          margin: const pw.EdgeInsets.all(32),
+          build: (pw.Context ctx) => pw.Center(
+            child: pw.Column(
+              mainAxisAlignment: pw.MainAxisAlignment.center,
+              children: [
+                pw.Text(
+                  'ONYX NEBRAS ERP - Owner Sync Pairing QR',
+                  style: pw.TextStyle(
+                    fontSize: 16,
+                    fontWeight: pw.FontWeight.bold,
+                  ),
+                ),
+                pw.SizedBox(height: 8),
+                pw.Text(
+                  'Store ID: ${_config.storeId}',
+                  style: const pw.TextStyle(fontSize: 10),
+                ),
+                pw.SizedBox(height: 20),
+                pw.BarcodeWidget(
+                  barcode: pw.Barcode.qrCode(),
+                  data: payload,
+                  width: 240,
+                  height: 240,
+                  drawText: false,
+                ),
+                pw.SizedBox(height: 16),
+                pw.Text(
+                  'Keep this QR code private — it grants read access to store snapshots.',
+                  style: const pw.TextStyle(fontSize: 9.5),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+      await Printing.layoutPdf(
+        onLayout: (PdfPageFormat format) async => doc.save(),
+        name: 'onyx_pairing_qr.pdf',
+      );
+    } catch (e) {
+      _showSnack('تعذر طباعة رمز QR: $e', isError: true);
+    }
+  }
+
+  Future<void> _copyText(String text, String label) async {
+    if (text.trim().isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    _showSnack('تم نسخ $label');
+  }
+
+  int _toInt(dynamic val) {
+    if (val == null) return 0;
+    if (val is num) return val.toInt();
+    return int.tryParse('$val'.trim()) ?? 0;
+  }
+
+  String _maskedToken(String raw) {
+    final t = raw.trim();
+    if (t.isEmpty) return '-';
+    if (_showFullToken || t.length <= 10) return t;
+    return '${t.substring(0, 6)}••••••••${t.substring(t.length - 4)}';
+  }
+
+  void _showSnack(String message, {bool isError = false}) {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(text),
-        backgroundColor: error ? AppTheme.dangerRed : AppTheme.primaryTeal,
+        backgroundColor: isError ? AppTheme.dangerRed : AppTheme.primaryTeal,
+        content: Text(message),
       ),
     );
-  }
-
-  Future<void> _showQrDialog({String targetRole = 'staff'}) async {
-    if (_busy) return;
-    setState(() => _busy = true);
-    try {
-      final ticket = await DeviceSyncService.instance.createPairingQr(
-        targetRole: targetRole,
-      );
-      if (!mounted) return;
-      setState(() => _busy = false);
-      await showDialog<void>(
-        context: context,
-        builder: (_) => _PairingQrDialog(ticket: ticket),
-      );
-      await _reload();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() => _busy = false);
-      _toast('$e', error: true);
-    }
-  }
-
-  Future<void> _openScanner() async {
-    if (_busy) return;
-    final scanned = await Navigator.of(context).push<String>(
-      MaterialPageRoute(builder: (_) => const _QrScannerPage()),
-    );
-    if (scanned == null || scanned.trim().isEmpty || !mounted) return;
-    await _pairWithCode(scanned);
-  }
-
-  Future<void> _openManualCodeDialog() async {
-    final entered = await showDialog<String>(
-      context: context,
-      builder: (_) => const _ManualPairCodeDialog(),
-    );
-    if (entered == null || entered.trim().isEmpty || !mounted) return;
-    await _pairWithCode(entered);
-  }
-
-  Future<void> _pairWithCode(String raw) async {
-    setState(() {
-      _busy = true;
-      _message = 'جارٍ الربط مع السيرفر...';
-    });
-    try {
-      await DeviceSyncService.instance.redeemPairingPayload(raw);
-      final syncRes = await DeviceSyncService.instance.syncNow();
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _message =
-            'تم الربط والمزامنة (سُحب ${syncRes.pulled} • رُفع ${syncRes.pushed})';
-      });
-      _toast('تم ربط الجهاز ومزامنة البيانات بنجاح');
-      await _reload();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _message = 'فشل الربط: $e';
-      });
-      _toast('فشل الربط: $e', error: true);
-    }
-  }
-
-  Future<void> _syncNow() async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _message = 'جارٍ المزامنة مع السيرفر...';
-    });
-    try {
-      final res = await DeviceSyncService.instance.syncNow();
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _message =
-            'آخر مزامنة ${res.syncedAt} (سُحب ${res.pulled} • رُفع ${res.pushed} • أوامر ${res.commandsExecuted})';
-      });
-      _toast('اكتملت المزامنة بنجاح');
-      await _reload();
-    } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _message = 'خطأ في المزامنة: $e';
-      });
-      _toast('$e', error: true);
-    }
-  }
-
-  Future<void> _openOwnerMonitor() async {
-    await Navigator.of(context).push(
-      MaterialPageRoute(builder: (_) => const OwnerMonitorScreen()),
-    );
-    await _reload();
   }
 
   @override
@@ -166,486 +555,715 @@ class _DevicePairingCardState extends State<DevicePairingCard> {
     final titleColor = isDark ? AppTheme.darkTextPrimary : AppTheme.textDark;
     final mutedColor = isDark ? AppTheme.darkTextMuted : AppTheme.textMuted;
     final borderColor = isDark ? AppTheme.darkBorder : AppTheme.borderLight;
+    final rowBg = isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg;
 
     if (_loading) {
       return Container(
-        padding: const EdgeInsets.all(16),
+        width: double.infinity,
+        padding: const EdgeInsets.symmetric(vertical: 40),
         decoration: AppTheme.cardDecoration(dark: isDark),
         child: const Center(child: CircularProgressIndicator()),
       );
     }
 
-    final status = _status!;
-    final isMobile = Platform.isAndroid || Platform.isIOS;
-    final roleBadge = !status.paired
-        ? 'غير مرتبط'
-        : (status.isOwner ? 'مدير عام' : 'جهاز فرع');
+    final isWide = MediaQuery.sizeOf(context).width >= 900;
+    final roleLabel = _config.isHost
+        ? 'جهاز المتجر المرسل (Host)'
+        : (_config.isViewer ? 'جهاز مراقبة عن بُعد (Viewer)' : 'غير مرتبط');
+    final statusColor = !_config.isConfigured
+        ? mutedColor
+        : (_config.enabled ? AppTheme.successGreen : AppTheme.accentGold);
 
     return Container(
-      padding: const EdgeInsets.all(16),
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 20 : 14),
       decoration: AppTheme.cardDecoration(dark: isDark),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Row(
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      color: _tint(AppTheme.primaryTeal, isDark ? 0.25 : 0.12),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      Icons.wifi_tethering_rounded,
+                      color: isDark ? AppTheme.lightGold : AppTheme.primaryTeal,
+                      size: 22,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        'الربط الخارجي ومراقبة المالك (QR / سحابي)',
+                        style: TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                          color: titleColor,
+                        ),
+                      ),
+                      Text(
+                        'مزامنة لقطات مالية آمنة عبر Supabase دون كشف قاعدة SQLite',
+                        style: TextStyle(fontSize: 11.5, color: mutedColor),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
               Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  gradient: AppTheme.tealGradient,
-                  borderRadius: BorderRadius.circular(10),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
                 ),
-                child: const Icon(
-                  Icons.sync_rounded,
-                  color: AppTheme.lightGold,
-                  size: 20,
+                decoration: BoxDecoration(
+                  color: _tint(statusColor, isDark ? 0.22 : 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(color: _tint(statusColor, 0.5)),
+                ),
+                child: Text(
+                  _config.isConfigured
+                      ? '$roleLabel • ${_config.enabled ? "نشط" : "موقوف"}'
+                      : 'غير مرتبط',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                    color: statusColor,
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'ربط الأجهزة والمزامنة وإدارة الفروع',
-                      style: TextStyle(
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800,
-                        color: titleColor,
-                      ),
+            ],
+          ),
+          if (!_hasSupabaseConfig) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(11),
+              decoration: BoxDecoration(
+                color: _tint(AppTheme.accentGold, isDark ? 0.18 : 0.12),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _tint(AppTheme.accentGold, 0.55)),
+              ),
+              child: Row(
+                children: [
+                  const Icon(
+                    Icons.warning_amber_rounded,
+                    color: AppTheme.accentGold,
+                    size: 20,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      'مفاتيح SUPABASE_URL وSUPABASE_ANON_KEY غير ممرّرة حالياً إلى هذا البناء. تأكد من إضافتها عبر --dart-define عند البناء.',
+                      style: TextStyle(fontSize: 11.5, color: titleColor),
                     ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_config.lastError.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _tint(AppTheme.dangerRed, isDark ? 0.2 : 0.1),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: _tint(AppTheme.dangerRed, 0.45)),
+              ),
+              child: Text(
+                'آخر خطأ: ${_config.lastError}',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  color: AppTheme.dangerRed,
+                ),
+              ),
+            ),
+          ] else if (_config.lastStatus.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Text(
+              'الحالة: ${_config.lastStatus}'
+              '${_config.lastPushAt.isNotEmpty ? "  •  آخر رفع: ${_config.lastPushAt}" : ""}'
+              '${_config.lastPullAt.isNotEmpty ? "  •  آخر جلب: ${_config.lastPullAt}" : ""}',
+              style: TextStyle(fontSize: 11.5, color: mutedColor),
+            ),
+          ],
+          const Divider(height: 22),
+          _buildHostSection(
+            isDark,
+            isWide,
+            titleColor,
+            mutedColor,
+            borderColor,
+            rowBg,
+          ),
+          const SizedBox(height: 14),
+          _buildViewerSection(
+            isDark,
+            isWide,
+            titleColor,
+            mutedColor,
+            borderColor,
+            rowBg,
+          ),
+          const SizedBox(height: 14),
+          if (_config.isConfigured) ...[
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                if (_config.enabled)
+                  OutlinedButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => _disconnect(clearCredentials: false),
+                    icon: const Icon(
+                      Icons.pause_circle_outline_rounded,
+                      size: 18,
+                    ),
+                    label: const Text('إيقاف المزامنة مؤقتاً'),
+                  )
+                else
+                  ElevatedButton.icon(
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppTheme.primaryTeal,
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: _busy ? null : _resumeSync,
+                    icon: const Icon(Icons.play_arrow_rounded, size: 18),
+                    label: const Text('استئناف المزامنة'),
+                  ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: AppTheme.dangerRed,
+                    side: BorderSide(color: _tint(AppTheme.dangerRed, 0.5)),
+                  ),
+                  onPressed:
+                      _busy ? null : () => _disconnect(clearCredentials: true),
+                  icon: const Icon(Icons.link_off_rounded, size: 18),
+                  label: const Text('إلغاء الربط ومسح المفتاح'),
+                ),
+              ],
+            ),
+            const Divider(height: 22),
+          ],
+          Text(
+            'الأجهزة المسجّلة محلياً (${_pairedDevices.length})',
+            style: TextStyle(
+              fontWeight: FontWeight.bold,
+              fontSize: 13.5,
+              color: titleColor,
+            ),
+          ),
+          const SizedBox(height: 8),
+          if (_pairedDevices.isEmpty)
+            Text(
+              'لا توجد أجهزة مقترنة مسجّلة حتى الآن.',
+              style: TextStyle(fontSize: 12, color: mutedColor),
+            )
+          else
+            ListView.separated(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _pairedDevices.length,
+              separatorBuilder: (ctx, idx) => const SizedBox(height: 8),
+              itemBuilder: (ctx, idx) {
+                final d = _pairedDevices[idx];
+                final label = '${d['device_label'] ?? 'جهاز غير مسمّى'}';
+                final role = '${d['role'] ?? 'viewer'}';
+                final pairedAt = '${d['paired_at'] ?? ''}';
+                final lastSync = '${d['last_sync_at'] ?? ''}';
+                return Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: rowBg,
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: borderColor),
+                  ),
+                  child: Row(
+                    children: [
+                      CircleAvatar(
+                        radius: 17,
+                        backgroundColor: _tint(AppTheme.primaryTeal, 0.16),
+                        child: Icon(
+                          role == 'host'
+                              ? Icons.desktop_windows_rounded
+                              : Icons.phone_android_rounded,
+                          size: 18,
+                          color: isDark
+                              ? AppTheme.lightGold
+                              : AppTheme.primaryTeal,
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12.5,
+                                color: titleColor,
+                              ),
+                            ),
+                            Text(
+                              '${role == 'host' ? "مرسل (المتجر)" : "مراقب (المالك)"}'
+                              '  •  الاقتران: $pairedAt'
+                              '${lastSync.isNotEmpty ? "  •  آخر مزامنة: $lastSync" : ""}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                color: mutedColor,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      IconButton(
+                        tooltip: 'حذف من السجل',
+                        onPressed: _busy ? null : () => _deletePairedDevice(d),
+                        icon: const Icon(
+                          Icons.delete_outline_rounded,
+                          size: 19,
+                          color: AppTheme.dangerRed,
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHostSection(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+    Color rowBg,
+  ) {
+    final isHostReady = _config.isHost && _config.isConfigured;
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 16 : 12),
+      decoration: BoxDecoration(
+        color: rowBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color:
+              isHostReady ? _tint(AppTheme.primaryTeal, 0.55) : borderColor,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                '1) إعداد هذا الجهاز كمتجر مرسل (توليد رمز QR)',
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.bold,
+                  color: titleColor,
+                ),
+              ),
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _busy ? null : _enableHostMode,
+                icon: Icon(
+                  isHostReady
+                      ? Icons.verified_rounded
+                      : Icons.qr_code_2_rounded,
+                  size: 18,
+                ),
+                label: Text(
+                  isHostReady ? 'وضع المرسل مفعّل' : 'تفعيل كجهاز مرسل',
+                  style: const TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(
+            'يرفع ملخص المبيعات والمشتريات والأرباح والمخزون والخزينة دورياً إلى Supabase لمتابعتها من هاتف المالك.',
+            style: TextStyle(fontSize: 11.5, color: mutedColor),
+          ),
+          if (isHostReady) ...[
+            const Divider(height: 20),
+            if (isWide)
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _buildQrBox(isDark, borderColor, mutedColor),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: _buildHostControls(
+                      isDark,
+                      titleColor,
+                      mutedColor,
+                      borderColor,
+                    ),
+                  ),
+                ],
+              )
+            else ...[
+              Center(child: _buildQrBox(isDark, borderColor, mutedColor)),
+              const SizedBox(height: 12),
+              _buildHostControls(isDark, titleColor, mutedColor, borderColor),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildQrBox(bool isDark, Color borderColor, Color mutedColor) {
+    return Container(
+      width: 196,
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: borderColor),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (_renderingQr)
+            const SizedBox(
+              width: 170,
+              height: 170,
+              child: Center(child: CircularProgressIndicator()),
+            )
+          else if (_qrPngBytes != null)
+            Image.memory(
+              _qrPngBytes!,
+              width: 170,
+              height: 170,
+              fit: BoxFit.contain,
+            )
+          else
+            SizedBox(
+              width: 170,
+              height: 170,
+              child: Center(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(
+                      Icons.qr_code_2_rounded,
+                      size: 52,
+                      color: Colors.black54,
+                    ),
+                    const SizedBox(height: 6),
                     Text(
-                      status.paired
-                          ? 'مرتبط بالسيرفر • ${status.deviceName}'
-                          : 'غير مرتبط بعد',
-                      style: TextStyle(fontSize: 11.5, color: mutedColor),
+                      _qrError.isNotEmpty ? _qrError : 'اضغط تحديث لعرض QR',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        fontSize: 10,
+                        color: Colors.black54,
+                      ),
                     ),
                   ],
                 ),
               ),
-              Container(
-                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                decoration: BoxDecoration(
-                  color: (status.paired
-                          ? (status.isOwner
-                              ? AppTheme.accentGold
-                              : AppTheme.successGreen)
-                          : AppTheme.primaryTeal)
-                      .withAlpha(38),
-                  borderRadius: BorderRadius.circular(20),
-                ),
-                child: Text(
-                  roleBadge,
-                  style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: status.paired
-                        ? (status.isOwner
-                            ? AppTheme.accentGold
-                            : AppTheme.successGreen)
-                        : AppTheme.primaryTeal,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          if (!status.configured) ...[
-            const SizedBox(height: 10),
-            const Text(
-              'تنبيه: قيم SUPABASE_URL و SUPABASE_ANON_KEY غير ممرّرة في هذا البناء.',
-              style: TextStyle(
-                color: AppTheme.dangerRed,
-                fontSize: 12,
-                fontWeight: FontWeight.bold,
-              ),
             ),
-          ],
-          if (status.posLocked) ...[
-            const SizedBox(height: 10),
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: AppTheme.dangerRed.withAlpha(28),
-                borderRadius: BorderRadius.circular(10),
-              ),
+          const SizedBox(height: 6),
+          Text(
+            'امسح الرمز بهاتف المالك',
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.bold,
+              color: isDark ? Colors.black87 : mutedColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHostControls(
+    bool isDark,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+  ) {
+    final safeInterval = _intervalOptions.contains(_config.intervalMinutes)
+        ? _config.intervalMinutes
+        : 5;
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
               child: Text(
-                'شاشة البيع مقفولة عن بُعد: ${status.posLockReason}',
-                style: const TextStyle(
-                  color: AppTheme.dangerRed,
-                  fontSize: 12,
+                'معرّف المتجر: ${_config.storeId}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
                   fontWeight: FontWeight.bold,
+                  color: titleColor,
                 ),
               ),
             ),
-          ],
-          if (status.lastSyncAt.isNotEmpty) ...[
-            const SizedBox(height: 8),
-            Text(
-              'آخر مزامنة: ${status.lastSyncAt}',
-              style: TextStyle(fontSize: 11.5, color: mutedColor),
+            IconButton(
+              tooltip: 'نسخ معرّف المتجر',
+              constraints: const BoxConstraints(),
+              padding: const EdgeInsets.all(6),
+              onPressed: () => _copyText(_config.storeId, 'معرّف المتجر'),
+              icon: const Icon(Icons.copy_rounded, size: 17),
             ),
           ],
-          if (_message != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              _message!,
-              style: TextStyle(fontSize: 11.5, color: titleColor),
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'مفتاح الأمان: ${_maskedToken(_config.pairingToken)}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11.5, color: mutedColor),
+              ),
+            ),
+            IconButton(
+              tooltip: _showFullToken ? 'إخفاء المفتاح' : 'إظهار المفتاح',
+              constraints: const BoxConstraints(),
+              padding: const EdgeInsets.all(6),
+              onPressed: () => setState(() => _showFullToken = !_showFullToken),
+              icon: Icon(
+                _showFullToken
+                    ? Icons.visibility_off_outlined
+                    : Icons.visibility_outlined,
+                size: 17,
+              ),
             ),
           ],
-          const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (!status.paired || status.isOwner)
-                ElevatedButton.icon(
-                  onPressed: (!status.configured || _busy)
-                      ? null
-                      : () => _showQrDialog(targetRole: 'staff'),
-                  icon: const Icon(Icons.qr_code_2_rounded, size: 19),
-                  label: Text(
-                    status.paired
-                        ? 'عرض باركود ربط عامل'
-                        : 'إنشاء حساب مالك وعرض QR',
-                  ),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.primaryTeal,
-                    foregroundColor: Colors.white,
-                  ),
-                ),
-              if (isMobile && !status.paired)
-                ElevatedButton.icon(
-                  onPressed: (!status.configured || _busy) ? null : _openScanner,
-                  icon: const Icon(Icons.qr_code_scanner_rounded, size: 19),
-                  label: const Text('مسح باركود الربط'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.primaryTeal,
-                    foregroundColor: Colors.white,
-                  ),
-                ),
-              if (!status.paired)
-                OutlinedButton.icon(
-                  onPressed: (!status.configured || _busy)
-                      ? null
-                      : _openManualCodeDialog,
-                  icon: const Icon(Icons.pin_outlined, size: 18),
-                  label: const Text('إدخال الرمز يدوياً'),
-                ),
-              if (status.paired)
-                OutlinedButton.icon(
-                  onPressed: _busy ? null : _syncNow,
-                  icon: _busy
-                      ? const SizedBox(
-                          width: 15,
-                          height: 15,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.cloud_sync_rounded, size: 18),
-                  label: const Text('مزامنة الآن'),
-                ),
-              if (status.isOwner)
-                ElevatedButton.icon(
-                  onPressed: _busy ? null : _openOwnerMonitor,
-                  icon: const Icon(Icons.admin_panel_settings_rounded, size: 19),
-                  label: const Text('لوحة المدير العام'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppTheme.accentGold,
-                    foregroundColor: Colors.black87,
-                  ),
-                ),
-            ],
+        ),
+        const SizedBox(height: 8),
+        Container(
+          decoration: BoxDecoration(
+            color: isDark ? AppTheme.darkSurface : Colors.white,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: borderColor),
           ),
-          if (_devices.isNotEmpty) ...[
-            const SizedBox(height: 14),
-            Divider(color: borderColor),
-            const SizedBox(height: 6),
-            Text(
-              'الأجهزة (${_devices.length})',
+          child: SwitchListTile(
+            dense: true,
+            title: Text(
+              'الرفع التلقائي الدوري للسحابة',
               style: TextStyle(
                 fontSize: 12.5,
                 fontWeight: FontWeight.bold,
                 color: titleColor,
               ),
             ),
-            const SizedBox(height: 6),
-            ..._devices.map((d) {
-              final dId = '${d['device_id'] ?? ''}';
-              final dName = '${d['device_name'] ?? dId}';
-              final platform = '${d['platform'] ?? ''}';
-              final role = '${d['device_role'] ?? 'staff'}';
-              final active = d['is_active'] == true;
-              final isSelf = dId == status.deviceId;
-              return Container(
-                margin: const EdgeInsets.only(bottom: 6),
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                decoration: BoxDecoration(
-                  color: isDark ? AppTheme.darkCanvasBg : AppTheme.canvasBg,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: borderColor),
-                ),
-                child: Row(
-                  children: [
-                    Icon(
-                      platform == 'android'
-                          ? Icons.phone_android_rounded
-                          : Icons.desktop_windows_rounded,
-                      color: role == 'owner'
-                          ? AppTheme.accentGold
-                          : AppTheme.primaryTeal,
-                      size: 19,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        isSelf ? '$dName (هذا الجهاز)' : dName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: titleColor,
-                        ),
-                      ),
-                    ),
-                    if (!active)
-                      const Text(
-                        'مجمّد',
-                        style: TextStyle(
-                          color: AppTheme.dangerRed,
-                          fontSize: 11,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                  ],
-                ),
-              );
-            }),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _ManualPairCodeDialog extends StatefulWidget {
-  const _ManualPairCodeDialog();
-
-  @override
-  State<_ManualPairCodeDialog> createState() => _ManualPairCodeDialogState();
-}
-
-class _ManualPairCodeDialogState extends State<_ManualPairCodeDialog> {
-  final _ctrl = TextEditingController();
-
-  @override
-  void dispose() {
-    _ctrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        title: const Text('إدخال رمز الربط يدوياً'),
-        content: TextField(
-          controller: _ctrl,
-          textAlign: TextAlign.center,
-          textCapitalization: TextCapitalization.characters,
-          decoration: const InputDecoration(
-            hintText: 'أدخل الرمز المرسل من المدير العام',
-            border: OutlineInputBorder(),
+            value: _config.autoPushEnabled,
+            activeThumbColor: AppTheme.primaryTeal,
+            onChanged: _busy
+                ? null
+                : (v) => _updateAutoPushSettings(autoPushEnabled: v),
           ),
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('إلغاء'),
-          ),
-          ElevatedButton(
-            onPressed: () => Navigator.of(context).pop(_ctrl.text.trim()),
-            child: const Text('ربط'),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _PairingQrDialog extends StatefulWidget {
-  final PairingTicket ticket;
-  const _PairingQrDialog({required this.ticket});
-
-  @override
-  State<_PairingQrDialog> createState() => _PairingQrDialogState();
-}
-
-class _PairingQrDialogState extends State<_PairingQrDialog> {
-  Timer? _timer;
-  Duration _remaining = Duration.zero;
-
-  @override
-  void initState() {
-    super.initState();
-    _tick();
-    _timer = Timer.periodic(const Duration(seconds: 1), (_) => _tick());
-  }
-
-  void _tick() {
-    final left = widget.ticket.expiresAt.difference(DateTime.now());
-    if (!mounted) return;
-    setState(() => _remaining = left.isNegative ? Duration.zero : left);
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final expired = _remaining == Duration.zero;
-    final mins = _remaining.inMinutes.toString().padLeft(2, '0');
-    final secs = (_remaining.inSeconds % 60).toString().padLeft(2, '0');
-
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: AlertDialog(
-        title: const Text('باركود ربط الجهاز'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            const Text(
-              'امسح الباركود بكاميرا تطبيق الأندرويد أو أرسل الرمز اليدوي للعامل.',
-              textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 12.5),
-            ),
-            const SizedBox(height: 14),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: Colors.white,
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Colors.black12),
-              ),
-              child: QrImageView(
-                data: widget.ticket.toQrPayload(),
-                size: 210,
-                backgroundColor: Colors.white,
-              ),
-            ),
-            const SizedBox(height: 12),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Text(
-                  'الرمز اليدوي: ${widget.ticket.pin}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w800,
-                    fontSize: 14,
-                    letterSpacing: 1.5,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'نسخ الرمز',
-                  icon: const Icon(Icons.copy_rounded, size: 17),
-                  onPressed: () {
-                    Clipboard.setData(ClipboardData(text: widget.ticket.pin));
-                  },
-                ),
-              ],
-            ),
             Text(
-              expired
-                  ? 'انتهت صلاحية الباركود — أغلقه وأنشئ جديداً'
-                  : 'صالح لمدة $mins:$secs',
+              'كل:',
               style: TextStyle(
                 fontSize: 12,
                 fontWeight: FontWeight.bold,
-                color: expired ? AppTheme.dangerRed : AppTheme.successGreen,
+                color: titleColor,
+              ),
+            ),
+            ..._intervalOptions.map(
+              (m) => ChoiceChip(
+                label: Text('$m د'),
+                selected: safeInterval == m,
+                selectedColor: _tint(AppTheme.primaryTeal, 0.24),
+                onSelected: _busy
+                    ? null
+                    : (_) => _updateAutoPushSettings(intervalMinutes: m),
               ),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('إغلاق'),
+        const SizedBox(height: 12),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: AppTheme.primaryTeal,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: _busy ? null : _pushNow,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 15,
+                      height: 15,
+                      child: CircularProgressIndicator(
+                        strokeWidth: 2,
+                        color: Colors.white,
+                      ),
+                    )
+                  : const Icon(Icons.cloud_upload_rounded, size: 18),
+              label: const Text('رفع لقطة الآن'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () {
+                final payload = _lastQrPayload.isNotEmpty
+                    ? _lastQrPayload
+                    : OwnerSyncService.instance.buildPairingPayload(
+                        _config,
+                        companyNameOverride: widget.companyName,
+                      );
+                _copyText(payload, 'كود الربط (JSON)');
+              },
+              icon: const Icon(Icons.copy_all_rounded, size: 18),
+              label: const Text('نسخ كود الربط'),
+            ),
+            OutlinedButton.icon(
+              onPressed: _printQrPdf,
+              icon: const Icon(Icons.print_rounded, size: 18),
+              label: const Text('طباعة QR (PDF)'),
+            ),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppTheme.dangerRed,
+                side: BorderSide(color: _tint(AppTheme.dangerRed, 0.5)),
+              ),
+              onPressed: _busy ? null : _regenerateCredentials,
+              icon: const Icon(Icons.refresh_rounded, size: 18),
+              label: const Text('تجديد المفتاح'),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildViewerSection(
+    bool isDark,
+    bool isWide,
+    Color titleColor,
+    Color mutedColor,
+    Color borderColor,
+    Color rowBg,
+  ) {
+    final isViewerReady = _config.isViewer && _config.isConfigured;
+
+    return Container(
+      width: double.infinity,
+      padding: EdgeInsets.all(isWide ? 16 : 12),
+      decoration: BoxDecoration(
+        color: rowBg,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(
+          color:
+              isViewerReady ? _tint(AppTheme.accentGold, 0.65) : borderColor,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            '2) ربط هذا الجهاز كمراقب لمتجر آخر (Viewer)',
+            style: TextStyle(
+              fontSize: 13.5,
+              fontWeight: FontWeight.bold,
+              color: titleColor,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'امسح رمز QR من شاشة المتجر بأي تطبيق قارئ QR وانسخ النص الناتج (JSON)، أو انسخ الكود مباشرةً من زر «نسخ كود الربط» ثم الصقه هنا.',
+            style: TextStyle(fontSize: 11.5, color: mutedColor),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _deviceLabelCtrl,
+            decoration: const InputDecoration(
+              labelText: 'اسم هذا الجهاز (اختياري، مثل: هاتف المدير)',
+              prefixIcon: Icon(Icons.devices_rounded),
+            ),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _viewerPayloadCtrl,
+            maxLines: 3,
+            decoration: const InputDecoration(
+              labelText: 'نص كود الربط (JSON من رمز QR)',
+              hintText:
+                  '{"v":1,"type":"onyx_owner_sync","store_id":"...","token":"..."}',
+              prefixIcon: Icon(Icons.qr_code_scanner_rounded),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              ElevatedButton.icon(
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppTheme.primaryTeal,
+                  foregroundColor: Colors.white,
+                ),
+                onPressed: _busy ? null : _pairAsViewer,
+                icon: const Icon(Icons.link_rounded, size: 18),
+                label: const Text(
+                  'ربط هذا الجهاز وجلب البيانات',
+                  style: TextStyle(fontWeight: FontWeight.bold),
+                ),
+              ),
+              OutlinedButton.icon(
+                onPressed: _busy ? null : _pasteFromClipboard,
+                icon: const Icon(Icons.content_paste_rounded, size: 18),
+                label: const Text('لصق من الحافظة'),
+              ),
+            ],
           ),
         ],
       ),
     );
   }
 }
-
-class _QrScannerPage extends StatefulWidget {
-  const _QrScannerPage();
-
-  @override
-  State<_QrScannerPage> createState() => _QrScannerPageState();
-}
-
-class _QrScannerPageState extends State<_QrScannerPage> {
-  final MobileScannerController _controller = MobileScannerController();
-  bool _handled = false;
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Directionality(
-      textDirection: TextDirection.rtl,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('مسح باركود الربط'),
-          backgroundColor: AppTheme.darkTeal,
-          foregroundColor: Colors.white,
-        ),
-        body: Stack(
-          children: [
-            MobileScanner(
-              controller: _controller,
-              onDetect: (capture) {
-                if (_handled) return;
-                for (final barcode in capture.barcodes) {
-                  final raw = barcode.rawValue;
-                  if (raw != null && raw.trim().isNotEmpty) {
-                    _handled = true;
-                    Navigator.of(context).pop(raw.trim());
-                    return;
-                  }
-                }
-              },
-            ),
-            Align(
-              alignment: Alignment.bottomCenter,
-              child: Container(
-                margin: const EdgeInsets.all(20),
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16,
-                  vertical: 10,
-                ),
-                decoration: BoxDecoration(
-                  color: Colors.black87,
-                  borderRadius: BorderRadius.circular(12),
-                ),
-                child: const Text(
-                  'وجّه الكاميرا نحو باركود الربط',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(color: Colors.white, fontSize: 12.5),
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
+// END_OF_DEVICE_PAIRING_CARD
