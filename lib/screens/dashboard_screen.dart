@@ -1,7 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../theme/app_theme.dart';
 import '../database/db_helper.dart';
 import '../services/in_app_updater.dart';
+import '../services/owner_sync_service.dart';
 import '../widgets/financial_analytics_dashboard.dart';
 import 'accounts_screen.dart';
 import 'customers_screen.dart';
@@ -11,6 +13,7 @@ import 'suppliers_screen.dart';
 import 'inventory_screen.dart';
 import 'treasury_screen.dart';
 import 'reports_screen.dart';
+import 'owner_monitor_screen.dart';
 import 'users_screen.dart';
 import 'settings_screen.dart';
 import 'login_screen.dart';
@@ -32,6 +35,7 @@ enum _DashboardSection {
   inventory,
   treasury,
   reports,
+  ownerMonitor,
   users,
   settings,
 }
@@ -82,6 +86,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _DashboardSection.inventory: 'المخازن والمستودعات',
     _DashboardSection.treasury: 'الخزينة والبنوك',
     _DashboardSection.reports: 'القوائم والتقارير المالية',
+    _DashboardSection.ownerMonitor: 'مراقبة المالك عن بُعد',
     _DashboardSection.users: 'إدارة المستخدمين',
     _DashboardSection.settings: 'الإعدادات والنسخ الاحتياطي',
   };
@@ -97,6 +102,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     _DashboardSection.inventory: 'inventory',
     _DashboardSection.treasury: 'treasury',
     _DashboardSection.reports: 'reports',
+    _DashboardSection.ownerMonitor: 'owner_monitor',
     _DashboardSection.users: 'users',
     _DashboardSection.settings: 'settings',
   };
@@ -142,6 +148,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
       Icons.analytics_outlined,
     ),
     _NavItem(
+      _DashboardSection.ownerMonitor,
+      'مراقبة المالك',
+      Icons.wifi_tethering_rounded,
+    ),
+    _NavItem(
       _DashboardSection.users,
       'إدارة المستخدمين',
       Icons.people_outline_rounded,
@@ -155,7 +166,17 @@ class _DashboardScreenState extends State<DashboardScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       _checkForUpdates(manual: false);
+      OwnerSyncService.instance.startAutoPushIfEnabled(
+        supabaseUrl: _supabaseUrl,
+        supabaseAnonKey: _supabaseAnonKey,
+      );
     });
+  }
+
+  @override
+  void dispose() {
+    OwnerSyncService.instance.stopAutoPushTimer();
+    super.dispose();
   }
 
   void _refreshAnalytics() {
@@ -237,10 +258,32 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   Future<void> _toggleThemeMode() async {
     final nextDark = AppTheme.themeModeNotifier.value != ThemeMode.dark;
+    final val = nextDark ? '1' : '0';
     AppTheme.setDarkMode(nextDark);
     try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('onyx_dark_mode', val);
+    } catch (_) {
+      // تجاهل خطأ SharedPreferences مؤقتاً
+    }
+    try {
+      final db = await DbHelper.instance.database;
+      await db.execute('''
+        CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL DEFAULT ''
+        )
+      ''');
+      await db.rawInsert(
+        'INSERT OR REPLACE INTO app_settings (key, value) VALUES (?, ?)',
+        ['dark_mode', val],
+      );
+    } catch (_) {
+      // تجاهل خطأ جدول app_settings مؤقتاً
+    }
+    try {
       await DbHelper.instance.saveSettingsMap({
-        'dark_mode': nextDark ? '1' : '0',
+        'dark_mode': val,
       });
     } catch (_) {
       // تجاهل خطأ حفظ الإعداد مؤقتاً مع الإبقاء على التغيير الفوري في الواجهة
@@ -249,6 +292,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 
   void _logout() {
+    OwnerSyncService.instance.stopAutoPushTimer();
     Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute<void>(builder: (_) => const LoginScreen()),
       (route) => false,
@@ -600,7 +644,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 border: Border.all(color: _tint(AppTheme.primaryTeal, 0.4)),
               ),
               child: Text(
-                '2026',
+                '${DateTime.now().year}',
                 style: TextStyle(
                   fontSize: 10.5,
                   fontWeight: FontWeight.bold,
@@ -704,6 +748,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
         return const TreasuryScreen();
       case _DashboardSection.reports:
         return const ReportsScreen();
+      case _DashboardSection.ownerMonitor:
+        return const OwnerMonitorScreen(
+          supabaseUrl: _supabaseUrl,
+          supabaseAnonKey: _supabaseAnonKey,
+        );
       case _DashboardSection.users:
         return UsersScreen(currentUser: widget.currentUser);
       case _DashboardSection.settings:
