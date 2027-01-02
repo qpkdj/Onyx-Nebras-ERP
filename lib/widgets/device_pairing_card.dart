@@ -1,5 +1,7 @@
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:pdf/pdf.dart';
@@ -9,6 +11,7 @@ import 'package:printing/printing.dart';
 import '../services/currency_service.dart';
 import '../services/owner_sync_service.dart';
 import '../theme/app_theme.dart';
+import 'owner_qr_scanner_screen.dart';
 
 Color _tint(Color color, double opacity) {
   final alpha = (opacity * 255).round().clamp(0, 255);
@@ -63,6 +66,9 @@ class _DevicePairingCardState extends State<DevicePairingCard> {
   }
 
   bool get _hasSupabaseConfig => _cleanUrl.isNotEmpty && _cleanAnonKey.isNotEmpty;
+
+  bool get _supportsCameraScan =>
+      !kIsWeb && (Platform.isAndroid || Platform.isIOS);
 
   @override
   void initState() {
@@ -376,6 +382,27 @@ class _DevicePairingCardState extends State<DevicePairingCard> {
       return;
     }
     setState(() => _viewerPayloadCtrl.text = text);
+  }
+
+  Future<void> _scanQrWithCamera() async {
+    if (!_supportsCameraScan) {
+      _showSnack(
+        'المسح المباشر بالكاميرا مخصّص لتطبيق الهاتف (Android/iOS). على الكمبيوتر استخدم زر «لصق من الحافظة».',
+        isError: true,
+      );
+      return;
+    }
+
+    final scanned = await Navigator.of(context).push<String>(
+      MaterialPageRoute<String>(
+        builder: (_) => const OwnerQrScannerScreen(),
+      ),
+    );
+
+    if (!mounted || scanned == null || scanned.trim().isEmpty) return;
+
+    setState(() => _viewerPayloadCtrl.text = scanned.trim());
+    await _pairAsViewer();
   }
 
   Future<void> _disconnect({required bool clearCredentials}) async {
@@ -1215,7 +1242,7 @@ class _DevicePairingCardState extends State<DevicePairingCard> {
           ),
           const SizedBox(height: 4),
           Text(
-            'امسح رمز QR من شاشة المتجر بأي تطبيق قارئ QR وانسخ النص الناتج (JSON)، أو انسخ الكود مباشرةً من زر «نسخ كود الربط» ثم الصقه هنا.',
+            'على هاتف المالك اضغط «مسح QR بالكاميرا» لمسح الرمز مباشرةً من شاشة المتجر، أو الصق كود الربط (JSON) المنسوخ من زر «نسخ كود الربط» هنا.',
             style: TextStyle(fontSize: 11.5, color: mutedColor),
           ),
           const SizedBox(height: 10),
@@ -1242,6 +1269,19 @@ class _DevicePairingCardState extends State<DevicePairingCard> {
             spacing: 8,
             runSpacing: 8,
             children: [
+              if (_supportsCameraScan)
+                ElevatedButton.icon(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppTheme.accentGold,
+                    foregroundColor: AppTheme.darkTeal,
+                  ),
+                  onPressed: _busy ? null : _scanQrWithCamera,
+                  icon: const Icon(Icons.qr_code_scanner_rounded, size: 18),
+                  label: const Text(
+                    'مسح QR بالكاميرا',
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                ),
               ElevatedButton.icon(
                 style: ElevatedButton.styleFrom(
                   backgroundColor: AppTheme.primaryTeal,
