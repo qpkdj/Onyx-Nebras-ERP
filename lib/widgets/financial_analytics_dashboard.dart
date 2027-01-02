@@ -25,25 +25,51 @@ Color _tint(Color color, double opacity) {
   return color.withAlpha((opacity * 255).round().clamp(0, 255));
 }
 
-String _formatMoney(double amount, {String currency = 'USD'}) {
+TextDirection _moneyDir(String currency) {
   final code = currency.trim().toUpperCase();
-  final isNeg = amount < 0 && amount.abs() >= 0.005;
-  final absVal = amount.abs() < 0.005 ? 0.0 : amount.abs();
-  final parts = absVal.toStringAsFixed(2).split('.');
+  return (code == 'YER' || code == 'SAR') ? TextDirection.rtl : TextDirection.ltr;
+}
+
+String _formatMoney(
+  double amount, {
+  String currency = DbHelper.defaultCurrencyCode,
+  String? customSymbol,
+  int? decimals,
+}) {
+  final rawCode = currency.trim().toUpperCase();
+  final code = rawCode.isEmpty ? DbHelper.defaultCurrencyCode : rawCode;
+  final resolvedDecimals =
+      (decimals ?? (code == 'YER' ? DbHelper.defaultCurrencyDecimals : 2))
+          .clamp(0, 4);
+  final double threshold = resolvedDecimals == 0
+      ? 0.5
+      : 0.5 / math.pow(10, resolvedDecimals).toDouble();
+  final isNeg = amount < 0 && amount.abs() >= threshold;
+  final absVal = amount.abs() < threshold ? 0.0 : amount.abs();
+  final parts = absVal.toStringAsFixed(resolvedDecimals).split('.');
   final whole = parts[0].replaceAllMapped(
     RegExp(r'(\d)(?=(\d{3})+(?!\d))'),
     (m) => '${m[1]},',
   );
-  final numStr = '$whole.${parts[1]}';
-  switch (code) {
-    case 'YER':
-      return isNeg ? '($numStr) ر.ي' : '$numStr ر.ي';
-    case 'SAR':
-      return isNeg ? '($numStr) ر.س' : '$numStr ر.س';
-    case 'USD':
-    default:
-      return isNeg ? '-\$$numStr' : '\$$numStr';
+  final numStr = parts.length > 1 ? '$whole.${parts[1]}' : whole;
+  final symbol = (customSymbol != null && customSymbol.trim().isNotEmpty)
+      ? customSymbol.trim()
+      : null;
+
+  if (code == 'USD') {
+    final s = symbol ?? '\$';
+    return isNeg ? '-$s$numStr' : '$s$numStr';
   }
+  if (code == 'SAR') {
+    final s = symbol ?? 'ر.س';
+    return isNeg ? '($numStr) $s' : '$numStr $s';
+  }
+  if (code == 'YER') {
+    final s = symbol ?? DbHelper.defaultCurrencySymbol;
+    return isNeg ? '($numStr) $s' : '$numStr $s';
+  }
+  final s = symbol ?? code;
+  return isNeg ? '($numStr) $s' : '$numStr $s';
 }
 
 String _compactNumber(double v) {
@@ -161,6 +187,10 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
   int? _selectedSlice;
   int _txnFilter = 0; // 0: الكل, 1: مبيعات, 2: مشتريات, 3: سندات
 
+  String _baseCurrencyCode = DbHelper.defaultCurrencyCode;
+  String _baseCurrencySymbol = DbHelper.defaultCurrencySymbol;
+  int _baseCurrencyDecimals = DbHelper.defaultCurrencyDecimals;
+
   _JsonList _sales = [];
   _JsonList _purchases = [];
   _JsonList _vouchers = [];
@@ -181,6 +211,21 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
   void dispose() {
     _animCtrl.dispose();
     super.dispose();
+  }
+
+  String _fmtBase(double amount) => _formatMoney(
+        amount,
+        currency: _baseCurrencyCode,
+        customSymbol: _baseCurrencySymbol,
+        decimals: _baseCurrencyDecimals,
+      );
+
+  String _fmtCurrency(double amount, String currency) {
+    final code = currency.trim().toUpperCase();
+    if (code.isEmpty || code == _baseCurrencyCode) {
+      return _fmtBase(amount);
+    }
+    return _formatMoney(amount, currency: code);
   }
 
   Future<_JsonList> _safeQuery(dynamic db, String table) async {
@@ -204,6 +249,27 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
       _error = null;
     });
     try {
+      String baseCurCode = DbHelper.defaultCurrencyCode;
+      String baseCurSymbol = DbHelper.defaultCurrencySymbol;
+      int baseCurDecimals = DbHelper.defaultCurrencyDecimals;
+      try {
+        final curInfo = await DbHelper.instance.getBaseCurrencyInfo();
+        final parsedCode =
+            '${curInfo['code'] ?? DbHelper.defaultCurrencyCode}'.trim().toUpperCase();
+        if (parsedCode.isNotEmpty) baseCurCode = parsedCode;
+        final parsedSym =
+            '${curInfo['symbol'] ?? DbHelper.defaultCurrencySymbol}'.trim();
+        if (parsedSym.isNotEmpty) baseCurSymbol = parsedSym;
+        final rawDec = curInfo['decimals'];
+        baseCurDecimals = rawDec is num
+            ? rawDec.toInt()
+            : (int.tryParse('$rawDec') ?? DbHelper.defaultCurrencyDecimals);
+      } catch (_) {
+        baseCurCode = DbHelper.defaultCurrencyCode;
+        baseCurSymbol = DbHelper.defaultCurrencySymbol;
+        baseCurDecimals = DbHelper.defaultCurrencyDecimals;
+      }
+
       final db = await DbHelper.instance.database;
       _JsonList sales = [];
       try {
@@ -241,6 +307,9 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
 
       if (!mounted) return;
       setState(() {
+        _baseCurrencyCode = baseCurCode;
+        _baseCurrencySymbol = baseCurSymbol;
+        _baseCurrencyDecimals = baseCurDecimals;
         _sales = sales;
         _purchases = purchases;
         _vouchers = vouchers;
@@ -340,7 +409,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
       final amount = _toDouble(s['total']);
       final rawDate = _pickStr(s, ['date', 'created_at']);
       final dt = _parseDate(rawDate);
-      final cur = _pickStr(s, ['currency', 'currency_code'], 'USD');
+      final cur = _pickStr(s, ['currency', 'currency_code'], _baseCurrencyCode);
       final status = _pickStr(s, ['status'], 'مدفوعة');
       final invNo = _pickStr(s, ['invoice_no', 'id'], '-');
       final party = _pickStr(s, ['party_name', 'customer_name'], 'عميل نقدي');
@@ -366,7 +435,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
       final amount = _toDouble(p['total']);
       final rawDate = _pickStr(p, ['date', 'created_at']);
       final dt = _parseDate(rawDate);
-      final cur = _pickStr(p, ['currency', 'currency_code'], 'USD');
+      final cur = _pickStr(p, ['currency', 'currency_code'], _baseCurrencyCode);
       final invNo = _pickStr(p, ['invoice_no', 'id'], '-');
       final sup = _pickStr(p, ['supplier_name', 'party_name'], 'مورد');
       if (status != 'مرتجع' && dt != null && dt.year == _selectedYear) {
@@ -392,7 +461,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
       final amount = _toDouble(v['amount'] ?? v['total']);
       final rawDate = _pickStr(v, ['date', 'created_at']);
       final dt = _parseDate(rawDate);
-      final cur = _pickStr(v, ['currency', 'currency_code'], 'USD');
+      final cur = _pickStr(v, ['currency', 'currency_code'], _baseCurrencyCode);
       final vNo = _pickStr(v, ['voucher_no', 'doc_no', 'id'], '-');
       final desc = _pickStr(v, ['account_name', 'party_name', 'description', 'notes'], 'سند مالي');
       final status = _pickStr(v, ['status'], 'معتمد');
@@ -420,20 +489,22 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
     final netProfit = totalRev - totalExp;
     final monthlyProfit = List<double>.generate(12, (i) => monthlyRev[i] - monthlyExp[i]);
 
-    // أرصدة الخزينة والبنوك مجمّعة حسب العملة (دون خلط الريال مع الدولار)
+    // أرصدة الخزينة والبنوك مجمّعة حسب العملة (مع أولوية العملة الأساسية للنظام)
     final treasuryByCur = <String, double>{};
     for (final acc in _treasuryAccounts) {
-      final cur = _pickStr(acc, ['currency', 'currency_code'], 'USD').toUpperCase();
+      final cur = _pickStr(acc, ['currency', 'currency_code'], _baseCurrencyCode).toUpperCase();
       final bal = _toDouble(acc['balance'] ?? acc['current_balance'] ?? acc['amount'] ?? acc['opening_balance']);
       treasuryByCur[cur] = (treasuryByCur[cur] ?? 0) + bal;
     }
-    final primaryTreasuryCur = treasuryByCur.containsKey('USD')
-        ? 'USD'
-        : (treasuryByCur.keys.isNotEmpty ? treasuryByCur.keys.first : 'USD');
+    final primaryTreasuryCur = treasuryByCur.containsKey(_baseCurrencyCode)
+        ? _baseCurrencyCode
+        : (treasuryByCur.keys.isNotEmpty
+            ? treasuryByCur.keys.first
+            : _baseCurrencyCode);
     final primaryTreasuryVal = treasuryByCur[primaryTreasuryCur] ?? 0.0;
     final otherCurrencies = treasuryByCur.entries
         .where((e) => e.key != primaryTreasuryCur && e.value.abs() > 0.004)
-        .map((e) => _formatMoney(e.value, currency: e.key))
+        .map((e) => _fmtCurrency(e.value, e.key))
         .toList();
 
     // شرائح الدائرة المفرّغة لتوزيع المصروفات
@@ -489,7 +560,8 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                 _buildKpiCard(
                   isDark: isDark,
                   title: 'رصيد الخزينة والبنوك',
-                  value: _formatMoney(primaryTreasuryVal, currency: primaryTreasuryCur),
+                  value: _fmtCurrency(primaryTreasuryVal, primaryTreasuryCur),
+                  valueDirection: _moneyDir(primaryTreasuryCur),
                   icon: Icons.account_balance_rounded,
                   accent: AppTheme.accentGold,
                   subtitle: otherCurrencies.isNotEmpty
@@ -501,7 +573,8 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                 _buildKpiCard(
                   isDark: isDark,
                   title: 'صافي الأرباح ($_selectedYear)',
-                  value: _formatMoney(netProfit),
+                  value: _fmtBase(netProfit),
+                  valueDirection: _moneyDir(_baseCurrencyCode),
                   icon: Icons.trending_up_rounded,
                   accent: netProfit >= 0 ? AppTheme.successGreen : AppTheme.dangerRed,
                   sparkValues: monthlyProfit,
@@ -510,7 +583,8 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                 _buildKpiCard(
                   isDark: isDark,
                   title: 'إجمالي المصروفات ($_selectedYear)',
-                  value: _formatMoney(totalExp),
+                  value: _fmtBase(totalExp),
+                  valueDirection: _moneyDir(_baseCurrencyCode),
                   icon: Icons.trending_down_rounded,
                   accent: AppTheme.dangerRed,
                   sparkValues: monthlyExp,
@@ -520,7 +594,8 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                 _buildKpiCard(
                   isDark: isDark,
                   title: 'إجمالي الإيرادات ($_selectedYear)',
-                  value: _formatMoney(totalRev),
+                  value: _fmtBase(totalRev),
+                  valueDirection: _moneyDir(_baseCurrencyCode),
                   icon: Icons.north_east_rounded,
                   accent: isDark ? AppTheme.brightTeal : AppTheme.primaryTeal,
                   sparkValues: monthlyRev,
@@ -651,7 +726,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                     style: TextStyle(fontSize: isMedium ? 16 : 14.5, fontWeight: FontWeight.w800, color: titleColor),
                   ),
                   Text(
-                    'بيانات مباشرة من قاعدة البيانات المحلية',
+                    'بيانات مباشرة من قاعدة البيانات المحلية • العملة الأساسية: $_baseCurrencySymbol',
                     style: TextStyle(fontSize: 11, color: mutedColor),
                   ),
                 ],
@@ -749,6 +824,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
     required String value,
     required IconData icon,
     required Color accent,
+    TextDirection valueDirection = TextDirection.rtl,
     List<double>? sparkValues,
     double? trendPct,
     bool invertTrendColor = false,
@@ -800,7 +876,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
             alignment: Alignment.centerRight,
             child: Text(
               value,
-              textDirection: TextDirection.ltr,
+              textDirection: valueDirection,
               style: TextStyle(fontSize: 21, fontWeight: FontWeight.w900, color: titleColor),
             ),
           ),
@@ -906,10 +982,10 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                 crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   Text('${_monthsAr[sel]} $_selectedYear', style: TextStyle(fontWeight: FontWeight.w800, fontSize: 12, color: titleColor)),
-                  Text('الإيرادات: ${_formatMoney(revenues[sel])}', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: revColor)),
-                  Text('المصروفات: ${_formatMoney(expenses[sel])}', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: expColor)),
+                  Text('الإيرادات: ${_fmtBase(revenues[sel])}', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: revColor)),
+                  Text('المصروفات: ${_fmtBase(expenses[sel])}', style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.bold, color: expColor)),
                   Text(
-                    'الصافي: ${_formatMoney(revenues[sel] - expenses[sel])}',
+                    'الصافي: ${_fmtBase(revenues[sel] - expenses[sel])}',
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.bold,
@@ -1081,8 +1157,8 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                         ),
                         const SizedBox(width: 8),
                         Text(
-                          _formatMoney(s.amount),
-                          textDirection: TextDirection.ltr,
+                          _fmtBase(s.amount),
+                          textDirection: _moneyDir(_baseCurrencyCode),
                           style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: titleColor),
                         ),
                       ],
@@ -1187,7 +1263,7 @@ class _FinancialAnalyticsDashboardState extends State<FinancialAnalyticsDashboar
                             ),
                             SizedBox(
                               width: 96,
-                              child: Text(_formatMoney(t.amount, currency: t.currency), textDirection: TextDirection.ltr, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: titleColor)),
+                              child: Text(_fmtCurrency(t.amount, t.currency), textDirection: _moneyDir(t.currency), style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w800, color: titleColor)),
                             ),
                             SizedBox(
                               width: 78,
